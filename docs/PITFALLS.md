@@ -6587,3 +6587,14 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 - Cause: The image digest covered selected dictionary keys and stream bytes. The drain detached the entire batch before checking its first result, and ran ahead of the vector refresh. MuPDF appends text to indirect /Contents arrays in place, so a shared array can spread the write to another page.
 - Fix: Share the worker raster and its mapping with source validation. Hash RGB samples, dimensions, and the actual scale and origin. Refresh the published vector edit, then drain the model-owned FIFO by peeking and acknowledging each written or stale head. Isolate indirect /Contents arrays per page and restore the original contents before retry. Acknowledge before invoking the OCR notification hook.
 - File: model/tools/ocr_tool.py, model/pdf_model.py, controller/pdf_controller.py, test_scripts/test_ocr_proof_and_fifo.py
+
+## The write-gate writer inventory missed methods that write through the exact helpers
+**Area:** Write gate inventory (test_scripts/test_vector_write_gate.py::writer_candidates), 2026-11-29.
+
+**Symptom:** After cb4989eb routed `_apply_ocr_now` through `xref_set_key_exact`, `test_the_explanations_are_not_stale` failed: drain_pending_ocr, submit_ocr_page and write_transaction were "no longer a candidate". Found only by the full suite.
+
+**Cause:** The AST derivation recognised writers only as method calls (`doc.xref_set_key(...)`); the exact helpers are free functions (`xref_set_key_exact(doc, ...)`), so a method that writes only through them dropped out of the inventory and would no longer be required to be gated or explained.
+
+**Fix:** `_EXACT_WRITERS` lists the free-function writers of utils/pdf_object_source; the derivation counts them like the fitz mutators, pinned by `test_the_derivation_finds_a_writer_that_uses_the_exact_helpers`. A new exact writer helper must be added there.
+
+**File:** test_scripts/test_vector_write_gate.py, utils/pdf_object_source.py

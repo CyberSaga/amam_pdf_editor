@@ -616,6 +616,8 @@ _MUTATORS = frozenset(
     "apply_redactions set_rotation set_cropbox insert_image move_page copy_page set_flags update_object delete_annot "
     "set_rect save saveIncr".split()
 )
+# Free-function writers from utils/pdf_object_source (called as helper(doc, ...), not doc.method(...)).
+_EXACT_WRITERS = frozenset({"xref_set_key_exact"})
 
 
 def writer_candidates(source: str, class_name: str) -> dict[str, tuple[set[str], set[str]]]:
@@ -636,6 +638,8 @@ def writer_candidates(source: str, class_name: str) -> dict[str, tuple[set[str],
                     muts.add(func.attr)
                 if isinstance(func.value, ast.Name) and func.value.id == "self":
                     walk(func.attr, seen, muts, dels)
+            elif isinstance(func, ast.Name) and func.id in _EXACT_WRITERS:
+                muts.add(func.id)
             if any(isinstance(a, ast.Name) and a.id == "self" for a in node.args):
                 callee = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "?")
                 if callee != "getattr":
@@ -657,6 +661,14 @@ def test_the_derivation_finds_an_unlisted_writer():
     src = "class C:\n    def sneaky(self):\n        self._go()\n    def _go(self):\n        self.doc.update_stream(1, b'')\n    def viaFree(self):\n        helper(self)\n"
     found = writer_candidates(src, "C")
     assert found["sneaky"][0] == {"update_stream"} and found["viaFree"][1] == {"helper"}
+
+
+def test_the_derivation_finds_a_writer_that_uses_the_exact_helpers():
+    # utils/pdf_object_source.xref_set_key_exact(doc, ...) writes like doc.xref_set_key(...): a method that
+    # reaches only the exact helper is still a writer (cb4989eb moved _apply_ocr_now to it and three
+    # explained entries silently left the inventory).
+    src = "class C:\n    def ocr(self):\n        self._apply()\n    def _apply(self):\n        xref_set_key_exact(self.doc, 3, 'Contents', '[]')\n"
+    assert writer_candidates(src, "C")["ocr"][0] == {"xref_set_key_exact"}
 
 
 @pytest.mark.parametrize(

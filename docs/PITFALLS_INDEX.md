@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 787 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 788 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -792,3 +792,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6570 | QTest.qWait holds the GIL, so a QThread worker in a driver or test runs about 300x slower |  |
 | 6577 | A fixed 130 ms wait for a 100 ms QTimer misses it on Windows about one run in ten |  |
 | 6584 | OCR proof must use rendered pixels and the queue must acknowledge completed writes (B7) |  |
+| 6591 | The write-gate writer inventory missed methods that write through the exact helpers | Write gate inventory (test_scripts/test_vector_write_gate.py::writer_candidates), 2026-11-29. |
