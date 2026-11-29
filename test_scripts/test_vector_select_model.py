@@ -81,8 +81,10 @@ def test_visual_click_and_marquee_pick_the_same_rows_on_every_rotation(tmp_path,
     assert seg.dtype == np.float32 and seg.shape == (1, 4)
     got = sorted([(round(float(seg[0][0]), 2), round(float(seg[0][1]), 2)), (round(float(seg[0][2]), 2), round(float(seg[0][3]), 2))])
     assert got == sorted([(round(ax, 2), round(ay, 2)), (round(bx, 2), round(by, 2))]), "segments come back in visual coordinates"
-    # the fill is picked by a click inside it
-    fx, fy = _visual(model, 170, 220)
+    # the fill is picked by a click inside it: its centre (170, 220 holds only without the CropBox; with it, that
+    # point is the fill's bottom edge, where the real page shows the paper below the edge, D8)
+    bx0, by0, bx1, by1 = (float(v) for v in idx.paths[1]["bbox"])
+    fx, fy = _visual(model, (bx0 + bx1) / 2, (by0 + by1) / 2)
     info = model.vector_select(VectorSelectionQuery(1, (fx, fy, fx, fy), 0.0, "click", "replace"))
     assert info.count == 1 and model.vector_selection_mask().tolist() == [False, True]
 

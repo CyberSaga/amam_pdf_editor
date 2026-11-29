@@ -1,9 +1,10 @@
 """Card B5 (design plan Step 4): selection queries over a VectorIndex.
 
 Geometry is the path as constructed, in unrotated page space (D18).  A click takes the topmost candidate that has
-ink under it.  Given the page's decoded streams (``streams=``, checked against the index digests once), a row the
-probe can draw asks MuPDF (``probe.py``, B7 D6): fill-only rows, and stroking rows with a known pen.  Every other row,
-and every row without ``streams``, keeps the bytes-only test: a stroke within max(tolerance, half its page-space
+ink under it.  Given the page's ``probe.PageInk`` (``ink=``, built from the same streams as the index), the real page
+rendered around the click decides whether there is ink at all (no ink: no pick), and a row the probe can draw is
+picked only where its own ink meets that real ink (B7 D8): fill-only rows, and stroking rows with a known pen.  Every
+other row keeps the bytes-only test behind that gate; without ``ink`` every row keeps it, ungated: a stroke within max(tolerance, half its page-space
 width) of a segment or a round dot, and the fill (non-zero or even-odd by the paint operator) with segments.subpath
 as the contour topology.  Touch and contain are marquee tests.  Design: plans/b5-fill-topology-clipped-design.md.
 
@@ -14,9 +15,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-import hashlib
+import logging
 import math
-from collections.abc import Sequence
 
 import numpy as np
 
@@ -24,6 +24,7 @@ from model.vector_paths import probe
 from model.vector_paths.scan import PAINT_NAMES, PathFlag, VectorIndex
 
 Rect = tuple[float, float, float, float]
+logger = logging.getLogger(__name__)
 
 EDGE_BATCH = 65536  # edges per numpy crossing pass; a module constant so tests can force a batch break
 CUBIC_EXTRA = 0.0025  # pt: one-sided allowance for a fill click beside a cubic (the stored chords are 0.01 pt)
@@ -53,11 +54,23 @@ def warm(index: VectorIndex) -> None:
 
 
 def resident_bytes(index: VectorIndex) -> int:
-    """Bytes held by pen metadata and query caches beyond the base index tables."""
+    """Bytes held by pen metadata and query caches beyond the base index tables (the page ink included)."""
     total = int(index.pens.nbytes) + int(index.pen_id.nbytes)
     for value in _cached(index).values():
-        total += sum(int(a.nbytes) for a in value) if isinstance(value, tuple) else int(value.nbytes)
+        total += _bytes_of(value)
     return total
+
+
+def _bytes_of(value: object) -> int:
+    if isinstance(value, np.ndarray):
+        return int(value.nbytes)
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, tuple):
+        return sum(_bytes_of(v) for v in value)
+    if isinstance(value, probe.PageInk):
+        return int(value.nbytes)
+    raise TypeError(f"uncounted query cache entry {type(value).__name__}")
 
 
 def _click_arrays(index: VectorIndex) -> tuple:
@@ -136,36 +149,43 @@ def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
     return np.repeat(starts.astype(np.int64), counts) + offsets
 
 
-def _source(index: VectorIndex, streams: Sequence[bytes] | None) -> tuple[bytes, ...] | None:
-    """The decoded streams the index was scanned from, verified once per index (hashing per click would break 50 ms)."""
-    if streams is None:
+def cached_ink(index: VectorIndex) -> probe.PageInk | None:
+    """The page ink a click on this index already verified, if any."""
+    found = _cached(index).get("ink")
+    return found if isinstance(found, probe.PageInk) else None
+
+
+def attach_ink(index: VectorIndex, ink: probe.PageInk) -> None:
+    """Keep ``ink`` with this index's query cache (verified against its stream digests)."""
+    _ink(index, ink)
+
+
+def _ink(index: VectorIndex, ink: probe.PageInk | None) -> probe.PageInk | None:
+    """The page ink when it was built from the streams this index was scanned from (checked once per pair)."""
+    if ink is None:
         return None
     cache = _cached(index)
-    known = cache.get("source")
-    if known is not None and len(known) == len(streams) and all(a is b or a == b for a, b in zip(known, streams, strict=True)):
-        return known
-    source = tuple(streams)
-    if not all(isinstance(s, bytes) for s in source) or len(source) != len(index.stream_digests) or tuple(
-        hashlib.sha256(s).digest() for s in source
-    ) != tuple(index.stream_digests):
-        raise ValueError("the streams differ from the ones the index was built from")
-    cache["source"] = source
-    return source
+    if cache.get("ink") is ink:
+        return ink
+    if not probe.matches(index, ink):
+        raise ValueError("the page ink was built from other streams than the index")
+    cache["ink"] = ink
+    return ink
 
 
 def select(
     index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
-    *, streams: Sequence[bytes] | None = None,
+    *, ink: probe.PageInk | None = None,
 ) -> np.ndarray:
-    """Bool mask over paths; non-editable rows are never set.  ``streams`` enables the ink probe for a click."""
+    """Bool mask over paths; non-editable rows are never set.  ``ink`` enables the real-ink gate and probe for a click."""
     if not len(index.paths):
         return np.zeros(0, dtype=bool)
-    return _select(index, rect, tolerance, mode, _editable(index), _source(index, streams))
+    return _select(index, rect, tolerance, mode, _editable(index), _ink(index, ink))
 
 
 def select_counting_skipped(
     index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
-    *, streams: Sequence[bytes] | None = None,
+    *, ink: probe.PageInk | None = None,
 ) -> tuple[np.ndarray, int]:
     """(mask, skipped): one geometry pass over all rows, split by EDITABLE.
 
@@ -176,7 +196,7 @@ def select_counting_skipped(
         if mode not in _MODES:
             raise ValueError(f"unknown mode {mode!r}")
         return np.zeros(0, dtype=bool), 0
-    source = _source(index, streams)
+    source = _ink(index, ink)
     editable = _editable(index)
     countable = _countable(index)
     cache = _cached(index)
@@ -196,13 +216,13 @@ def select_counting_skipped(
 
 def skipped_by_query(
     index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
-    *, streams: Sequence[bytes] | None = None,
+    *, ink: probe.PageInk | None = None,
 ) -> int:
-    return select_counting_skipped(index, rect, tolerance, mode, streams=streams)[1]
+    return select_counting_skipped(index, rect, tolerance, mode, ink=ink)[1]
 
 
 def _select(
-    index: VectorIndex, rect: Rect, tolerance: float, mode: str, editable: np.ndarray, source: tuple[bytes, ...] | None,
+    index: VectorIndex, rect: Rect, tolerance: float, mode: str, editable: np.ndarray, source: probe.PageInk | None,
 ) -> np.ndarray:
     if mode not in _MODES:
         raise ValueError(f"unknown mode {mode!r}")
@@ -262,13 +282,14 @@ def _segments_touch(seg: np.ndarray, rect: Rect) -> np.ndarray:
 
 
 def _click(
-    index: VectorIndex, px: float, py: float, tol: float, editable: np.ndarray, source: tuple[bytes, ...] | None,
+    index: VectorIndex, px: float, py: float, tol: float, editable: np.ndarray, source: probe.PageInk | None,
 ) -> np.ndarray:
     paths = index.paths
     out = np.zeros(len(paths), dtype=bool)
     bbox, codes, stroke_row, fill_row, half, reach, probe_row = _click_arrays(index)
     legacy = np.where(stroke_row, np.maximum(tol, half), tol) + np.where(fill_row, CUBIC_EXTRA, 0.0)
-    probed = probe_row if source is not None and tol <= probe.MAX_TOLERANCE else np.zeros(len(paths), dtype=bool)
+    gated = source is not None and tol <= probe.MAX_TOLERANCE
+    probed = probe_row if gated and source is not None and source.can_probe else np.zeros(len(paths), dtype=bool)
     radius = np.where(probed, reach + tol, legacy)
     near = (
         editable
@@ -279,11 +300,34 @@ def _click(
         & (bbox[:, 3] + radius >= py)
     )
     dot_hit = _dot_click_rows(index, px, py, tol, half, editable)  # also the fallback of a probe that cannot answer
-    for i in np.flatnonzero(near | dot_hit)[::-1]:  # topmost (largest row) first
+    candidates = np.flatnonzero(near | dot_hit)[::-1]  # topmost (largest row) first
+    region = None
+    if gated and source is not None:
+        source.last_probe_count = 0
+        if candidates.size == 0:
+            return out
+        pad = float(reach[candidates[probed[candidates]]].max()) if bool(probed[candidates].any()) else 0.0
+        try:
+            region = source.region(px, py, tol, pad)
+        except Exception:  # noqa: BLE001 - a MuPDF render error: keep the bytes-only test, never fail the click
+            logger.warning("real-page ink render failed; this click keeps the bytes-only test", exc_info=True)
+            region = None
+            gated = False
+        if not gated:
+            pass
+        elif region is None or not (region.any() or bool(_has_dot(index)[candidates].any())):
+            return out  # the real page has no ink near the click: nothing is picked (D8 gate)
+    probes = 0
+    for i in candidates:
         row = int(i)
-        if probed[row]:
-            assert source is not None
-            found = probe.ink(index, row, source, px, py, tol, float(reach[row]))
+        if region is not None and not region.any() and not dot_hit[row] and not probed[row]:
+            continue  # blank real page here; only a round dot (which a clipped render cannot show) may still win
+        if (region is not None and probed[row] and not _has_dot(index)[row]
+                and not _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol + float(reach[row]), 0.0)):
+            continue  # no segment within its reach of the click: its ink cannot be there (cheap, exact lower bound)
+        if region is not None and probed[row] and probes < probe.MAX_PROBES:
+            probes += 1
+            found = region.row_meets_ink(index, row)
             if found is not None:
                 if found:
                     out[row] = True
@@ -292,7 +336,20 @@ def _click(
         if dot_hit[row] or _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol, float(half[row])):
             out[row] = True
             break
+    if source is not None and region is not None:
+        source.last_probe_count = probes
     return out
+
+
+def _has_dot(index: VectorIndex) -> np.ndarray:
+    """Bool per row: the row stores a round-cap dot (see probe.Region.row_meets_ink for why it matters)."""
+    cache = _cached(index)
+    if "has_dot" not in cache:
+        rows = np.zeros(len(index.paths), dtype=bool)
+        if len(index.dots):
+            rows[index.dots["path"].astype(np.int64)] = True
+        cache["has_dot"] = rows
+    return cache["has_dot"]
 
 
 def _dot_click_rows(index: VectorIndex, px: float, py: float, tol: float, half: np.ndarray, editable: np.ndarray) -> np.ndarray:

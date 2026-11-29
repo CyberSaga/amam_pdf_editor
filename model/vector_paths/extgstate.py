@@ -139,6 +139,8 @@ class _Resolver:
             seen.add(name)
             raw = mu.pdf_dict_get_val(states, i)
             state = self._direct(raw)
+            if state is None or not mu.pdf_is_dict(state):
+                continue  # a malformed value (an indirect 42, a name): that state is unknown, its siblings stay
             if decoded in repeated or (
                 state is not None and mu.pdf_is_indirect(raw)
                 and self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0]

@@ -104,6 +104,16 @@ class Page:
         self.streams = (self.doc.xref_stream(xref),)
         self.extgstate = resolve_extgstate(self.doc, self.page.xref) if case.states else EMPTY_EXTGSTATE
         self.pix = self.page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), colorspace=fitz.csGRAY, alpha=False)
+        _INKS[self.streams] = probe.PageInk(self.page, self.streams)
+
+    def ink_for(self, streams: tuple[bytes, ...]) -> probe.PageInk:
+        """The page ink of this page with other content (a delete-derived index): a private copy of the page."""
+        if streams not in _INKS:
+            copy = fitz.open(stream=self.doc.tobytes(), filetype="pdf")
+            copy.update_stream(copy[0].get_contents()[0], streams[0])
+            _KEEP.append(copy)
+            _INKS[streams] = probe.PageInk(copy[0], streams)
+        return _INKS[streams]
 
     def to_page(self, user: tuple[float, float]) -> tuple[float, float]:
         """Row user space -> unrotated page space (the space of a click)."""
@@ -118,6 +128,8 @@ class Page:
 
 
 _PAGES: dict[tuple[str, str | None], Page] = {}
+_INKS: dict[tuple[bytes, ...], probe.PageInk] = {}  # by the streams a page was built from
+_KEEP: list = []  # documents whose page ink is in use
 
 
 def _page(name: str, paint: str | None = None) -> Page:
@@ -138,7 +150,7 @@ def _oracle_ink(name: str, point: tuple[float, float]) -> bool:
 
 def _pick(index, point, streams, tol=0.0):
     x, y = point
-    hits = np.flatnonzero(select(index, (x, y, x, y), tol, "click", streams=streams)).tolist()
+    hits = np.flatnonzero(select(index, (x, y, x, y), tol, "click", ink=_INKS[tuple(streams)])).tolist()
     assert len(hits) <= 1
     return hits[0] if hits else None
 
@@ -193,9 +205,10 @@ def test_direct_child_loaded_and_delete_derived_indexes_pick_the_same(name, fast
     for user in (*page.case.hits, *page.case.misses):
         point = page.to_page(user)
         for tol in (0.0, 1.0):
-            mask = select(direct, (*point, *point), tol, "click", streams=page.streams)
-            assert np.array_equal(select(loaded, (*point, *point), tol, "click", streams=page.streams), mask)
-            assert np.array_equal(select(derived, (*point, *point), tol, "click", streams=derived_streams), mask[:2])
+            ink, derived_ink = _INKS[page.streams], page.ink_for(derived_streams)
+            mask = select(direct, (*point, *point), tol, "click", ink=ink)
+            assert np.array_equal(select(loaded, (*point, *point), tol, "click", ink=ink), mask)
+            assert np.array_equal(select(derived, (*point, *point), tol, "click", ink=derived_ink), mask[:2])
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
@@ -213,6 +226,7 @@ def test_consecutive_probes_of_different_rows_see_their_own_content(fast):
         frame = page_user_space_matrix(page)
         streams = (doc.xref_stream(xref),)
         pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), colorspace=fitz.csGRAY, alpha=False)
+        _INKS[streams] = probe.PageInk(page, streams)
     index = scan_page(streams, frame, accelerated=fast)
     levels = {0: 2, 76: 1, 77: 1, 216: 0, 217: 0}
     # the top row's interior, past its butt end over row 1's square cap, back, then outside both
@@ -243,7 +257,8 @@ def test_the_probe_draws_on_its_own_one_page_document():
     page = _page("cap-butt")
     index = page.scan(False)
     assert _pick(index, page.to_page((70, 60)), page.streams) == 1
-    doc, probe_page, xref = probe._document()
+    assert _INKS[page.streams]._probe is not None
+    doc, probe_page, xref = _INKS[page.streams]._probe
     assert doc is not page.doc and doc.page_count == 1 and not doc.is_repaired
     assert probe_page.get_contents() == [xref]
     assert page.doc.xref_stream(page.page.get_contents()[0]) == page.streams[0]  # the scanned page is untouched
@@ -252,8 +267,10 @@ def test_the_probe_draws_on_its_own_one_page_document():
 def test_click_streams_must_be_the_scanned_streams():
     page = _page("cap-butt")
     index = page.scan(False)
+    other = (page.streams[0] + b" ",)
+    _INKS[other] = probe.PageInk(page.page, other)
     with pytest.raises(ValueError, match="streams"):
-        _pick(index, page.to_page((70, 60)), (page.streams[0] + b" ",))
+        _pick(index, page.to_page((70, 60)), other)
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])

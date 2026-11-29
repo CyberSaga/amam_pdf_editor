@@ -1,50 +1,74 @@
-"""B7 P1 (plan b7-gs-lw-lc D6): ask MuPDF whether one index row puts ink under a click.
+"""B7 D8 (plan b7-gs-lw-lc): the real page decides whether a click lands on ink; a same-box probe says whose ink it is.
 
-The row alone is drawn on a private one-page in-memory document, black on white, opaque, with no ExtGState: ``cm``
-for the row's paint-time CTM composed with the page frame, the row's pen operators from the pen table, then the row's
-own path bytes (``path_start`` .. ``paint_end``, the paint operator included).  The page is rendered into a few
-pixels around the click; any non-white pixel within the tolerance is ink.  One document per process (a scan child
-gets its own), never saved, never the live handle: a probe can neither dirty nor reflow the user's document.
+``PageInk`` is built from the live page on the thread that owns the document: a MuPDF display list of the page
+(annotations excluded: they are not vector rows) and a private one-page probe document whose MediaBox, CropBox and
+Rotate are the real page's, so MuPDF maps both to the same device grid (checked: transformation matrix and page rect
+equal, else the probe is off).  Both are rendered with the same matrix and the same clip, so their pixels line up
+one to one; the clip MuPDF applies (it also culls geometry far outside the clip) acts on both alike.
 
-Pixels are ``1 / ZOOM`` pt in unrotated page space.  The probe shifts the click by a whole number of pixels, so its
-pixel grid is the grid of the real page rendered at ``ZOOM``.  Tolerance 0 means the one pixel holding the click
-(``floor``); a positive tolerance adds every pixel whose square comes within it.
+A click:
+1. renders the real page into the click square (tolerance plus a pad for stroke reach) on a transparent background.
+   Ink = a pixel anything painted (alpha above 0): a white fill is ink, bare paper is not.  No ink near the click:
+   nothing is selected, whatever any other test says (the gate covers every row).
+2. probes broad-phase candidates topmost first: the row alone, black, opaque, its own pen and path bytes, under
+   ``cm`` = its paint-time CTM.  The first row whose own ink meets the real ink near the click wins.  A row the probe
+   cannot draw keeps the bytes-only test (still behind the gate).
 
-Model layer: no Qt.  PyMuPDF is not thread-safe, so the document is used under one lock.
+The probe document is never saved and is not the live handle: a probe can neither dirty nor reflow the user's file.
+Model layer: no Qt.  PyMuPDF is not thread-safe: one lock around every render here.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import threading
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
-from model.pdf_content_ops import affine_concat
 from model.vector_paths.scan import PAINT_NAMES, VectorIndex
 
 logger = logging.getLogger(__name__)
 
-ZOOM = 4  # 288 dpi: 0.04 ms per probe measured on 11-29 (plan D6)
-MAX_TOLERANCE = 256.0  # pt; a larger click radius keeps the old geometric test
-_SIZE = 2048.0  # the probe page (pt); the click lands near its centre, the widened clip must stay on it
-_CENTRE = _SIZE / 2.0
+ZOOM = 4  # device pixels per pt (288 dpi), the grid of both renders up to ZOOM_TOLERANCE
+ZOOM_TOLERANCE = 6.0  # pt; a wider click (a zoomed-out view) renders at ZOOM * ZOOM_TOLERANCE / tolerance, so the
+# click square stays 48 px wide: still finer than the screen, whose own tolerance is 3 px
+MAX_TOLERANCE = 10.0  # pt (view zoom below 30 %: 3 px > 10 pt); a wider click keeps the bytes-only test, ungated.
+# Measured 11-30 on the CAD page: the display-list render costs per path in the clip, 40 ms max at 10 pt, 100 ms at
+# 30 pt; at that zoom one screen pixel is over 3 pt, coarser than the over-selection the gate removes.
+MAX_PAD = 16.0  # pt; stroke reach beyond this is culled alike in both renders (a far miter spike can be missed)
+MAX_PROBES = 64  # per click; later candidates keep the bytes-only test (still behind the gate)
 _NUMBER_LIMIT = 2147483648.0  # MuPDF mis-reads a real at or beyond 2**31 (scan._MUPDF_REAL_LIMIT)
 _FILL_ONLY = frozenset({"f", "F", "f*"})
 
 _lock = threading.Lock()
-_probe: tuple[Any, Any, int] | None = None  # (document, page, contents xref)
 
 
-def _minimal_pdf() -> bytes:
-    """One page with its own (empty) /Contents stream: the probe never sets a key (the exact-write guard)."""
-    size = b"%d" % int(_SIZE)
+def _num(value: float) -> bytes | None:
+    """A PDF real MuPDF reads back to the same float32 (fixed point, never an exponent)."""
+    v = np.float32(value)
+    if not np.isfinite(v) or abs(float(v)) >= _NUMBER_LIMIT:
+        return None
+    return np.format_float_positional(v, unique=True, trim="0").encode("ascii")
+
+
+def _box(values: Sequence[float]) -> bytes | None:
+    parts = [_num(float(v)) for v in values]
+    if any(p is None for p in parts):
+        return None
+    return b"[" + b" ".join(parts) + b"]"  # type: ignore[arg-type]
+
+
+def _probe_pdf(media: bytes, crop: bytes, rotate: int) -> bytes:
+    """One page with the real page's boxes and its own (empty) /Contents stream."""
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + size + b" " + size + b"] /Resources << >> /Contents 4 0 R >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox " + media + b" /CropBox " + crop
+        + b" /Rotate %d /Resources << >> /Contents 4 0 R >>" % rotate,
         b"<< /Length 0 >>\nstream\n\nendstream",
     ]
     out = bytearray(b"%PDF-1.7\n")
@@ -59,23 +83,147 @@ def _minimal_pdf() -> bytes:
     return bytes(out)
 
 
-def _document() -> tuple[Any, Any, int]:
-    global _probe
-    if _probe is None:
+class PageInk:
+    """The real page's ink and a probe on the same grid, for one page at one content revision (see module doc)."""
+
+    def __init__(self, page: Any, streams: Sequence[bytes]) -> None:
         import fitz
 
-        doc = fitz.open(stream=_minimal_pdf(), filetype="pdf")
-        page = doc[0]
-        _probe = (doc, page, page.get_contents()[0])
-    return _probe
+        self.streams: tuple[bytes, ...] = tuple(streams)
+        self.digests = tuple(hashlib.sha256(s).digest() for s in self.streams)
+        self.last_probe_count = 0
+        with _lock:
+            self._list = page.get_displaylist(annots=False)
+        self._rect = fitz.Rect(page.rect)
+        self._rotation = fitz.Matrix(page.rotation_matrix)
+        self._probe: tuple[Any, Any, int] | None = None
+        mb = page.mediabox
+        cb = page.cropbox  # PyMuPDF flips it against the MediaBox; the PDF value is restored here
+        media = _box((mb.x0, mb.y0, mb.x1, mb.y1))
+        crop = _box((cb.x0, mb.y1 - cb.y1, cb.x1, mb.y1 - cb.y0))
+        # MuPDF draws nothing for a page whose only path lies outside the page box, while the same path beside any other
+        # content is drawn into the edge pixel (measured 11-30: 90.15 40 4 20 re f, CropBox x1 90.13): an empty white
+        # fill at the CropBox centre gives every probe the real page's "other content", and paints no pixel itself.
+        centre = _box(((cb.x0 + cb.x1) / 2, mb.y1 - (cb.y0 + cb.y1) / 2))
+        self._anchor = b"q 1 g %s 0 0 re f Q\n" % centre[1:-1] if centre is not None else b""
+        if media is not None and crop is not None:
+            doc = fitz.open(stream=_probe_pdf(media, crop, int(page.rotation)), filetype="pdf")
+            probe_page = doc[0]
+            if (tuple(probe_page.transformation_matrix) == tuple(page.transformation_matrix)
+                    and tuple(probe_page.rect) == tuple(page.rect)
+                    and tuple(probe_page.rotation_matrix) == tuple(page.rotation_matrix)):
+                self._probe = (doc, probe_page, probe_page.get_contents()[0])
+            else:
+                logger.debug("probe page grid differs from page %s: the probe is off", page.number)
+                doc.close()
+        # what this object keeps beyond the index: the streams, and the display list (measured below)
+        self.nbytes = sum(len(s) for s in self.streams) * 3
+
+    @property
+    def can_probe(self) -> bool:
+        return self._probe is not None
+
+    def region(self, px: float, py: float, tol: float, pad: float) -> Region | None:
+        """The real ink near the unrotated page point (px, py); None when the click square leaves the page."""
+        import fitz
+
+        q = fitz.Point(px, py) * self._rotation  # the displayed page, the space of both renders
+        if not (math.isfinite(q.x) and math.isfinite(q.y)):
+            return None
+        z = float(ZOOM) if tol <= ZOOM_TOLERANCE else ZOOM * ZOOM_TOLERANCE / tol
+        ix0, ix1 = math.floor(z * (q.x - tol)), math.floor(z * (q.x + tol))
+        iy0, iy1 = math.floor(z * (q.y - tol)), math.floor(z * (q.y + tol))
+        k = math.ceil(z * max(0.0, min(pad, MAX_PAD))) + 1
+        page_w, page_h = math.ceil(z * self._rect.width - 1e-3), math.ceil(z * self._rect.height - 1e-3)
+        cx0, cy0 = max(ix0 - k, 0), max(iy0 - k, 0)
+        cx1, cy1 = min(ix1 + k + 1, page_w), min(iy1 + k + 1, page_h)
+        if cx0 >= cx1 or cy0 >= cy1:
+            return None
+        clip = fitz.Rect(cx0 / z, cy0 / z, cx1 / z, cy1 / z)
+        with _lock:
+            pix = self._list.get_pixmap(matrix=fitz.Matrix(z, z), clip=clip, alpha=True)
+        if tuple(pix.irect) != (cx0, cy0, cx1, cy1) or pix.n != 4:
+            return None
+        rgba = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, : 4 * pix.width]
+        real = rgba.reshape(pix.height, pix.width, 4)[:, :, 3] != 0  # painted at all: a white fill counts, paper not
+        xs = np.arange(cx0, cx1, dtype=np.float64)
+        ys = np.arange(cy0, cy1, dtype=np.float64)
+        if tol == 0:
+            near = (np.floor(z * q.y) == ys)[:, None] & (np.floor(z * q.x) == xs)[None, :]
+        else:
+            dx = np.maximum(np.maximum(xs / z - q.x, q.x - (xs + 1) / z), 0.0)
+            dy = np.maximum(np.maximum(ys / z - q.y, q.y - (ys + 1) / z), 0.0)
+            near = dx[None, :] ** 2 + dy[:, None] ** 2 < tol * tol  # a pixel that only touches the circle is out
+        return Region(self, clip, (cx0, cy0, cx1, cy1), real, near, z)
+
+    def _render_row(
+        self, content: bytes, clip: Any, irect: tuple[int, int, int, int], zoom: float, paper: bool,
+    ) -> tuple[np.ndarray, np.ndarray | None] | None:
+        """(ink over paint, ink over paper) of the row alone: black on white, and its coverage on transparent paper.
+        MuPDF rounds faint edge coverage differently in the two (measured 11-30), and each matches the real page
+        where the page beneath is painted or bare respectively."""
+        import fitz
+
+        assert self._probe is not None
+        doc, page, xref = self._probe
+        with _lock:
+            try:
+                doc.update_stream(xref, content)
+                grey = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=False)
+                cover = (page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=True)
+                         if paper else None)
+            except Exception as exc:  # noqa: BLE001 - MuPDF errors vary by build; the caller keeps the old test
+                logger.debug("ink probe failed: %s", exc)
+                return None
+        if tuple(grey.irect) != irect or grey.n != 1:
+            return None
+        over_paint = np.frombuffer(grey.samples, dtype=np.uint8).reshape(grey.height, grey.stride)[:, : grey.width] != 255
+        if cover is None:
+            return over_paint, None
+        if tuple(cover.irect) != irect or cover.n != 2:
+            return None
+        over_paper = np.frombuffer(cover.samples, dtype=np.uint8).reshape(cover.height, cover.stride)[:, 1 : 2 * cover.width : 2] != 0
+        return over_paint, over_paper
 
 
-def _num(value: float) -> bytes | None:
-    """A PDF real MuPDF reads back to the same float32 (fixed point, never an exponent)."""
-    v = np.float32(value)
-    if not np.isfinite(v) or abs(float(v)) >= _NUMBER_LIMIT:
-        return None
-    return np.format_float_positional(v, unique=True, trim="0").encode("ascii")
+class Region:
+    """The real ink near one click (``ink``: bool per device pixel of ``irect``)."""
+
+    def __init__(
+        self, owner: PageInk, clip: Any, irect: tuple[int, int, int, int], painted: np.ndarray, near: np.ndarray,
+        zoom: float,
+    ) -> None:
+        self.owner, self.clip, self.irect, self.painted, self.near, self.zoom = owner, clip, irect, painted, near, zoom
+        self.ink = painted & near
+
+    def any(self) -> bool:
+        return bool(self.ink.any())
+
+    def row_meets_ink(self, index: VectorIndex, i: int) -> bool | None:
+        """True when row ``i`` alone inks a pixel that is real ink near the click; None when it cannot be drawn.
+
+        A row with a round-cap dot (``x y m h``) is the exception: MuPDF bounds such a path without its dots and culls
+        it from any clipped render whose clip misses the rest of the path (measured 11-30; a full-page render draws
+        the dot when the path has another segment).  The real clip render cannot show that dot, so the probe draws
+        each stored dot as a zero-length ``m l`` (drawn under any clip, same pen and CTM) and its own ink near the
+        click decides; rows above it were probed first."""
+        if not self.owner.can_probe:
+            return None
+        content = _content(index, i, self.owner.streams)
+        if content is None:
+            return None
+        dots = _dot_content(index, i)
+        if dots is None:
+            return None
+        rendered = self.owner._render_row(
+            self.owner._anchor + content + dots, self.clip, self.irect, self.zoom, paper=bool(dots),
+        )
+        if rendered is None:
+            return None
+        over_paint, over_paper = rendered
+        if over_paper is not None:  # the real render cannot show the dot: its own ink, over paint or paper as the page has it here
+            return bool((np.where(self.painted, over_paint, over_paper) & self.near).any())
+        return bool((over_paint & self.ink).any())
 
 
 def _pen_operators(index: VectorIndex, i: int) -> bytes | None:
@@ -94,11 +242,15 @@ def _pen_operators(index: VectorIndex, i: int) -> bytes | None:
     )
 
 
-def _content(index: VectorIndex, i: int, source: tuple[bytes, ...], shift: tuple[float, float]) -> bytes | None:
+def _content(index: VectorIndex, i: int, source: tuple[bytes, ...]) -> bytes | None:
+    """``q <ctm> cm 0 G 0 g <pen> <the row's own path bytes and paint> Q``: the probe page has the real boxes, so the
+    row's paint-time CTM (PDF user space) is all the transform it needs."""
     row = index.paths[i]
     start, end = int(row["path_start"]), int(row["paint_end"])
     gstart = index.streams["global_start"]
     sid = int(np.searchsorted(gstart, start, side="right")) - 1
+    if not 0 <= sid < len(source):
+        return None
     base = int(gstart[sid])
     buf = source[sid]
     if not (0 <= start - base <= end - base <= len(buf)):
@@ -106,18 +258,50 @@ def _content(index: VectorIndex, i: int, source: tuple[bytes, ...], shift: tuple
     pen = _pen_operators(index, i)
     if pen is None:
         return None
-    probe_frame = (1.0, 0.0, 0.0, -1.0, 0.0, _SIZE)  # the probe page's own user -> page map (an involution)
-    a, b, c, d, e, f = (float(v) for v in row["ctm"])
-    total = affine_concat(affine_concat((a, b, c, d, e, f), index.frame), (1.0, 0.0, 0.0, 1.0, *shift))
-    cm = [_num(v) for v in affine_concat(total, probe_frame)]
+    cm = [_num(float(v)) for v in row["ctm"]]
     if any(v is None for v in cm):
         return None
     return b"q %s cm 0 G 0 g %s\n%s\nQ" % (b" ".join(cm), pen, buf[start - base : end - base])  # type: ignore[arg-type]
 
 
+def _dot_content(index: VectorIndex, i: int) -> bytes | None:
+    """The stored round-cap dots of row ``i`` as zero-length strokes in its user space (b"" without dots)."""
+    dots = index.dots
+    if not len(dots):
+        return b""
+    cache = index.__dict__.setdefault("_query_cache", {})
+    order = cache.get("dot_order")
+    if order is None:
+        order = cache["dot_order"] = np.argsort(dots["path"], kind="stable")
+        cache["dot_keys"] = dots["path"][order]
+    keys = cache["dot_keys"]
+    lo, hi = int(np.searchsorted(keys, i, "left")), int(np.searchsorted(keys, i, "right"))
+    if lo == hi:
+        return b""
+    from model.pdf_content_ops import affine_concat
+
+    m0, m1, m2, m3, m4, m5 = (float(v) for v in index.paths[i]["ctm"])
+    a, b, c, d, e, f = affine_concat((m0, m1, m2, m3, m4, m5), index.frame)  # user -> page
+    det = a * d - b * c
+    if not math.isfinite(det) or det == 0:
+        return None
+    pen = _pen_operators(index, i)
+    cm = [_num(float(v)) for v in index.paths[i]["ctm"]]
+    if pen is None or any(v is None for v in cm):
+        return None
+    parts = []
+    for k in order[lo:hi]:
+        px, py = float(dots["x"][k]) - e, float(dots["y"][k]) - f
+        ux, uy = _num((d * px - c * py) / det), _num((a * py - b * px) / det)
+        if ux is None or uy is None:
+            return None
+        parts.append(b"%s %s m %s %s l" % (ux, uy, ux, uy))
+    return b"\nq %s cm 0 G %s%s S\nQ" % (b" ".join(cm), pen, b" ".join(parts))  # type: ignore[arg-type]
+
+
 def probeable(index: VectorIndex, rows: np.ndarray, stroke_known: np.ndarray) -> np.ndarray:
-    """Bool per row in ``rows``: the probe can draw it (D6).  Fill-only rows need no pen; a stroking row needs a known
-    one.  A clipped, impure or stream-spanning row keeps the old test (its own bytes are not the ink the page draws)."""
+    """Bool per row in ``rows``: the probe can draw it.  Fill-only rows need no pen; a stroking row needs a known one.
+    A clipped, impure or stream-spanning row keeps the bytes-only test (its own bytes are not the ink the page draws)."""
     from model.vector_paths.scan import PathFlag
 
     flags = index.paths["flags"][rows].astype(np.int64)
@@ -127,49 +311,6 @@ def probeable(index: VectorIndex, rows: np.ndarray, stroke_known: np.ndarray) ->
     return ((flags & blocked) == 0) & (fill_only | stroke_known[rows])
 
 
-def ink(
-    index: VectorIndex, i: int, source: tuple[bytes, ...], px: float, py: float, tol: float, reach: float,
-) -> bool | None:
-    """True when row ``i`` alone puts ink within ``tol`` of (px, py) (unrotated page space); None when it cannot say.
-
-    ``reach`` (page space) bounds how far from its own geometry the row can ink (cap corners, miter spikes).  The
-    render clip is widened by it: MuPDF drops a segment, and the join at its end, when the segment lies farther than
-    about half the line width outside the clip (measured 11-29: a miter spike 8 pt from its vertex renders white into a
-    2 pt clip and black into a 12 pt one).  Only the pixels near the click are read."""
-    if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(reach) and reach + tol < _CENTRE - 2):
-        return None  # the widened clip would leave the probe page
-    kx, ky = round(ZOOM * (_CENTRE - px)), round(ZOOM * (_CENTRE - py))
-    ix0, ix1 = math.floor(ZOOM * (px - tol)), math.floor(ZOOM * (px + tol))
-    iy0, iy1 = math.floor(ZOOM * (py - tol)), math.floor(ZOOM * (py + tol))
-    pad = math.ceil(ZOOM * reach) + 1
-    if not (0 < (ix0 + kx - pad) and (ix1 + kx + pad + 1) < ZOOM * _SIZE and 0 < (iy0 + ky - pad) and (iy1 + ky + pad + 1) < ZOOM * _SIZE):
-        return None
-    content = _content(index, i, source, (kx / ZOOM, ky / ZOOM))
-    if content is None:
-        return None
-    import fitz
-
-    with _lock:
-        doc, page, xref = _document()
-        try:
-            doc.update_stream(xref, content)
-            clip = fitz.Rect(
-                (ix0 + kx - pad) / ZOOM, (iy0 + ky - pad) / ZOOM, (ix1 + kx + pad + 1) / ZOOM, (iy1 + ky + pad + 1) / ZOOM,
-            )
-            pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), clip=clip, colorspace=fitz.csGRAY, alpha=False)
-        except Exception as exc:  # noqa: BLE001 - MuPDF errors vary by build; the caller keeps the old test
-            logger.debug("ink probe failed on row %d: %s", i, exc)
-            return None
-        samples = np.frombuffer(pix.samples, dtype=np.uint8)
-        width, height, stride = pix.width, pix.height, pix.stride
-    if (width, height) != (ix1 - ix0 + 1 + 2 * pad, iy1 - iy0 + 1 + 2 * pad):
-        return None
-    dark = samples.reshape(height, stride)[pad : height - pad, pad : pad + ix1 - ix0 + 1] != 255
-    if tol == 0:
-        return bool(dark.any())
-    xs = np.arange(ix0, ix1 + 1, dtype=np.float64)
-    ys = np.arange(iy0, iy1 + 1, dtype=np.float64)
-    dx = np.maximum(np.maximum(xs / ZOOM - px, px - (xs + 1) / ZOOM), 0.0)
-    dy = np.maximum(np.maximum(ys / ZOOM - py, py - (ys + 1) / ZOOM), 0.0)
-    near = dx[None, :] ** 2 + dy[:, None] ** 2 <= tol * tol
-    return bool((dark & near).any())
+def matches(index: VectorIndex, ink: PageInk) -> bool:
+    """The ink object was built from the very streams this index was scanned from."""
+    return len(ink.digests) == len(index.stream_digests) and ink.digests == tuple(index.stream_digests)

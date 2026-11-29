@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from model.vector_paths.extgstate import resolve_extgstate
+from model.vector_paths.probe import PageInk
 from model.vector_paths.index import select
 from model.vector_paths.scan import PathFlag, scan_page
 
@@ -27,15 +28,16 @@ def _scan_and_render(stream, states, fast):
             streams, tuple(page.transformation_matrix), accelerated=fast,
             extgstate=resolve_extgstate(doc, page.xref),
         )
+        ink = PageInk(doc[0], streams)
     assert index.scanner == ("F" if fast else "G")
-    return index, pix, streams
+    return index, pix, ink
 
 
 def _assert_pick(index, pix, streams, x, pdf_y, expected_row, *, ink):
     y = 120 - pdf_y
     pixel = pix.pixel(4 * x, 4 * y)[0]
     assert pixel < 200 if ink else pixel == 255
-    mask = select(index, (x, y, x, y), 0.0, "click", streams=streams)
+    mask = select(index, (x, y, x, y), 0.0, "click", ink=streams)
     assert np.flatnonzero(mask).tolist() == [expected_row]
 
 

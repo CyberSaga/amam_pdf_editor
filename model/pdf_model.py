@@ -4598,6 +4598,7 @@ class PDFModel:
         self.vector_editing_blocked = LATCH_RESTORE_MISMATCH
         return False
     _VECTOR_CACHE_BYTES = 256 * 1024 * 1024
+    vector_last_click_probe_count = 0  # probes the last click rendered (B7 D8 cap: probe.MAX_PROBES)
 
     def install_vector_index(self, page_num: int, index: Any) -> None:
         """Keep the scanned index of ``page_num`` (1-based) for queries.  LRU by ``index.nbytes`` (256 MB).
@@ -4609,6 +4610,13 @@ class PDFModel:
         if hasattr(index, "paths"):
             vector_queries.warm(index)  # the first click pays no array build (50 ms gate)
         cache[page_num] = (self.handle_generation, self.content_revision, index)
+        self._trim_vector_cache()
+
+    def _trim_vector_cache(self) -> None:
+        """Evict the oldest indexes (with their query caches and page ink) beyond the byte budget; keeps the newest."""
+        from model.vector_paths import index as vector_queries
+
+        cache = self.__dict__.setdefault("_vector_indexes", {})
 
         def cost(entry: Any) -> int:
             return int(getattr(entry[2], "nbytes", 0)) + (vector_queries.resident_bytes(entry[2]) if hasattr(entry[2], "paths") else 0)
@@ -4655,6 +4663,32 @@ class PDFModel:
         y = unrotated_to_visual_point(page, fitz.Point(0, 1))
         return (x.x - o.x, x.y - o.y, y.x - o.x, y.y - o.y, o.x, o.y)
 
+    def _vector_page_ink(self, page_num: int, index: Any) -> Any | None:
+        """The real-ink gate and probe of a click (B7 D8), built once per installed index from the live page on this
+        (GUI) thread and kept in the index's query cache, so it goes stale exactly when the index does.  ``None`` when the
+        page cannot be read or no longer matches the index: the click then keeps the bytes-only test."""
+        from model.vector_paths import index as vector_queries
+        from model.vector_paths import probe
+
+        known = vector_queries.cached_ink(index)
+        if known is not None:
+            return known
+        try:
+            streams, _frame = self.vector_page_source(page_num)
+            assert self.doc is not None  # vector_page_source checked it
+            ink = probe.PageInk(self.doc[page_num - 1], streams)
+        except Exception:  # noqa: BLE001 - a refused or unreadable page keeps the bytes-only test
+            logger.warning("no page ink for page %s: clicks keep the bytes-only test", page_num, exc_info=True)
+            return None
+        if not probe.matches(index, ink):
+            return None
+        vector_queries.attach_ink(index, ink)
+        cache = self.__dict__.setdefault("_vector_indexes", {})
+        if page_num in cache:
+            cache[page_num] = cache.pop(page_num)  # most recently used: the trim below never evicts the page in hand
+        self._trim_vector_cache()  # the display list now counts against the cache budget
+        return ink
+
     def vector_select(self, query: VectorSelectionQuery) -> VectorSelectionInfo | None:
         """Apply ``query`` (visual coordinates) to the installed index of its page; ``None`` without one."""
         import hashlib
@@ -4679,7 +4713,11 @@ class PDFModel:
             how = "replace"
         else:
             r = visual_to_unrotated_rect(page, fitz.Rect(*query.rect))  # normalised: min/max after the quarter turn
-            fresh, skipped = vector_queries.select_counting_skipped(index, (r.x0, r.y0, r.x1, r.y1), float(query.tolerance), mode)  # type: ignore[arg-type]
+            ink = self._vector_page_ink(query.page_num, index) if mode == "click" else None
+            fresh, skipped = vector_queries.select_counting_skipped(
+                index, (r.x0, r.y0, r.x1, r.y1), float(query.tolerance), mode, ink=ink,  # type: ignore[arg-type]
+            )
+            self.vector_last_click_probe_count = ink.last_probe_count if ink is not None else 0
             how = query.combine
         state = self.__dict__.get("_vector_selection")
         same_index = state is not None and state[0] == query.page_num and state[3] is index and state[4] == self.handle_generation

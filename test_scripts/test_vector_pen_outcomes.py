@@ -16,6 +16,7 @@ from model.vector_paths import transport
 from model.vector_paths.edit import plan_delete
 from model.vector_paths.extgstate import resolve_extgstate
 from model.vector_paths.index import select
+from model.vector_paths.probe import PageInk
 from model.vector_paths.scan import PAINT_NAMES, PathFlag, scan_page
 
 
@@ -129,7 +130,23 @@ def _stroke_pdf(stroke, paint="S"):
         frame = page.transformation_matrix
         pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), colorspace=fitz.csGRAY, alpha=False)
         streams = (doc.xref_stream(xref),)
+        _INKS[streams] = PageInk(doc[0], streams)
     return streams, frame, pix
+
+
+_INKS: dict[tuple[bytes, ...], PageInk] = {}  # by the streams the page was built from
+_KEEP: list = []
+
+
+def _ink_for(streams):
+    """The page ink of a page holding ``streams`` (a delete-derived index gets its own page)."""
+    if streams not in _INKS:
+        doc = fitz.open()
+        page = doc.new_page(width=PAGE, height=PAGE)
+        _install_stream(doc, page, streams[0])
+        _KEEP.append(doc)
+        _INKS[streams] = PageInk(doc[0], streams)
+    return _INKS[streams]
 
 
 def _oracle(stroke):
@@ -145,7 +162,8 @@ def _oracle(stroke):
             for ix in range(math.floor(ZOOM * (x - tol)), math.floor(ZOOM * (x + tol)) + 1):
                 dx = max(ix / ZOOM - x, 0.0, x - (ix + 1) / ZOOM)
                 dy = max(iy / ZOOM - y, 0.0, y - (iy + 1) / ZOOM)
-                if math.hypot(dx, dy) <= tol and ink[iy, ix]:
+                # tolerance 0: the pixel holding the point; else a pixel only touching the circle is out (both sides)
+                if (tol == 0 or math.hypot(dx, dy) < tol) and ink[iy, ix]:
                     return True
         return False
 
@@ -159,7 +177,7 @@ def _picked(mask):
 
 
 def _mask(index, point, tol, streams):
-    return select(index, (*point, *point), tol, "click", streams=streams)
+    return select(index, (*point, *point), tol, "click", ink=_ink_for(tuple(streams)))
 
 
 def _serialized(index):

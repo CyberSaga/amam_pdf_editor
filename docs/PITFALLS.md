@@ -6663,12 +6663,24 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 
 ## MuPDF drops a stroke's joins outside a tiny render clip
 
-**Area:** Vector ink probe (`model/vector_paths/probe.py::ink`).
+**Area:** Vector ink probe (`model/vector_paths/probe.py`, `PageInk.region` and `Region.row_meets_ink`).
 
 **Symptom:** A click on a miter spike, for example 8 pt from the vertex of a 10 pt closed `s` triangle, rendered white into a 2 × 2 pt clip but black into a 12 × 8 pt clip and on the full page. The probe missed ink the user sees.
 
 **Cause:** Measured on MuPDF 1.27, not read from its source. The stroker skips a segment, and the join at its end, when the segment lies farther than about half the line width outside the clip. A join's ink can reach up to the miter limit times half the width from its vertex. A square cap reaches √2 times the half width.
 
-**Fix:** Widen the render clip by the row's page-space reach (half width × max(√2 for a square cap, the miter limit for a miter join)), plus two probe pixels, and read only the pixels near the click. This costs under 1 ms up to a 256 pt margin. The test oracle renders the whole page as is and with the row's paint replaced by `n`. Do not let the oracle render into the click clip: both renders would drop the same spike, and the test would agree with the bug.
+**Fix:** Widen the render clip by the row's page-space reach (half width × max(√2 for a square cap, the miter limit for a miter join)), plus two probe pixels, and read only the pixels near the click. D8: the real page and the probe share one clip, widened by the largest candidate reach up to `MAX_PAD` (16 pt), so both drop or keep the same spike; a spike farther than that can be missed (never selected blank). The test oracle renders the whole page as is and with the row's paint replaced by `n`. Do not let the oracle render into the click clip: both renders would drop the same spike, and the test would agree with the bug.
 
 **File:** model/vector_paths/probe.py, model/vector_paths/index.py (`_click_arrays` reach), test_scripts/test_vector_ink_probe.py (`closed-s-miter`).
+
+## MuPDF culls round dots and off-page lone paths from clipped renders
+
+**Area:** Vector click (`model/vector_paths/probe.py`, D8).
+
+**Symptom:** A click on a visible round-cap dot (`8 w 1 J 20 20 m 30 20 l 50 50 m h S`) found no ink in the clipped render of either the real page or the probe; a fill 0.02 pt past the CropBox, visible in the page's last partial pixel, rendered white when it was the probe page's only content. Separately, a probe read on white disagreed with the transparent-paper oracle on a single faint edge pixel.
+
+**Cause:** Measured on MuPDF 1.27. A path's bounds leave out its `m h` dots, so any clip that misses the path's other segments culls the dot (a full-page render draws it; a lone `m h` path is never drawn). A page whose only path lies outside the page box draws nothing; beside any other content the same path is drawn. Faint coverage rounds to 254 on white but to alpha 0 on transparent paper, and the other way round.
+
+**Fix:** Probe stored dots as zero-length `m l` strokes (drawn under any clip, same pen and CTM) and let their own ink near the click decide. Start every probe with an empty white fill. Render each probe both ways and read it on white where the real page is painted, as coverage where it is bare. Never compare a clipped render against a full render without checking these three cases.
+
+**File:** model/vector_paths/probe.py, model/vector_paths/index.py (`_has_dot`), test_scripts/test_vector_real_ink.py (`round-dot`, `round-dot-on-paper`, `fractional-crop-edge`).
