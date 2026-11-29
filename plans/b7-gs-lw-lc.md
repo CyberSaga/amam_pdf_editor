@@ -1,7 +1,7 @@
 # B7 follow-up: resolve ExtGState /LW and /LC for the vector index (separate round, owner go-ahead 2026-11-28)
 
 ## Current state (at most 40 lines)
-- 11-30 D8 slice in lane/ink-real (worktree wt_gs_opus, from d5115c12): real-page ink gate + same-box probe, wired into PDFModel.vector_select, Opus #4 (malformed indirect state) and #5 (resident_bytes after a probe click) fixed. Next (§3.8 of plans/owner-load-reduction.md): merge lane/owner-ask, full suite, Astra once, at most one fix round, push.
+- 11-30 D8 slice in lane/ink-real (worktree wt_gs_opus): 7dda4dae D8, 96313646 merge of lane/owner-ask, 32738b6d, fix round 878e5aa3 (suite 18083/0). Astra after the fix round: REQUEST CHANGES, 5 must-fix (clipped dot over an underlay, 64+ distinct rejected rows, gate at 10 pt below 30 % zoom, near-equal opaque colours, 95 ms on 3,000 distinct overlapping strokes) plus the two D4 classes. Stopped per §3.8: owner item OA-20261130-01 (accept and push vs another design round). Nothing pushed.
 - Step 1 and the single review fix round are in this lane. Production scanners still get the empty default. Vector index schema 2 carries per-row stroke pen metadata across the child result.
 - The step 1 fix restores bytes-only dot emission in both scanners. A clipped dot whose cap depends on the snapshot still requires visibility proof. The reference scanner defaults to the empty table.
 - Owner 11-28: "gs 的 /LC、/LW 允許另開一輪". Design by Astra (effort xhigh) below.
