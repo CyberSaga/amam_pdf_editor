@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 795 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 796 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -800,3 +800,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6652 | The vector ink probe draws on its own document, never the live handle | Vector click picking (`model/vector_paths/probe.py`, B7 D6). |
 | 6664 | MuPDF drops a stroke's joins outside a tiny render clip | Vector ink probe (`model/vector_paths/probe.py`, `PageInk.region` and `Region.row_meets_ink`). |
 | 6676 | MuPDF culls round dots and off-page lone paths from clipped renders | Vector click (`model/vector_paths/probe.py`, D8). |
+| 6688 | MuPDF hairlines render differently in every clip | Vector click oracle and gate (`model/vector_paths/probe.py`, `test_scripts/test_vector_real_ink.py`). |

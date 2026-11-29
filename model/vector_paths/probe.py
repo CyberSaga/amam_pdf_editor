@@ -40,7 +40,10 @@ MAX_TOLERANCE = 10.0  # pt (view zoom below 30 %: 3 px > 10 pt); a wider click k
 # Measured 11-30 on the CAD page: the display-list render costs per path in the clip, 40 ms max at 10 pt, 100 ms at
 # 30 pt; at that zoom one screen pixel is over 3 pt, coarser than the over-selection the gate removes.
 MAX_PAD = 16.0  # pt; stroke reach beyond this is culled alike in both renders (a far miter spike can be missed)
-MAX_PROBES = 64  # per click; later candidates keep the bytes-only test (still behind the gate)
+MAX_PROBES = 64  # distinct renders per click (identical rows share one); past it a probeable row is not picked
+VISIBLE = 8  # of 255: a smaller change is not ink.  Faint edge coverage of the same path differs between a clipped
+# and a full-page render by a level or two (a hairline measured 11-30: alpha 1 on the page, 0 in a clip), and the
+# viewer's own tiles are clipped renders, so sub-visible pixels are not stable evidence either way.
 _NUMBER_LIMIT = 2147483648.0  # MuPDF mis-reads a real at or beyond 2**31 (scan._MUPDF_REAL_LIMIT)
 _FILL_ONLY = frozenset({"f", "F", "f*"})
 
@@ -92,6 +95,8 @@ class PageInk:
         self.streams: tuple[bytes, ...] = tuple(streams)
         self.digests = tuple(hashlib.sha256(s).digest() for s in self.streams)
         self.last_probe_count = 0
+        self.probes_left = MAX_PROBES
+        self.seen: dict[bytes, bool] = {}  # this click's verdicts by probe content: identical rows render once
         with _lock:
             self._list = page.get_displaylist(annots=False)
         self._rect = fitz.Rect(page.rect)
@@ -119,6 +124,12 @@ class PageInk:
         # what this object keeps beyond the index: the streams, and the display list (measured below)
         self.nbytes = sum(len(s) for s in self.streams) * 3
 
+    def begin_click(self) -> None:
+        """A new click: one probe budget for all of its passes."""
+        self.probes_left = MAX_PROBES
+        self.last_probe_count = 0
+        self.seen = {}
+
     @property
     def can_probe(self) -> bool:
         return self._probe is not None
@@ -145,7 +156,8 @@ class PageInk:
         if tuple(pix.irect) != (cx0, cy0, cx1, cy1) or pix.n != 4:
             return None
         rgba = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, : 4 * pix.width]
-        real = rgba.reshape(pix.height, pix.width, 4)[:, :, 3] != 0  # painted at all: a white fill counts, paper not
+        alpha = rgba.reshape(pix.height, pix.width, 4)[:, :, 3]
+        real = alpha >= VISIBLE  # painted: a white fill counts, paper and sub-visible coverage do not
         xs = np.arange(cx0, cx1, dtype=np.float64)
         ys = np.arange(cy0, cy1, dtype=np.float64)
         if tol == 0:
@@ -154,11 +166,11 @@ class PageInk:
             dx = np.maximum(np.maximum(xs / z - q.x, q.x - (xs + 1) / z), 0.0)
             dy = np.maximum(np.maximum(ys / z - q.y, q.y - (ys + 1) / z), 0.0)
             near = dx[None, :] ** 2 + dy[:, None] ** 2 < tol * tol  # a pixel that only touches the circle is out
-        return Region(self, clip, (cx0, cy0, cx1, cy1), real, near, z)
+        return Region(self, clip, (cx0, cy0, cx1, cy1), real, near, z, alpha == 255)
 
     def _render_row(
-        self, content: bytes, clip: Any, irect: tuple[int, int, int, int], zoom: float, paper: bool,
-    ) -> tuple[np.ndarray, np.ndarray | None] | None:
+        self, content: bytes, clip: Any, irect: tuple[int, int, int, int], zoom: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
         """(ink over paint, ink over paper) of the row alone: black on white, and its coverage on transparent paper.
         MuPDF rounds faint edge coverage differently in the two (measured 11-30), and each matches the real page
         where the page beneath is painted or bare respectively."""
@@ -170,19 +182,14 @@ class PageInk:
             try:
                 doc.update_stream(xref, content)
                 grey = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=False)
-                cover = (page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=True)
-                         if paper else None)
+                cover = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=True)
             except Exception as exc:  # noqa: BLE001 - MuPDF errors vary by build; the caller keeps the old test
                 logger.debug("ink probe failed: %s", exc)
                 return None
-        if tuple(grey.irect) != irect or grey.n != 1:
+        if tuple(grey.irect) != irect or grey.n != 1 or tuple(cover.irect) != irect or cover.n != 2:
             return None
-        over_paint = np.frombuffer(grey.samples, dtype=np.uint8).reshape(grey.height, grey.stride)[:, : grey.width] != 255
-        if cover is None:
-            return over_paint, None
-        if tuple(cover.irect) != irect or cover.n != 2:
-            return None
-        over_paper = np.frombuffer(cover.samples, dtype=np.uint8).reshape(cover.height, cover.stride)[:, 1 : 2 * cover.width : 2] != 0
+        over_paint = np.frombuffer(grey.samples, dtype=np.uint8).reshape(grey.height, grey.stride)[:, : grey.width] <= 255 - VISIBLE
+        over_paper = np.frombuffer(cover.samples, dtype=np.uint8).reshape(cover.height, cover.stride)[:, 1 : 2 * cover.width : 2] >= VISIBLE
         return over_paint, over_paper
 
 
@@ -191,9 +198,10 @@ class Region:
 
     def __init__(
         self, owner: PageInk, clip: Any, irect: tuple[int, int, int, int], painted: np.ndarray, near: np.ndarray,
-        zoom: float,
+        zoom: float, opaque: np.ndarray,
     ) -> None:
         self.owner, self.clip, self.irect, self.painted, self.near, self.zoom = owner, clip, irect, painted, near, zoom
+        self.opaque = opaque  # fully covered pixels: a row's ink there shows as a blend, elsewhere as coverage
         self.ink = painted & near
 
     def any(self) -> bool:
@@ -215,15 +223,30 @@ class Region:
         dots = _dot_content(index, i)
         if dots is None:
             return None
+        key = content + dots
+        known = self.owner.seen.get(key)
+        if known is not None:
+            return known
+        if self.owner.probes_left <= 0:
+            return False  # over budget: never picked, never handed to the radius test
+        self.owner.probes_left -= 1
+        found = self._meets(content, dots)
+        if found is not None:
+            self.owner.seen[key] = found
+        return found
+
+    def _meets(self, content: bytes, dots: bytes) -> bool | None:
         rendered = self.owner._render_row(
-            self.owner._anchor + content + dots, self.clip, self.irect, self.zoom, paper=bool(dots),
+            self.owner._anchor + content + dots, self.clip, self.irect, self.zoom,
         )
         if rendered is None:
             return None
         over_paint, over_paper = rendered
-        if over_paper is not None:  # the real render cannot show the dot: its own ink, over paint or paper as the page has it here
-            return bool((np.where(self.painted, over_paint, over_paper) & self.near).any())
-        return bool((over_paint & self.ink).any())
+        # where the page beneath is fully painted the row shows as a blend (read on white), elsewhere as coverage
+        own = np.where(self.opaque, over_paint, over_paper)
+        if dots:  # the real render cannot show the dot: its own ink near the click decides
+            return bool((own & self.near).any())
+        return bool((own & self.ink).any())
 
 
 def _pen_operators(index: VectorIndex, i: int) -> bytes | None:

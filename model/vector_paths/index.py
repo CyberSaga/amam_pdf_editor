@@ -180,7 +180,10 @@ def select(
     """Bool mask over paths; non-editable rows are never set.  ``ink`` enables the real-ink gate and probe for a click."""
     if not len(index.paths):
         return np.zeros(0, dtype=bool)
-    return _select(index, rect, tolerance, mode, _editable(index), _ink(index, ink))
+    source = _ink(index, ink)
+    if source is not None:
+        source.begin_click()
+    return _select(index, rect, tolerance, mode, _editable(index), source)
 
 
 def select_counting_skipped(
@@ -197,6 +200,8 @@ def select_counting_skipped(
             raise ValueError(f"unknown mode {mode!r}")
         return np.zeros(0, dtype=bool), 0
     source = _ink(index, ink)
+    if source is not None:
+        source.begin_click()  # one probe budget across both passes below
     editable = _editable(index)
     countable = _countable(index)
     cache = _cached(index)
@@ -286,10 +291,12 @@ def _click(
 ) -> np.ndarray:
     paths = index.paths
     out = np.zeros(len(paths), dtype=bool)
+    gated = source is not None
+    if source is not None:
+        tol = min(tol, probe.MAX_TOLERANCE)  # a wider click (zoomed far out) is gated at 10 pt, never ungated
     bbox, codes, stroke_row, fill_row, half, reach, probe_row = _click_arrays(index)
     legacy = np.where(stroke_row, np.maximum(tol, half), tol) + np.where(fill_row, CUBIC_EXTRA, 0.0)
-    gated = source is not None and tol <= probe.MAX_TOLERANCE
-    probed = probe_row if gated and source is not None and source.can_probe else np.zeros(len(paths), dtype=bool)
+    probed = probe_row if source is not None and source.can_probe else np.zeros(len(paths), dtype=bool)
     radius = np.where(probed, reach + tol, legacy)
     near = (
         editable
@@ -299,11 +306,12 @@ def _click(
         & (bbox[:, 1] - radius <= py)
         & (bbox[:, 3] + radius >= py)
     )
-    dot_hit = _dot_click_rows(index, px, py, tol, half, editable)  # also the fallback of a probe that cannot answer
+    dot_hit = _dot_click_rows(index, px, py, tol, half, editable)
     candidates = np.flatnonzero(near | dot_hit)[::-1]  # topmost (largest row) first
+    has_dot = _has_dot(index)
     region = None
-    if gated and source is not None:
-        source.last_probe_count = 0
+    blank = False
+    if source is not None:
         if candidates.size == 0:
             return out
         pad = float(reach[candidates[probed[candidates]]].max()) if bool(probed[candidates].any()) else 0.0
@@ -311,33 +319,34 @@ def _click(
             region = source.region(px, py, tol, pad)
         except Exception:  # noqa: BLE001 - a MuPDF render error: keep the bytes-only test, never fail the click
             logger.warning("real-page ink render failed; this click keeps the bytes-only test", exc_info=True)
-            region = None
             gated = False
-        if not gated:
-            pass
-        elif region is None or not (region.any() or bool(_has_dot(index)[candidates].any())):
-            return out  # the real page has no ink near the click: nothing is picked (D8 gate)
-    probes = 0
+        if gated:
+            if region is None:
+                return out  # the click square is off the page
+            blank = not region.any()
+            if blank and not bool((has_dot & probed)[candidates].any()):
+                return out  # the real page has no ink near the click: nothing is picked (D8 gate)
     for i in candidates:
         row = int(i)
-        if region is not None and not region.any() and not dot_hit[row] and not probed[row]:
-            continue  # blank real page here; only a round dot (which a clipped render cannot show) may still win
-        if (region is not None and probed[row] and not _has_dot(index)[row]
-                and not _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol + float(reach[row]), 0.0)):
-            continue  # no segment within its reach of the click: its ink cannot be there (cheap, exact lower bound)
-        if region is not None and probed[row] and probes < probe.MAX_PROBES:
-            probes += 1
-            found = region.row_meets_ink(index, row)
-            if found is not None:
-                if found:
-                    out[row] = True
-                    break
-                continue
+        if gated and source is not None and region is not None:
+            if probed[row]:
+                if not has_dot[row] and not _row_hits(
+                    index, row, PAINT_NAMES[int(codes[row])], px, py, tol + float(reach[row]), 0.0,
+                ):
+                    continue  # no segment within its reach of the click: its ink cannot be there (exact lower bound)
+                found = region.row_meets_ink(index, row)  # over its budget: False, never the radius test
+                if found is not None:
+                    if found:
+                        out[row] = True
+                        break
+                    continue
+            if blank:
+                continue  # bare paper here: only a probed round dot (a clipped render cannot show it) may win
         if dot_hit[row] or _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol, float(half[row])):
             out[row] = True
             break
-    if source is not None and region is not None:
-        source.last_probe_count = probes
+    if source is not None:
+        source.last_probe_count = probe.MAX_PROBES - source.probes_left
     return out
 
 

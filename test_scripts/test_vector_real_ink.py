@@ -44,6 +44,8 @@ class Case:
     crop: tuple[float, float, float, float] | None = None
     rotate: int = 0
     underlay: bool = True  # False: row 0 is an empty path (bare paper everywhere else)
+    step: float = 1.25  # sampling step (pt); 0.25 = every pixel corner, plus a point inside every pixel
+    one_q: bool = False  # all rows inside one q/Q (a clip row then clips the rows after it)
 
 
 CASES = {
@@ -55,6 +57,14 @@ CASES = {
     "mediabox-origin-miter": Case(("0 G 8 w 0 J 0 j 100 60 m 130 90 l 160 60 l {P}",), ("S",), (40, 0, 120, 70),
                                   box=(50, 30, 250, 150)),
     "sloped-hairline": Case(("0 G 0 w 3 5 m 97 91 l {P}",), ("S",), (0, 84, 16, 98), box=(0, 0, 100, 100)),
+    # every pixel of both hairline ends, over paper and over the underlay (Astra D8 #4: (94.125, 11.375) on paper)
+    "sloped-hairline-paper-dense": Case(("0 G 0 w 3 5 m 97 91 l {P}",), ("S",), (86, 2, 100, 16), box=(0, 0, 100, 100),
+                                        underlay=False, step=0.25),
+    "sloped-hairline-grey-dense": Case(("0 G 0 w 3 5 m 97 91 l {P}",), ("S",), (0, 84, 12, 98), box=(0, 0, 100, 100),
+                                       step=0.25),
+    # a dot whose own clip hides it: blank paper, never picked (Astra D8 #1)
+    "clipped-dot-on-paper": Case(("0 0 10 10 re W {P}", "0 G 8 w 1 J 20 20 m 30 20 l 50 50 m h {P}"), ("n", "S"),
+                                 (44, 44, 56, 56), underlay=False, one_q=True),
     "anisotropic-dash": Case(("q 2 0 0 .5 0 0 cm 0 G 8 w 0 J [3 2] 0 d 10 100 m 50 100 l {P} Q",), ("S",),
                              (15, 40, 105, 56)),
     "occluded-under-butt": Case(("0.3 G 20 w 2 J 40 60 m 100 60 l {P}", "0 G 10 w 0 J 40 64 m 100 64 l {P}"),
@@ -78,17 +88,24 @@ class Page:
         self.streams = (self.doc.xref_stream(self.page.get_contents()[0]),)
         n_rows = 1 + len(case.rows)
         self.full = self._render(self.doc)
+        self.unstable = np.zeros(self.full.shape[:2], dtype=bool)  # filled for cases that ask (hairlines)
         self.without = []  # per row: the pixels its removal changes
         for r in range(n_rows):
             with self._doc(r) as other:
-                self.without.append((self.full != self._render(other)).any(axis=2))
+                change = np.abs(self.full.astype(np.int16) - self._render(other).astype(np.int16))
+                self.without.append((change >= probe.VISIBLE).any(axis=2))  # a smaller change is not visible ink
+                if case.step < 1:
+                    for offset in (0.0, 1.5, 3.0, 4.5):  # pixels whose visible change depends on how the page is tiled
+                        tiled = (np.abs(self._tiled(self.doc, offset) - self._tiled(other, offset)) >= probe.VISIBLE).any(axis=2)
+                        self.unstable |= tiled != self.without[-1]
 
     def body(self, drop: int | None) -> str:
         x0, y0, x1, y1 = self.case.box
         under = f"0.8 g {x0} {y0} {x1 - x0} {y1 - y0} re " if self.case.underlay else f"0.8 g {x0} {y0} 1 1 re "
         parts = [under + ("n" if drop == 0 else "f")]
-        for k, (row, paint) in enumerate(zip(self.case.rows, self.case.paints, strict=True), start=1):
-            parts.append("q " + row.replace("{P}", "n" if drop == k else paint) + " Q")
+        rows = [row.replace("{P}", "n" if drop == k else paint)
+                for k, (row, paint) in enumerate(zip(self.case.rows, self.case.paints, strict=True), start=1)]
+        parts += ["q " + " ".join(rows) + " Q"] if self.case.one_q else ["q " + row + " Q" for row in rows]
         return " ".join(parts)
 
     def _doc(self, drop: int | None):
@@ -105,6 +122,24 @@ class Page:
         if self.case.rotate:
             doc.xref_set_key(page.xref, "Rotate", str(self.case.rotate))
         return doc
+
+    @staticmethod
+    def _tiled(doc, offset: float) -> np.ndarray:
+        """The page composed from 6 pt clipped renders (a viewer's tiles), on transparent paper."""
+        page = doc[0]
+        full = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), alpha=True)
+        out = np.zeros((full.height, full.width, 4), dtype=np.int16)
+        w, h = page.rect.width, page.rect.height
+        for x in np.arange(-offset, w, 6.0):
+            for y in np.arange(-offset, h, 6.0):
+                clip = fitz.Rect(max(x, 0), max(y, 0), min(x + 6, w), min(y + 6, h))
+                if clip.is_empty:
+                    continue
+                pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), clip=clip, alpha=True)
+                x0, y0 = pix.irect[0], pix.irect[1]
+                tile = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.stride)[:, : 4 * pix.width]
+                out[y0 : y0 + pix.height, x0 : x0 + pix.width] = tile.reshape(pix.height, pix.width, 4)
+        return out
 
     @staticmethod
     def _render(doc) -> np.ndarray:
@@ -132,6 +167,15 @@ class Page:
                 return r
         return None
 
+    def touches_unstable(self, visual: tuple[float, float], tol: float) -> bool:
+        if not self.unstable.any():
+            return False
+        vx, vy = visual
+        h, w = self.unstable.shape
+        x0, x1 = max(math.floor(ZOOM * (vx - tol)) - 1, 0), min(math.floor(ZOOM * (vx + tol)) + 2, w)
+        y0, y1 = max(math.floor(ZOOM * (vy - tol)) - 1, 0), min(math.floor(ZOOM * (vy + tol)) + 2, h)
+        return bool(self.unstable[y0:y1, x0:x1].any())
+
     def unrotated(self, visual: tuple[float, float]) -> tuple[float, float]:
         p = fitz.Point(*visual) * self.page.derotation_matrix
         return (p.x, p.y)
@@ -139,8 +183,9 @@ class Page:
     def points(self) -> list[tuple[float, float]]:
         x0, y0, x1, y1 = self.case.area
         pts = []
-        for x in np.arange(x0, x1 + 1e-9, 1.25):  # 1.25 pt = five pixels: lands on exact pixel edges
-            for y in np.arange(y0, y1 + 1e-9, 1.25):
+        step = self.case.step  # a multiple of 0.25 pt: lands on exact pixel edges
+        for x in np.arange(x0, x1 + 1e-9, step):
+            for y in np.arange(y0, y1 + 1e-9, step):
                 pts.append((float(x), float(y)))
                 pts.append((float(x) + 0.125, float(y) + 0.375))  # and inside pixels
         return pts
@@ -166,7 +211,8 @@ def _pick(index, page: Page, ink, visual, tol) -> int | None:
 def test_the_oracle_sees_every_row_somewhere_and_blank_somewhere(name):
     page = _page(name)
     seen = {page.expected(v, 0.0) for v in page.points()}
-    assert set(range(len(page.without))) <= seen | {0}, seen  # the fixture really exercises its rows
+    if not name.startswith("clipped-"):  # a clipped-away row is meant to be invisible
+        assert set(range(len(page.without))) <= seen | {0}, seen  # the fixture really exercises its rows
     assert any(page.expected(v, 0.0) != len(page.without) - 1 for v in page.points())
 
 
@@ -179,12 +225,47 @@ def test_click_picks_what_the_real_page_shows(name, tol, fast):
     assert len(index.paths) == len(page.without)
     ink = probe.PageInk(page.page, page.streams)
     assert ink.can_probe
-    wrong = []
+    wrong, unstable = [], 0
     for v in page.points():
+        if page.touches_unstable(v, tol):
+            unstable += 1  # the page itself shows these pixels differently per render clip: no stable truth
+            continue
         want, got = page.expected(v, tol), _pick(index, page, ink, v, tol)
         if want != got:
             wrong.append((v, want, got))
+    assert unstable <= len(page.points()) // 2, unstable  # hairlines: MuPDF draws them differently per clip (PITFALLS)
     assert not wrong, f"{len(wrong)} wrong of {len(page.points())}: (visual point, oracle row, picked row) {wrong[:8]}"
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
+def test_a_click_wider_than_the_gate_is_gated_at_its_limit(fast):
+    page = _page("butt-rot90")
+    index = scan_page(page.streams, page.frame, accelerated=fast)
+    ink = probe.PageInk(page.page, page.streams)
+    wrong = [(v, page.expected(v, probe.MAX_TOLERANCE), _pick(index, page, ink, v, 30.0)) for v in page.points()[::7]]
+    wrong = [w for w in wrong if w[1] != w[2]]
+    assert not wrong, wrong[:8]
+
+
+@pytest.mark.parametrize("count", [63, 64, 65, 70])
+def test_over_the_probe_budget_no_row_falls_back_to_the_radius(count):
+    # many coincident butt strokes ending at x=80 over a grey fill; 4 pt past the end only the fill shows
+    rows = " ".join("q 0 G 10 w 0 J 20 50 m 80 50 l S Q" for _ in range(count))
+    doc = fitz.open()
+    page = doc.new_page(width=120, height=100)
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<< >>")
+    doc.update_stream(xref, ("0.8 g 0 0 120 100 re f " + rows).encode())
+    doc.xref_set_key(page.xref, "Contents", f"{xref} 0 R")
+    page = doc[0]
+    streams = (doc.xref_stream(xref),)
+    index = scan_page(streams, page_user_space_matrix(page))
+    ink = probe.PageInk(page, streams)
+    hits = np.flatnonzero(select(index, (84, 50, 84, 50), 3.0, "click", ink=ink)).tolist()
+    assert hits == [0]
+    assert ink.last_probe_count <= probe.MAX_PROBES
+    on = np.flatnonzero(select(index, (60, 50, 60, 50), 0.0, "click", ink=ink)).tolist()
+    assert on == [count]  # on the strokes: the topmost one
 
 
 def test_points_past_the_page_pick_nothing():
@@ -219,23 +300,6 @@ def test_the_probe_page_is_its_own_document_and_never_the_live_one():
     for v in page.points()[:50]:
         _pick(index, page, ink, v, 0.0)
     assert state() == before
-
-
-def test_probe_count_per_click_is_capped():
-    rows = " ".join(f"q 0 G 1 w 0 J 10 {10 + 0.01 * k} m 90 {10 + 0.01 * k} l S Q" for k in range(200))
-    doc = fitz.open()
-    page = doc.new_page(width=100, height=100)
-    xref = doc.get_new_xref()
-    doc.update_object(xref, "<< >>")
-    doc.update_stream(xref, ("0.8 g 0 0 100 100 re f q 1 1 0 RG 30 w 50 50 m 50 50.1 l S Q " + rows).encode())
-    doc.xref_set_key(page.xref, "Contents", f"{xref} 0 R")
-    page = doc[0]
-    streams = (doc.xref_stream(xref),)
-    index = scan_page(streams, page_user_space_matrix(page))
-    ink = probe.PageInk(page, streams)
-    select(index, (50, 99 - 50, 50, 99 - 50), 0.0, "click", ink=ink)  # under the lines' band? no: a blank-ish spot
-    select(index, (50, 40, 50, 40), 3.0, "click", ink=ink)
-    assert ink.last_probe_count <= probe.MAX_PROBES
 
 
 # ----------------------------------------------------------------------------- production path (PDFModel)

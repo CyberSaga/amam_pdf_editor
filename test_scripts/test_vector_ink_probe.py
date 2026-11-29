@@ -145,7 +145,7 @@ def _oracle_ink(name: str, point: tuple[float, float]) -> bool:
     visual = fitz.Point(*point) * on.page.rotation_matrix  # the pixmap is the visual (rotated) page
     ix, iy = math.floor(ZOOM * visual.x), math.floor(ZOOM * visual.y)
     assert 0 <= ix < on.pix.width and 0 <= iy < on.pix.height, point
-    return on.pix.pixel(ix, iy) != off.pix.pixel(ix, iy)
+    return abs(on.pix.pixel(ix, iy)[0] - off.pix.pixel(ix, iy)[0]) >= probe.VISIBLE  # fainter is not ink
 
 
 def _pick(index, point, streams, tol=0.0):

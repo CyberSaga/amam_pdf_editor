@@ -16,7 +16,7 @@ from model.vector_paths import transport
 from model.vector_paths.edit import plan_delete
 from model.vector_paths.extgstate import resolve_extgstate
 from model.vector_paths.index import select
-from model.vector_paths.probe import PageInk
+from model.vector_paths.probe import VISIBLE, PageInk
 from model.vector_paths.scan import PAINT_NAMES, PathFlag, scan_page
 
 
@@ -152,8 +152,9 @@ def _ink_for(streams):
 def _oracle(stroke):
     """Ink of the stroke row: its page rendered as is and with its paint replaced by n (the test's own source)."""
     on, off = _stroke_pdf(stroke)[2], _stroke_pdf(stroke, "n")[2]
-    ink = np.frombuffer(on.samples, np.uint8).reshape(on.height, on.width) != np.frombuffer(
-        off.samples, np.uint8).reshape(off.height, off.width)
+    # a change below probe.VISIBLE levels is not ink (faint edge coverage differs between clipped and full renders)
+    ink = np.abs(np.frombuffer(on.samples, np.uint8).reshape(on.height, on.width).astype(np.int16) - np.frombuffer(
+        off.samples, np.uint8).reshape(off.height, off.width).astype(np.int16)) >= VISIBLE
 
     def at(point, tol):
         # the pixel holding the point, and every pixel whose square comes within tol of it

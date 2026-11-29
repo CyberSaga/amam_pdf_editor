@@ -6684,3 +6684,15 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 **Fix:** Probe stored dots as zero-length `m l` strokes (drawn under any clip, same pen and CTM) and let their own ink near the click decide. Start every probe with an empty white fill. Render each probe both ways and read it on white where the real page is painted, as coverage where it is bare. Never compare a clipped render against a full render without checking these three cases.
 
 **File:** model/vector_paths/probe.py, model/vector_paths/index.py (`_has_dot`), test_scripts/test_vector_real_ink.py (`round-dot`, `round-dot-on-paper`, `fractional-crop-edge`).
+
+## MuPDF hairlines render differently in every clip
+
+**Area:** Vector click oracle and gate (`model/vector_paths/probe.py`, `test_scripts/test_vector_real_ink.py`).
+
+**Symptom:** A densely sampled sloped `0 w` line disagreed with the full-page oracle at single faint pixels, in both directions, even after a visibility threshold of 8/255.
+
+**Cause:** Measured on MuPDF 1.27: a hairline's anti-aliased pixels depend on the render clip. Composing the page from 6 pt tiles at four offsets changes the visible pixels around the line at 3.6 % of sample points (23 % within 2 pt). The viewer draws tiles too, so there is no single pixel truth there.
+
+**Fix:** Treat a change below `probe.VISIBLE` as no ink everywhere, and in the oracle skip points whose pixels change with tiling (asserting at most half are skipped). Do not chase hairline pixel exactness with more clip tricks.
+
+**File:** model/vector_paths/probe.py (`VISIBLE`), test_scripts/test_vector_real_ink.py (`Page._tiled`, `touches_unstable`).
