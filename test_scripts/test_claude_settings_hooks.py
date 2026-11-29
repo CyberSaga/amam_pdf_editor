@@ -50,6 +50,7 @@ EXPECTED: dict[str, dict[str, tuple[frozenset[str], str | None]]] = {
         "UserPromptSubmit": (frozenset(), "prompt"),
         "Stop": (frozenset(), "stop"),
     },
+    "owner_ask_guard.py": {"Stop": (frozenset(), None)},
 }
 
 # Files in scripts/hooks/ that are not Claude hook entry points.
