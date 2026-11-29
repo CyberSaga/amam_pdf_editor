@@ -41,7 +41,7 @@ ANSWER_RE = re.compile(r"^(yes|no)(?:\s*[.,;:(\-–—].*)?$", re.I)  # one answ
 RULE = (
     "two consecutive rounds on the same mechanism means stop patching instances: do not write the "
     "next revision; name the class, propose a check on the outcome instead of a longer list, or "
-    "measure the unknown, and tell the owner"
+    "measure the unknown, and run that check as the next step; ask the owner only when it changes U, R or S"
 )
 TEMPLATE = (
     "## Recurrence\n"

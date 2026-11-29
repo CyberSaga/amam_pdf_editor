@@ -145,7 +145,7 @@
 
 ### 3.7 實作者：只用 Opus（owner 11-29）
 
-- 實作和修正輪都在 lane worktree 由 `claude -p --model claude-opus-5-5 --effort high --permission-mode acceptEdits` 執行，不給 Agent 和 Workflow，跟 P1 比較時 Opus 那一邊的跑法相同。紅燈先行，一次一步。
+- 實作和修正輪都在 lane worktree 由 `OWNER_ASK_GUARD_MODE=off claude -p --model claude-opus-5-5 --effort high --permission-mode acceptEdits` 執行（實作者的問題回到主 session，不進你的佇列），不給 Agent 和 Workflow，跟 P1 比較時 Opus 那一邊的跑法相同。紅燈先行，一次一步。
 - 不再用 `codex exec` 呼叫 Sol 實作。
 - Astra 負責程式審查（節奏見 §3.8），並兼任 §3.4 的 Verification Reviewer（另開一次執行，使用另一份 prompt）。
 
@@ -220,6 +220,8 @@
   - 做好 `scripts/owner_ask.py`、`scripts/hooks/owner_ask_guard.py`（掛 Stop）、`plans/templates/` 兩份範本、CLAUDE.md 一行和 recurrence 句；測試 93 項，紅燈先行。
   - 決定（I）：重播語料與標籤放在 repo 外（使用者目錄 `.claude/owner-ask/`），因為內容是私人對話，也含本機路徑；重播測試標 `local_only`。
   - 決定（I）：原先「27 則正解／56 則量誤報」不成立。56 則裡有 37 則其實也在問你，只是你沒逐項回。改為：83 則全部由 Haiku 只看判準盲標（61 問／22 非問），偵測器命中但標「非問」的 4 則再由 Sonnet 盲判，2 則改為「問」，凍結後為 63 問／20 非問。27 則中有 3 則沒有提問（記錄決定、解釋、狀態），不算漏抓。§6 停止條件改為依標籤計。
+  - 決定（P）：上線時機不問你，依 §6（CAD 優先）與 §3.8：等原 session 下一次閒置、乾淨 worktree 全套通過後 ff 合併，生效時告訴你。誤建的佇列項 OA-20261130-01 已撤回。
+  - 決定（I）：`claude -p` 實作者不是 subagent，會被 hook 擋，所以啟動時設 `OWNER_ASK_GUARD_MODE=off`。
   - 結果：63/63 抓到，20 則非提問中誤報 2 則（≤ 3）。
   - Astra 審一次（must-fix 6、should-fix 3），一輪修正全部處理：佇列讀不到時放行不擋、重試的 stop 不讀佇列；只有 brief 此刻印出的那幾行可以提問（換掉問題或在真項目下加一行都會被擋）；欄位裡的換行字元攤平、只按實體行讀檔；到期的 U 預設在所有檢視一致生效、時間格式要合法；空白回答拒收；fence 只由同種、等長以上的符號關閉；寫入加檔案鎖；斷行的句子先接回再比對；「Can you confirm」算提問、「No action needs your approval」不算。重播結果不變。
   - 決定（I）：brief 的每一項帶佇列 ID；只有帶「未回覆 ID」的那一行和其下縮排行可以提問，標題本身不豁免。

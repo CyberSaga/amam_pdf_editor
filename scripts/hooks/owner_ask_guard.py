@@ -145,7 +145,8 @@ def decide(message: str, *, stop_hook_active: bool, allowed: set[str]) -> str | 
         "`python scripts/owner_ask.py add --class U|R|S --question ... --option-a ... --option-b ... "
         "--recommend ... --key ...`, then rewrite the message with the output of "
         "`python scripts/owner_ask.py brief`, pasted verbatim, as the only place the owner is asked. "
-        "If add refuses (cap or repeated key), follow its message."
+        "If add refuses (cap or repeated key), follow its message. When the owner answers an item, run "
+        "`python scripts/owner_ask.py answer <ID> --text ...` before acting on it."
     )
 
 
