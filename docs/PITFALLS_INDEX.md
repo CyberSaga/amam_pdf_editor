@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 788 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 790 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -793,3 +793,5 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6577 | A fixed 130 ms wait for a 100 ms QTimer misses it on Windows about one run in ten |  |
 | 6584 | OCR proof must use rendered pixels and the queue must acknowledge completed writes (B7) |  |
 | 6591 | The write-gate writer inventory missed methods that write through the exact helpers | Write gate inventory (test_scripts/test_vector_write_gate.py::writer_candidates), 2026-11-29. |
+| 6602 | A printed ExtGState /LC 1 can be a PDF real | Vector stroke selection and ExtGState resolution. |
+| 6614 | A visibility gate can drop existing literal-cap vector dots | Vector dot emission in scanners G and F. |

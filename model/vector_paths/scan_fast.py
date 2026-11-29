@@ -552,15 +552,17 @@ def scan_fast(
     frame: S.Frame,
     cancel: Callable[[], bool] | None,
     progress: Callable[[int, int], None] | None,
+    *,
+    extgstate: S.ExtGStateTable = S.EMPTY_EXTGSTATE,
 ) -> S.VectorIndex | None:
     """The index of data as G would build it, or None when F does not admit the page."""
     try:
-        return _scan(data, frame, cancel, progress)
+        return _scan(data, frame, cancel, progress, extgstate)
     except _NotAdmitted:
         return None
 
 
-def _scan(streams: tuple[bytes, ...], frame: S.Frame, cancel, progress) -> S.VectorIndex:
+def _scan(streams: tuple[bytes, ...], frame: S.Frame, cancel, progress, extgstate: S.ExtGStateTable) -> S.VectorIndex:
     if cancel is not None and cancel():
         raise S.VectorScanCancelled()
     joined = streams[0] if len(streams) == 1 else b"".join(streams)
@@ -576,7 +578,7 @@ def _scan(streams: tuple[bytes, ...], frame: S.Frame, cancel, progress) -> S.Vec
     del masked
     if cancel is not None and cancel():
         raise S.VectorScanCancelled()
-    index = _build(streams, joined, frame, sstarts, ops, cancel)
+    index = _build(streams, joined, frame, sstarts, ops, cancel, extgstate)
     if progress is not None:
         progress(total, total)
     return index
@@ -628,7 +630,10 @@ def _ctm_levels(n, nq, qpos, sdepth, q_parent, cm_ops, cm_scope, cm_level, m6, m
     return ctm_after, init
 
 
-def _build(streams, joined, frame, sstarts, ops: _Ops, cancel) -> S.VectorIndex:
+_EMPTY_DASH = re.compile(rb"\[(?:[\x00\t\n\f\r ]|%[^\r\n]*+)*+\]")
+
+
+def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtGStateTable) -> S.VectorIndex:
     fr = np.array(frame, np.float64)
     lim = S._F32_MAX
     code = _cat(ops.code, np.uint8)
@@ -765,21 +770,43 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel) -> S.VectorIndex:
     cum_np = np.cumsum(_NONPATH[code], dtype=np.int32)
     impure = (cum_np[paint_pos] - cum_np[fop]) > 0
     del cum_np, fev
-    w_pos = np.flatnonzero(code == W_)
     g_pos = np.flatnonzero(code == GS_)
-    set_pos = np.concatenate((w_pos, g_pos))
-    set_val = np.concatenate((vals[vstart[w_pos]].astype(np.float64), np.full(len(g_pos), np.nan)))
-    width_p = sticky(set_pos, set_val, pscope, paint_pos, 1.0)
-    j_pos = np.flatnonzero(code == 11)  # J: 0 butt, 1 round, 2 square; a gs makes it unknown (nan), never guessed round
-    cap_p = sticky(
-        np.concatenate((j_pos, g_pos)),
-        np.concatenate((vals[vstart[j_pos]].astype(np.float64), np.full(len(g_pos), np.nan))),
-        pscope,
-        paint_pos,
-        0.0,
-    )
+    pen_updates = []
+    if extgstate:
+        for i in np.searchsorted(nop, g_pos):
+            name = S._decode_name(joined[nsx[i] : nex[i]])
+            pen_updates.append(extgstate.get(name, S.UNKNOWN_PEN))
+
+    def pen_at(pos: np.ndarray, field: int, default: float) -> np.ndarray:
+        if pen_updates:
+            supplied = np.array([u[field] is not None for u in pen_updates], dtype=np.bool_)
+            gs_pos = g_pos[supplied]
+            gs_val = np.array([u[field] for u in pen_updates if u[field] is not None], dtype=np.float64)
+        else:
+            gs_pos, gs_val = g_pos, np.full(len(g_pos), np.nan)
+        return sticky(
+            np.concatenate((pos, gs_pos)),
+            np.concatenate((vals[vstart[pos]].astype(np.float64), gs_val)),
+            pscope, paint_pos, default,
+        )
+
+    w_pos = np.flatnonzero(code == W_)
+    j_pos = np.flatnonzero(code == 11)  # J
+    width_p = pen_at(w_pos, 0, 1.0)
+    cap_p = pen_at(j_pos, 1, 0.0)
     gs_p = sticky(g_pos, np.ones(len(g_pos)), pscope, paint_pos, 0.0) > 0
-    del set_pos, set_val, w_pos, g_pos
+    literal_width = (
+        sticky(
+            np.concatenate((w_pos, g_pos)), np.concatenate((np.ones(len(w_pos)), np.zeros(len(g_pos)))),
+            pscope, paint_pos, 1.0,
+        ) > 0
+        if len(g_pos) else np.ones(npath, dtype=np.bool_)
+    )
+    unknown_pos = g_pos[np.array([u is S.UNKNOWN_PEN for u in pen_updates], dtype=np.bool_)] if pen_updates else g_pos
+    unknown_stroke = sticky(unknown_pos, np.ones(len(unknown_pos)), pscope, paint_pos, 0.0) > 0
+    dash_pos = np.flatnonzero(code == D_)
+    dash_val = np.array([_EMPTY_DASH.match(joined, of[o]) is None for o in dash_pos])
+    dashed = sticky(dash_pos, dash_val, pscope, paint_pos, 0.0) > 0
 
     # ---- state G keeps beside the graphics state: clip, text, marked content, colour spaces
     if hist[CLIP_] + hist[CLIPS_]:
@@ -867,7 +894,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel) -> S.VectorIndex:
     csf_p = sticky(np.concatenate(fill_pos), np.concatenate(fill_val), pscope, paint_pos, 0.0) > 0 if fill_pos else np.zeros(npath, np.bool_)
     css_p = sticky(np.concatenate(stroke_pos), np.concatenate(stroke_val), pscope, paint_pos, 0.0) > 0 if stroke_pos else np.zeros(npath, np.bool_)
     anchored = gs_p | csf_p | css_p
-    del fill_pos, fill_val, stroke_pos, stroke_val, csf_p, css_p
+    del fill_pos, fill_val, stroke_pos, stroke_val, csf_p
 
     seg_chunks: list[np.ndarray | None] = []
     cub_chunks: list[np.ndarray | None] = []
@@ -1148,6 +1175,16 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel) -> S.VectorIndex:
     width = np.abs(width_p) * sigma
     if (width > lim).any():
         raise _NotAdmitted
+    det_p = tot_p[:, 0] * tot_p[:, 3] - tot_p[:, 1] * tot_p[:, 2]
+    stroke = np.isin(paint_code, (1, 2, 6, 7, 8, 9))
+    stroke_proved = (
+        stroke & ~(clipped_p | css_p | unknown_stroke | dashed)
+        & (np.abs(det_p) > S._SINGULAR_DET * np.maximum(1.0, sigma * sigma))
+    )
+    stroke_pen = np.empty(npath, dtype=S._STROKE_PEN_DT)
+    stroke_pen["width"] = np.where(stroke_proved, np.abs(width_p), np.nan)
+    stroke_pen["dashed"] = dashed
+    stroke_pen["legacy_curve_width"] = stroke_proved & literal_width
     struct = np.flatnonzero(isq | isQ)
     pair = np.flatnonzero((code[struct[:-1]] == Q_) & (code[struct[1:]] == QQ_)) if len(struct) > 1 else np.empty(0, np.int64)
     bq = struct[pair]
@@ -1237,15 +1274,21 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel) -> S.VectorIndex:
         dp = np.concatenate([a_[0] for a_ in dot_acc])
         ddx = np.concatenate([a_[1] for a_ in dot_acc])
         ddy = np.concatenate([a_[2] for a_ in dot_acc])
-        stroke = np.isin(paint_code, (1, 2, 6, 7, 8, 9))
         keep = (cap_p[dp] == 1.0) & (prim_count[dp] > 0) & stroke[dp]  # a lone "m h" paints nothing
+        if pen_updates:
+            # A gs wipes the bytes-only cap even when the snapshot keeps its current value.
+            literal_cap = sticky(
+                np.concatenate((j_pos, g_pos)), np.concatenate((np.ones(len(j_pos)), np.zeros(len(g_pos)))),
+                pscope, paint_pos, 1.0,
+            ) > 0
+            keep &= literal_cap[dp] | stroke_proved[dp]
         order = np.argsort(dp[keep], kind="stable")
         dp, ddx, ddy = dp[keep][order], ddx[keep][order], ddy[keep][order]
         dots = np.zeros(len(dp), dtype=S._DOT_DT)
         dots["path"], dots["x"], dots["y"] = dp, ddx, ddy
         dots["subpath"] = np.arange(len(dp)) - np.searchsorted(dp, dp, side="left")
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes + dots.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes, tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots)
+    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes, tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, stroke_pen)
 
 
 def _finish_empty(frame, digests, stream_table, total: int) -> S.VectorIndex:
@@ -1254,8 +1297,10 @@ def _finish_empty(frame, digests, stream_table, total: int) -> S.VectorIndex:
     segments = np.zeros(0, dtype=S._SEG_DT)
     blocks = np.zeros(0, dtype=S._BLOCK_DT)
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True)
+    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True, stroke_pen=np.empty(0, dtype=S._STROKE_PEN_DT))
 
 
-def run(streams: Sequence[bytes], frame: S.Frame, cancel, progress) -> S.VectorIndex | None:
-    return scan_fast(tuple(streams), frame, cancel, progress)
+def run(
+    streams: Sequence[bytes], frame: S.Frame, cancel, progress, *, extgstate: S.ExtGStateTable = S.EMPTY_EXTGSTATE,
+) -> S.VectorIndex | None:
+    return scan_fast(tuple(streams), frame, cancel, progress, extgstate=extgstate)

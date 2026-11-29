@@ -1,16 +1,23 @@
 # B7 follow-up: resolve ExtGState /LW and /LC for the vector index (separate round, owner go-ahead 2026-11-28)
 
 ## Current state (at most 40 lines)
-- Owner 11-28: "gs 的 /LC、/LW 允許另開一輪". Design by Astra (effort xhigh) below; NOT implemented.
-- Today: a gs sets width and cap to NaN in scan.py and scan_fast.py (only the centre line is selectable, no round dots).
+- Step 1 implementation and raster tests are in the worktree. Production scanners still get the empty default. The pen data is in-process until the source-identity and child work.
+- The step 1 fix restores bytes-only dot emission in both scanners. A clipped dot whose cap depends on the snapshot still requires visibility proof. The reference scanner defaults to the empty table.
+- Owner 11-28: "gs 的 /LC、/LW 允許另開一輪". Design by Astra (effort xhigh) below.
+- Before step 1, any gs set width and cap to NaN. Both scanners still do this for unresolved names.
 - The design needs more than the table lookup: (1) the resolved table must be part of the source identity (stream digests + frame + ExtGState digest), carried on the index, the selection and the plan, checked before the first write; (2) a stricter click test for strokes that gain hits, because the current circular radius already selects blank pixels (Astra probe: a point 2 pt past a butt end, and the narrow side of an anisotropic dot, were selected by both scanners and rendered white by MuPDF).
 - Child job schema 2 (payload head with the table and its digest), index schema 2, limits.
-- Owner decisions before implementation:
-  1. The dictionary allowlist (Astra: /LW, /LC, optional /Type, valid /ca; anything else -> NaN as today).
-  2. Resource budgets (Astra: 8 page-tree hops, 4 indirect hops, 4,096 entries, 127-byte names, 1 MiB table, 4 MiB head) and whether an over-budget page refuses or keeps today's bytes-only selection.
-  3. Whether the stricter hit test (segment strip within its endpoints, dot radius in user space) also replaces today's test for paths without gs (it fixes the over-select past a butt end).
-- Next step after the decisions: red-light tests in the order of section 5 below.
+- 11-29 owner: "驗證上面的數字是否還能更好，照建議實作". Lane: worktree wt_gs, branch lane/gs-lwlc from 470b9e0a.
+- Measured 11-29 (test_files, 4,422 PDFs; counts are /Type /ExtGState objects file-wide, not gs invocations): allowlist A (/LW /LC /Type /ca) admits 55 of 15,688 states and 0 of the 22 that set /LW or /LC. Widened allowlist B (below) admits 6,829 (44 %) and 12 of 22. Main gain: opacity/blend-only gs stops wiping the known width.
+- Budgets measured vs limit: page-tree depth 4 (8), name 36 B (127), est. table ~118 KB (1 MiB), entries 4,100 in one veraPDF limit-test fail file (4,096 -> that page falls back to bytes-only). Indirect hops seen only as 0/1, so the limit of 4 is not validated by data. Budgets kept.
 
+## Decisions (11-29)
+- D1 allowlist B (supersedes A): /LW (finite >= 0), /LC (PDF integer 0/1/2), optional /Type /ExtGState, /ca valid, /CA finite in (0,1], /BM /Normal or /Compatible (name or array starting with one), /SMask /None, /AIS false, /TR and /TR2 /Identity or /Default, /OP /op (booleans), /OPM (0/1), /SA (boolean), /SM /FL (finite >= 0), /RI (name), /LJ (0/1/2), /ML (finite >= 1). Device-only keys (/HT /HT2 /BG /BG2 /UCR /UCR2 /TK) and anything else -> NaN as today. Values read as typed MuPDF objects, never reparsed from printed text. /SMask /None does NOT clear soft-mask uncertainty carried from an earlier state.
+- D2 budgets as designed (8 / 4 / 4,096 / 127 B / 1 MiB / 4 MiB); over budget -> keep today's bytes-only selection (no refusal).
+- D3 the strict hit test (straight-segment strip within its endpoints, round dot by actual radius in user space) replaces today's test for all straight strokes, gs or not (fixes the over-select past a butt end). Flag PDF_EDITOR_VECTOR_EDIT stays OFF.
+- D4 scope: steps 1-3 of section 5 only, in model/vector_paths, with every production caller still passing an EMPTY table (no user-visible change). Section 3 (source identity, dispatch revision, stale refusal) and step 4 are the reader-revision class that halted lane/b7-step3: held until the owner directs the class fix.
+- Stop rule (decided before the first review): one fix round per finding class; if Astra's review after that round has a must-fix in the same class, the lane halts into the briefing. Nothing pushed without the gate.
+- Next: sections 5.2 and 5.3 remain separate runs.
 ## Design (Astra, xhigh; paths made relative)
 
 ## Result
@@ -77,3 +84,9 @@ Tried to refute paint-time width, the safety of the current circular hit radius,
 
 ## Log
 - 11-28 design requested and recorded; no code.
+- 11-29 step 1 red, before source edits: `test_vector_gs_ink.py`, exit 1 (12 failed, 6 passed). Failing `test_stroke_click_agrees_with_sampled_ink` cases in both G and F: `gs-width`, `gs-round-dot`, `anisotropic-narrow-side`, `butt`, `dash-gap`, `opacity-only`. Raster assertions passed. The upper stroke selected instead of the lower fill on the blank probes, or the lower fill selected instead of the upper stroke on the ink probes.
+- 11-29 step 1 green: `test_vector_gs_ink.py` 18 passed, `test_vector_scan_fast.py` 2,660 passed. `test_exact_object_text.py`, `test_vector_dots.py` and `test_vector_page_source.py` had 166, 36 and 1 passes, respectively, and 21, 5 and 14 fixture setup errors due to Windows sandbox access denial on the pytest temporary root.
+- Step 1 review red, before the follow-up fix: four failures in G and F across `dash-centreline-gap` and `literal-cubic`. Zero tolerance now denies the dashed centreline fallback. Cubic chords retain the legacy radius where the stroke is proved and the byte stream already establishes width.
+- Step 1 final checks: 22 raster tests and 2,660 fast-scanner tests passed. The same 40 temporary-root setup errors blocked the remaining three files. Full-tree ruff, model/utils mypy and the PITFALLS index regeneration passed.
+- Step 1 clipped-dot and constructor fix, red before source edits (`test_vector_gs_ink.py` and `test_the_scanner_has_no_dead_tick_attribute`): `5 failed, 26 passed` (exit 1). Both scanners reported `AssertionError: assert 0 == 1` for the literal cap and for `J` after `gs`. The existing constructor test reported `TypeError: _Scanner.__init__() missing 1 required positional argument: 'extgstate'`.
+- Step 1 clipped-dot and constructor fix checks, with `-p no:cacheprovider`: gs ink 30 passed, reference scanner 522 passed, fast scanner 2,660 passed, index queries 87 passed. Movable subset had 2 passes and 11 temporary-root setup errors, and dots had 36 passes and 5 temporary-root setup errors (`PermissionError: [WinError 5]`). A direct G/F scan emitted the reported clip's dot at `(120, 280)` with the empty default and confirmed that `Q` restores cap provenance. Full-tree ruff and model/utils mypy passed.

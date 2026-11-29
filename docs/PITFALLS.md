@@ -6598,3 +6598,27 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 **Fix:** `_EXACT_WRITERS` lists the free-function writers of utils/pdf_object_source; the derivation counts them like the fitz mutators, pinned by `test_the_derivation_finds_a_writer_that_uses_the_exact_helpers`. A new exact writer helper must be added there.
 
 **File:** test_scripts/test_vector_write_gate.py, utils/pdf_object_source.py
+
+## A printed ExtGState /LC 1 can be a PDF real
+
+**Area:** Vector stroke selection and ExtGState resolution.
+
+**Symptom:** A mixed path appears to have a selectable round dot where MuPDF renders a blank pixel.
+
+**Cause:** In MuPDF 1.27.1, the exact object printer emits `/LC 1.0` as `/LC 1`. MuPDF's ExtGState interpreter skips the original real-valued cap.
+
+**Fix:** Use the typed MuPDF dictionary and admit only PDF integer values 0, 1, or 2 for `/LC`. Treat the real-valued entry as an unknown graphics state.
+
+**File:** model/vector_paths/extgstate.py, utils/pdf_object_source.py.
+
+## A visibility gate can drop existing literal-cap vector dots
+
+**Area:** Vector dot emission in scanners G and F.
+
+**Symptom:** A clipped dot disappears from the fixed selection geometry and from marquee touch even though a literal `J` still establishes its round cap.
+
+**Cause:** Reusing the stroke visibility check for every dot removed rows already emitted by the bytes-only scanner.
+
+**Fix:** Preserve dot emission when the cap is known from the bytes alone. A `gs` wipes that cap knowledge even if its resolved entry keeps the cap, and `Q` restores the saved provenance. Require the visibility check when the cap depends on the snapshot.
+
+**File:** model/vector_paths/scan.py, model/vector_paths/scan_fast.py, test_scripts/test_vector_gs_ink.py.

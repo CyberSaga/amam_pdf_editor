@@ -1,7 +1,7 @@
 """Scanner G, the plain reference (design plan 4.1 to 4.4, card B2): decoded content streams -> index tables.
 
-``scan_page(streams, frame)`` sees bytes and six frame numbers only (D15); it never reads a document, so
-it cannot read ``/Resources``.  One compiled alternation claims comments, strings, hex strings, dictionary
+``scan_page(streams, frame)`` sees decoded bytes, a frame and an optional ExtGState snapshot; the scanner
+never reads a document.  One compiled alternation claims comments, strings, hex strings, dictionary
 openers, names, brackets and words at C level; a Python loop keeps the ``q``/``Q`` stack, the CTM
 (``affine_concat``, Python floats), the flags (H11) and the rows.  Text objects are lexed, not skipped.
 Every inline image stops the scan at its ``BI`` (H13); the payload scanner of the text-commit lexer is
@@ -35,6 +35,7 @@ from typing import Any
 import numpy as np
 
 from model.pdf_content_ops import affine_concat
+from model.vector_paths.extgstate import EMPTY_EXTGSTATE, UNKNOWN_PEN, ExtGStateTable
 from model.vector_paths.limits import MAX_DECODED_BYTES, VectorPageRefused
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class _NumArrT(_ArrT):
 
 
 _STR, _DICT, _ARR, _OTHER, _ARR_NUM = _StrT(), _DictT(), _ArrT(), _OtherT(), _NumArrT()
+_EMPTY_NUMARR = _NumArrT()
 _WS_BYTES = b"\x00\t\n\x0c\r "
 
 # Exact operand kinds per interpreted operator (the count is the tuple length).  A wrong count or kind refuses the page.
@@ -209,6 +211,7 @@ _STREAM_DT = np.dtype([("xref", np.int64), ("global_start", np.int64), ("length"
 # Sparse table of round-cap dots (B7): a closed zero-length subpath in a stroked path that also draws something.
 # ``subpath`` is the dot's ordinal inside its path; x, y are unrotated page space.  Sorted by (path, subpath).
 _DOT_DT = np.dtype([("path", "<i4"), ("subpath", "<i4"), ("x", "<f8"), ("y", "<f8")])
+_STROKE_PEN_DT = np.dtype([("width", np.float64), ("dashed", np.bool_), ("legacy_curve_width", np.bool_)])
 
 
 @dataclass
@@ -231,6 +234,8 @@ class VectorIndex:
     scanner: str = "G"
     accelerated: bool = False
     dots: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_DOT_DT))
+    # In-process only until the child schema changes. A NaN width denies stroke widening for this row.
+    stroke_pen: np.ndarray | None = None
 
 
 # ----------------------------------------------------------------------------- lexing
@@ -314,20 +319,27 @@ class _Scanner:
         frame: Frame,
         cancel: Callable[[], bool] | None,
         progress: Callable[[int, int], None] | None,
+        *,
+        extgstate: ExtGStateTable = EMPTY_EXTGSTATE,
     ) -> None:
         self.streams = streams
         self.frame = frame
         self.cancel = cancel
         self.progress = progress
+        self.extgstate = extgstate
         self.total = sum(len(s) for s in streams)
         # graphics state (restored by Q)
         self.ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
         self.tot = affine_concat(self.ctm, frame)
         self.clipped = False
         self.gs = False
+        self.unknown_stroke = False
+        self.dashed = False
         self.cs_fill = False
         self.cs_stroke = False
         self.width = 1.0
+        self.literal_width = True
+        self.literal_cap = True
         self.tr = 0
         self.stack: list[tuple[object, ...]] = []
         self.blk: list | None = None
@@ -350,7 +362,7 @@ class _Scanner:
         self.sp = -1
         self.pt0: tuple[float, float] | None = None
         self.impure = False
-        self.cap = 0.0  # J: 0 butt, 1 round, 2 square; nan after a gs (unknown, never guessed round)
+        self.cap = 0.0  # J: 0 butt, 1 round, 2 square; NaN when unknown
         self.dot_rows: list[tuple[int, int, float, float]] = []
         self.has_w = False
         self.oc_start = False
@@ -381,6 +393,7 @@ class _Scanner:
         self.c_flags: list[int] = []
         self.c_bbox: list[list[float]] = []
         self.c_width: list[float] = []
+        self.stroke_pen: list[tuple[float, bool, bool]] = []
         self.c_ctm: list[tuple[float, ...]] = []
         self.c_sstart: list[int] = []
         self.c_scount: list[int] = []
@@ -576,7 +589,7 @@ class _Scanner:
     def _finish_container(self, end: int) -> None:
         kind = self.ckind
         if kind is _ARR and self.c_numeric:
-            kind = _ARR_NUM
+            kind = _ARR_NUM if self.ccount else _EMPTY_NUMARR
         self._add_operand(kind, self.cstart, self.cstream, end)
         if self.ckind is _DICT and self.blk is not None:
             self.blk[4] = False  # a dictionary is not on the inert allowlist
@@ -731,12 +744,24 @@ class _Scanner:
                     blk[4] = False
         elif op == b"w":
             self.width = float(ops[0])  # type: ignore[arg-type]
+            self.literal_width = True
         elif op == b"J":
             self.cap = float(ops[0])  # type: ignore[arg-type]
+            self.literal_cap = True
+        elif op == b"d":
+            self.dashed = ops[0] is not _EMPTY_NUMARR
         elif op == b"gs":
             self.gs = True
-            self.cap = math.nan
-            self.width = math.nan  # /ExtGState may set /LW: unknown until the next w or the restoring Q
+            self.literal_width = False  # without the snapshot, gs would wipe the width
+            self.literal_cap = False  # the bytes-only scanner would also lose the cap
+            update = self.extgstate.get(_decode_name(ops[0]), UNKNOWN_PEN)  # type: ignore[arg-type]
+            lw, lc = update
+            if update is UNKNOWN_PEN:
+                self.unknown_stroke = True
+            if lw is not None:
+                self.width = lw
+            if lc is not None:
+                self.cap = lc
         elif op == b"W" or op == b"W*":
             if self.open:
                 self.has_w = True
@@ -787,7 +812,11 @@ class _Scanner:
     def _push(self, ts: int) -> None:
         if self.blk is not None:
             self.blk[2] = True  # the parent is no longer a leaf
-        self.stack.append((self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke, self.width, self.tr, self.blk, self.cap))
+        self.stack.append((
+            self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
+            self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.literal_width,
+            self.literal_cap,
+        ))
         # [q_start, q_stream, has_child, n_paints, inert, n_cm, cm_a, cm_b, n_records, path ids, open at q]
         self.blk = [ts, self.stream, False, 0, True, 0, -1, -1, 0, [], self.open, []]
         if self.open:
@@ -807,7 +836,11 @@ class _Scanner:
             self.b_res.append(tuple(blk[11]))
             for pid in blk[9]:
                 self.c_block[pid] = index
-        (self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke, self.width, self.tr, self.blk, self.cap) = self.stack.pop()  # type: ignore[assignment]
+        (
+            self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
+            self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.literal_width,
+            self.literal_cap,
+        ) = self.stack.pop()  # type: ignore[assignment]
 
     # -- paths ------------------------------------------------------------------------------------
 
@@ -959,7 +992,16 @@ class _Scanner:
                 self._flush_lines()
                 self._chords(tuple(pts), pid, int(pr[8]))
                 buf = self.line_buf
-        round_dots = op in _STROKE_PAINTS and self.cap == 1.0 and bool(self.prims)  # a lone "m h" paints nothing
+        # The broad phase uses the larger singular value. The narrow phase needs a reliable inverse.
+        sigma = math.hypot((a + d) / 2, (b - c) / 2) + math.hypot((a - d) / 2, (b + c) / 2)
+        width = abs(self.width) * sigma
+        stroking = op in _STROKE_PAINTS
+        stroke_proved = (
+            stroking and not (self.clipped or self.cs_stroke or self.unknown_stroke or self.dashed)
+            and abs(a * d - b * c) > _SINGULAR_DET * max(1.0, sigma * sigma)
+        )
+        # Keep dots already known from J. A cap recovered by the table needs proof of visibility.
+        round_dots = stroking and self.cap == 1.0 and bool(self.prims) and (self.literal_cap or stroke_proved)
         for k, (x, y) in enumerate(self.dots):  # a zero-length closed subpath in a mixed path still paints a dot under a round cap
             dx, dy = x * a + y * c + e, x * b + y * d + f
             if not (-lim <= dx <= lim and -lim <= dy <= lim):
@@ -996,8 +1038,6 @@ class _Scanner:
         ):
             flags |= _FL_EDITABLE
         # the conservative page-space width: w times the larger singular value of the CTM composed with the frame
-        sigma = math.hypot((a + d) / 2, (b - c) / 2) + math.hypot((a - d) / 2, (b + c) / 2)
-        width = abs(self.width) * sigma
         if width > lim:  # saturating would lose the nominal width (line_width / sigma); the honest answer is a refusal
             raise _Bad("a line width beyond float32 range in page space")
         self.c_start.append(self.p_start)
@@ -1007,6 +1047,10 @@ class _Scanner:
         self.c_flags.append(int(flags))
         self.c_bbox.append([bx0, by0, bx1, by1])
         self.c_width.append(width)
+        self.stroke_pen.append((
+            abs(self.width) if stroke_proved else math.nan,
+            self.dashed, stroke_proved and self.literal_width,
+        ))
         self.c_ctm.append(ctm)
         self.c_sstart.append(seg_start)
         self.c_scount.append(self.nseg - seg_start)
@@ -1113,7 +1157,10 @@ class _Scanner:
             dots[k] = (dp, ds, dx, dy)
         nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + table.nbytes + dots.nbytes)
         self._poll()
-        return VectorIndex(paths, cubics, segments, blocks, table, indexed_end, stopped, self.frame, digests, nbytes, tuple(self.b_res), dots=dots)
+        return VectorIndex(
+            paths, cubics, segments, blocks, table, indexed_end, stopped, self.frame,
+            digests, nbytes, tuple(self.b_res), dots=dots, stroke_pen=np.array(self.stroke_pen, dtype=_STROKE_PEN_DT),
+        )
 
 
 def _cumulative(streams: Sequence[bytes], base: int) -> list[int]:
@@ -1165,8 +1212,9 @@ def scan_page(
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[int, int], None] | None = None,
     accelerated: bool = False,
+    extgstate: ExtGStateTable = EMPTY_EXTGSTATE,
 ) -> VectorIndex:
-    """Index the decoded content streams of one page (scanner G; ``accelerated=True`` waits for card B4)."""
+    """Index one page, trying scanner F first when accelerated."""
     for name, fn in (("cancel", cancel), ("progress", progress)):
         if fn is not None and not callable(fn):
             raise TypeError(f"{name} must be callable")
@@ -1175,11 +1223,11 @@ def scan_page(
     if accelerated:
         from model.vector_paths import scan_fast
 
-        fast = scan_fast.run(data, fr, cancel, progress)
+        fast = scan_fast.run(data, fr, cancel, progress, extgstate=extgstate)
         if fast is not None:
             return fast
     try:
-        index = _Scanner(data, fr, cancel, progress).run()
+        index = _Scanner(data, fr, cancel, progress, extgstate=extgstate).run()
         index.scanner, index.accelerated = "G", False
         return index
     except _Bad as exc:  # the scanner's own parsing only; a callback's exception propagates unchanged

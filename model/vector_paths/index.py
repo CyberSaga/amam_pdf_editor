@@ -1,7 +1,7 @@
 """Card B5 (design plan Step 4): selection queries over a VectorIndex.
 
-Geometry is the path as constructed, in unrotated page space (D18).  A click tests the stroke centreline widened to
-half the line width, and the fill (non-zero or even-odd by the paint operator) with segments.subpath as the contour
+Geometry is the path as constructed, in unrotated page space (D18). A click tests stroke strips and round dots
+in user space, and the fill (non-zero or even-odd by the paint operator) with segments.subpath as the contour
 topology; touch and contain are marquee tests.  Design: plans/b5-fill-topology-clipped-design.md.
 
 numpy is imported here only; the module is imported lazily by the model.
@@ -13,7 +13,8 @@ from typing import Literal
 
 import numpy as np
 
-from model.vector_paths.scan import PAINT_NAMES, PathFlag, VectorIndex
+from model.pdf_content_ops import affine_concat
+from model.vector_paths.scan import PAINT_NAMES, Frame, PathFlag, VectorIndex
 
 Rect = tuple[float, float, float, float]
 
@@ -45,8 +46,8 @@ def warm(index: VectorIndex) -> None:
 
 
 def resident_bytes(index: VectorIndex) -> int:
-    """Bytes held by the per-index query arrays (not part of nbytes, which is the wire size of the tables)."""
-    total = 0
+    """Bytes held by in-process pen data and per-index query caches beyond the wire tables."""
+    total = 0 if index.stroke_pen is None else int(index.stroke_pen.nbytes)
     for value in _cached(index).values():
         total += sum(int(a.nbytes) for a in value) if isinstance(value, tuple) else int(value.nbytes)
     return total
@@ -233,16 +234,43 @@ def _click(index: VectorIndex, px: float, py: float, tol: float, editable: np.nd
 
 
 def _dot_click_rows(index: VectorIndex, px: float, py: float, tol: float, half: np.ndarray, editable: np.ndarray) -> np.ndarray:
-    """Bool per row: a stored round-cap dot of that row lies within max(tolerance, half the line width) of the point."""
+    """Bool per row: a stored round-cap dot reaches the query."""
     rows = np.zeros(len(index.paths), dtype=bool)
     dots = index.dots
     if len(dots) == 0:
         return rows
-    owner = dots["path"].astype(np.int64)
-    radius = np.maximum(tol, half[owner])
-    near = (dots["x"] - px) ** 2 + (dots["y"] - py) ** 2 <= radius**2
-    rows[owner[near & editable[owner]]] = True
+    owner = dots["path"]
+    dx, dy = px - dots["x"], py - dots["y"]
+    distance = np.hypot(dx, dy)
+    pen = index.stroke_pen
+    if pen is None:  # The existing wire schema has no pen data.
+        rows[owner[(distance <= np.maximum(tol, half[owner])) & editable[owner]]] = True
+        return rows
+    rows[owner[(distance <= tol) & editable[owner]]] = True
+    near = (distance > tol) & (distance <= half[owner]) & (pen["width"][owner] > 0) & editable[owner]
+    if near.any():
+        ids = owner[near]
+        ux, uy = _user_offsets(index.paths["ctm"][ids].T, index.frame, dx[near], dy[near])
+        rows[ids[np.hypot(ux, uy) <= pen["width"][ids] / 2.0]] = True
     return rows
+
+
+def _user_offsets(ctm, frame: Frame, dx: np.ndarray, dy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Map page-space offsets through the linear part of the inverse paint transform."""
+    a, b, c, d, _, _ = affine_concat(ctm, frame)
+    det = a * d - b * c
+    return (dx * d - dy * c) / det, (dy * a - dx * b) / det
+
+
+def _stroke_strip_hits(ctm, frame: Frame, seg: np.ndarray, px: float, py: float, width: float) -> bool:
+    straight = seg[~seg["from_cubic"]]
+    x, y = straight["x0"], straight["y0"]
+    dx, dy = _user_offsets(ctm, frame, straight["x1"] - x, straight["y1"] - y)
+    ux, uy = _user_offsets(ctm, frame, px - x, py - y)
+    length2 = dx * dx + dy * dy
+    along = ux * dx + uy * dy
+    across = np.abs(ux * dy - uy * dx)
+    return bool(((length2 > 0) & (along >= 0) & (along <= length2) & (across <= width / 2.0 * np.sqrt(length2))).any())
 
 
 def _point_segment_distance(px: float, py: float, a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -262,11 +290,17 @@ def _row_hits(index: VectorIndex, i: int, name: str, px: float, py: float, tol: 
     row = index.paths[i]
     a0, k = int(row["seg_start"]), int(row["seg_count"])
     seg = index.segments[a0 : a0 + k]
-    if name in _STROKE:
-        r = max(tol, half)
+    pen = None if index.stroke_pen is None else index.stroke_pen[i]
+    # A dashed centreline gives no proof of ink at zero tolerance.
+    if name in _STROKE and (pen is None or tol > 0 or not pen["dashed"]):
         a = np.stack([seg["x0"], seg["y0"]], axis=1)
         b = np.stack([seg["x1"], seg["y1"]], axis=1)
-        if bool((_point_segment_distance(px, py, a, b) <= r).any()):
+        radius: float | np.ndarray = max(tol, half) if pen is None else tol
+        if pen is not None and pen["legacy_curve_width"] and half > tol:
+            radius = np.where(seg["from_cubic"], half, tol)
+        if bool((_point_segment_distance(px, py, a, b) <= radius).any()):
+            return True
+        if pen is not None and pen["width"] > 0 and _stroke_strip_hits(row["ctm"], index.frame, seg, px, py, pen["width"]):
             return True
     if name in _FILL:
         return _fill_hits(index, i, seg, a0, name in _EVEN_ODD, px, py, tol)
