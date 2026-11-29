@@ -231,9 +231,6 @@ def _run(
         if resolver is not None and hasattr(resolver, "invalidate"):
             resolver.invalidate(page_num - 1)
         model.install_vector_index(page_num, plan.derived)
-        prepare = getattr(model, "_vector_page_ink", None)
-        if prepare is not None:  # the user is already waiting for the delete: the next click pays no list build (D8)
-            prepare(page_num, plan.derived)
         model.__dict__["_vector_selection"] = None
         model.last_object_op_refusal = None
         if lease is not None:  # the transaction owns the recovery until the history record publishes

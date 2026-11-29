@@ -7,7 +7,7 @@
 | 11-30 | Ink = alpha above 0 on transparent paper | a white fill stays selectable (as before), bare paper is not |
 | 11-30 | Tolerance region: the pixel holding the point at 0; else pixels strictly inside the circle | symmetric at both butt ends (Astra P1 Opus #2) |
 | 11-30 | MAX_PROBES 64, MAX_PAD 16 pt, MAX_TOLERANCE 10 pt; tolerance above 6 pt renders coarser (48 px square) | densest CAD cell: 30 pt cost 100 ms (per-path render cost); at zoom below 30 % one screen pixel is over 3 pt |
-| 11-30 | A delete builds the next page ink inside the commit (+0.4 s on the CAD page) | the first click after a delete was 549 ms; the user already waits for the delete |
+| 11-30 | The controller builds the next page ink right after a delete publishes (+0.4 s on the CAD page), outside the transaction | the first click after a delete was 549 ms; inside commit_delete it hid injected faults (test_vector_commit_fault_matrix) |
 | 11-30 | A render or build failure keeps the bytes-only test (warning logged), never fails the click | owner: 不要崩潰 |
 | 11-30 | Page-ink byte count = 3x decoded streams (estimate) | no allocation counter in this venv (no psutil); recorded in TODOS |
 | 11-30 | Verification Reviewer not run for this slice | selection only, writes nothing to the file (§3.8 step 3 applies to writing slices) |

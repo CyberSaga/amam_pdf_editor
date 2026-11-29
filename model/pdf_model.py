@@ -4689,6 +4689,13 @@ class PDFModel:
         self._trim_vector_cache()  # the display list now counts against the cache budget
         return ink
 
+    def prepare_vector_ink(self, page_num: int) -> None:
+        """Build the click ink of the installed index now (after a delete published, while the user still waits for
+        it), so the next click pays no display-list build.  Outside any transaction: a failure only logs (D8)."""
+        index = self.vector_index(page_num)
+        if index is not None and self.doc and 1 <= page_num <= len(self.doc):
+            self._vector_page_ink(page_num, index)
+
     def vector_select(self, query: VectorSelectionQuery) -> VectorSelectionInfo | None:
         """Apply ``query`` (visual coordinates) to the installed index of its page; ``None`` without one."""
         import hashlib

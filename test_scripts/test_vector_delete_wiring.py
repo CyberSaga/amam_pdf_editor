@@ -130,6 +130,10 @@ def test_click_selects_the_path_and_del_deletes_it_through_one_transaction_with_
         assert b"20 370 m 120 370 l S" in _stream(model)  # the other path survives
         assert leases and leases[0][0] is not None and leases[0][1] is True  # the controller's own transaction lease
         assert model.command_manager.undo_count == 1
+        from model.vector_paths import index as vector_queries
+
+        # D8: the published delete already built the next click's page ink (no display-list build on that click)
+        assert vector_queries.cached_ink(model.vector_index(1)) is not None
         controller.undo()
         _pump(qapp, 10)
         assert b"150 160 40 40 re f" in _stream(model)

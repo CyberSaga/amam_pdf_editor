@@ -5392,6 +5392,8 @@ class PDFController:
             show_error(self.view, f"向量刪除失敗且無法完全還原，請儲存副本後重新開啟：{exc}")
             self.view.clear_vector_selection()
             return
+        if cmd is not None:
+            model.prepare_vector_ink(page_num)  # after publication: the next click pays no list build (D8)
         if cmd is None:
             self.view.clear_vector_selection()
             refusal = getattr(model, "last_object_op_refusal", None)
