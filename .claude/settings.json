@@ -123,6 +123,11 @@
             "type": "command",
             "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/pre_paste_gate.py\" --event stop",
             "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/owner_ask_guard.py\"",
+            "timeout": 20
           }
         ]
       }

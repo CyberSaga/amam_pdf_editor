@@ -80,7 +80,7 @@ def test_near_miss_heading_says_what_is_expected(heading: str) -> None:
 
 def test_deny_message_carries_the_whole_rule() -> None:
     reason = _decide("x") or ""
-    assert "do not write the next revision" in reason and "tell the owner" in reason
+    assert "do not write the next revision" in reason and "ask the owner only when it changes U, R or S" in reason
 
 
 @pytest.mark.parametrize("path", [r"C:\repo\myplans\foo-review-r7.md", "plans-old/foo-review-r7.md"])
