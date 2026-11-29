@@ -22,19 +22,20 @@ def _scan_and_render(stream, states, fast):
         doc.update_stream(xref, stream.encode("ascii"))
         doc.xref_set_key(page.xref, "Contents", f"{xref} 0 R")
         pix = page.get_pixmap(matrix=fitz.Matrix(4, 4), colorspace=fitz.csGRAY)
+        streams = (doc.xref_stream(xref),)
         index = scan_page(
-            [doc.xref_stream(xref)], tuple(page.transformation_matrix), accelerated=fast,
+            streams, tuple(page.transformation_matrix), accelerated=fast,
             extgstate=resolve_extgstate(doc, page.xref),
         )
     assert index.scanner == ("F" if fast else "G")
-    return index, pix
+    return index, pix, streams
 
 
-def _assert_pick(index, pix, x, pdf_y, expected_row, *, ink):
+def _assert_pick(index, pix, streams, x, pdf_y, expected_row, *, ink):
     y = 120 - pdf_y
     pixel = pix.pixel(4 * x, 4 * y)[0]
     assert pixel < 200 if ink else pixel == 255
-    mask = select(index, (x, y, x, y), 0.0, "click")
+    mask = select(index, (x, y, x, y), 0.0, "click", streams=streams)
     assert np.flatnonzero(mask).tolist() == [expected_row]
 
 
@@ -59,17 +60,17 @@ def _assert_pick(index, pix, x, pdf_y, expected_row, *, ink):
 )
 def test_stroke_click_agrees_with_sampled_ink(fast, stream, states, x, y, ink, width):
     # An editable white fill puts a different parent under every blank probe.
-    index, pix = _scan_and_render("1 g 0 0 300 120 re f " + stream, states, fast)
+    index, pix, streams = _scan_and_render("1 g 0 0 300 120 re f " + stream, states, fast)
     assert len(index.paths) == 2
     assert np.all(index.paths["flags"] & int(PathFlag.EDITABLE))
-    _assert_pick(index, pix, x, y, int(ink), ink=ink)
+    _assert_pick(index, pix, streams, x, y, int(ink), ink=ink)
     assert index.paths["line_width"][1] == width
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
 @pytest.mark.parametrize("key", ["/D [[10 10] 0]", "/SMask << /S /Alpha >>"], ids=["dash", "soft-mask"])
 def test_non_allowlisted_state_wipes_width(fast, key):
-    index, _ = _scan_and_render(
+    index, _, _ = _scan_and_render(
         "12 w /GS gs 40 50 m 100 50 l S", f"/GS << /LW 18 {key} >>", fast,
     )
     assert index.paths["flags"][0] & int(PathFlag.EDITABLE)
@@ -83,7 +84,7 @@ def test_non_allowlisted_state_wipes_width(fast, key):
     ids=["literal", "resolved-cap", "cap-kept-by-gs", "literal-cap-after-gs"],
 )
 def test_clipped_round_dot_keeps_only_legacy_emission(fast, pen, expected_dots):
-    index, _ = _scan_and_render(
+    index, _, _ = _scan_and_render(
         f"q 0 0 300 120 re W n {pen} 20 20 m 20 20 l 50 50 m h S Q",
         "/GS << /LW 8 /LC 1 >> /Width << /LW 8 >>",
         fast,

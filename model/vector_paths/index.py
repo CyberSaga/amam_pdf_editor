@@ -1,8 +1,11 @@
 """Card B5 (design plan Step 4): selection queries over a VectorIndex.
 
-Geometry is the path as constructed, in unrotated page space (D18). A click tests stroke strips and round dots
-in user space, and the fill (non-zero or even-odd by the paint operator) with segments.subpath as the contour
-topology; touch and contain are marquee tests.  Design: plans/b5-fill-topology-clipped-design.md.
+Geometry is the path as constructed, in unrotated page space (D18).  A click takes the topmost candidate that has
+ink under it.  Given the page's decoded streams (``streams=``, checked against the index digests once), a row the
+probe can draw asks MuPDF (``probe.py``, B7 D6): fill-only rows, and stroking rows with a known pen.  Every other row,
+and every row without ``streams``, keeps the bytes-only test: a stroke within max(tolerance, half its page-space
+width) of a segment or a round dot, and the fill (non-zero or even-odd by the paint operator) with segments.subpath
+as the contour topology.  Touch and contain are marquee tests.  Design: plans/b5-fill-topology-clipped-design.md.
 
 numpy is imported here only; the module is imported lazily by the model.
 """
@@ -11,10 +14,14 @@ from __future__ import annotations
 
 from typing import Literal
 
+import hashlib
+import math
+from collections.abc import Sequence
+
 import numpy as np
 
-from model.pdf_content_ops import affine_concat
-from model.vector_paths.scan import PAINT_NAMES, Frame, PathFlag, VectorIndex
+from model.vector_paths import probe
+from model.vector_paths.scan import PAINT_NAMES, PathFlag, VectorIndex
 
 Rect = tuple[float, float, float, float]
 
@@ -47,7 +54,7 @@ def warm(index: VectorIndex) -> None:
 
 def resident_bytes(index: VectorIndex) -> int:
     """Bytes held by pen metadata and query caches beyond the base index tables."""
-    total = 0 if index.stroke_pen is None else int(index.stroke_pen.nbytes)
+    total = int(index.pens.nbytes) + int(index.pen_id.nbytes)
     for value in _cached(index).values():
         total += sum(int(a.nbytes) for a in value) if isinstance(value, tuple) else int(value.nbytes)
     return total
@@ -59,12 +66,26 @@ def _click_arrays(index: VectorIndex) -> tuple:
         paths = index.paths
         codes_ = paths["paint"].astype(np.int64)
         lw = paths["line_width"].astype(np.float64)
+        half = np.where(np.isfinite(lw) & (lw > 0), lw / 2.0, 0.0)
+        stroke_row = np.array([name in _STROKE for name in PAINT_NAMES], dtype=bool)[codes_]
+        pen_id = index.pen_id.astype(np.int64)
+        known = pen_id >= 0
+        # The probe's broad phase reaches the farthest ink a known pen draws: a square cap's corner (sqrt 2) and a
+        # miter spike (at most the miter limit), in page space, plus two probe pixels for anti-aliasing and hairlines.
+        reach = np.zeros(len(paths))
+        if known.any():
+            pen = index.pens[pen_id[known]]
+            factor = np.maximum(np.where(pen["cap"] == 2, math.sqrt(2.0), 1.0), np.where(pen["join"] == 0, pen["miter"], 1.0))
+            reach[known] = half[known] * factor
+        reach += 2.0 / probe.ZOOM
         cache["click"] = (
             paths["bbox"].astype(np.float64),
             codes_,
-            np.array([name in _STROKE for name in PAINT_NAMES], dtype=bool)[codes_],
+            stroke_row,
             np.array([name in _FILL for name in PAINT_NAMES], dtype=bool)[codes_],
-            np.where(np.isfinite(lw) & (lw > 0), lw / 2.0, 0.0),
+            half,
+            reach,
+            probe.probeable(index, np.arange(len(paths)), known),
         )
     return cache["click"]
 
@@ -115,13 +136,36 @@ def _ranges(starts: np.ndarray, counts: np.ndarray) -> np.ndarray:
     return np.repeat(starts.astype(np.int64), counts) + offsets
 
 
-def select(index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"]) -> np.ndarray:
-    """Bool mask over paths; non-editable rows are never set."""
-    return _select(index, rect, tolerance, mode, _editable(index)) if len(index.paths) else np.zeros(0, dtype=bool)
+def _source(index: VectorIndex, streams: Sequence[bytes] | None) -> tuple[bytes, ...] | None:
+    """The decoded streams the index was scanned from, verified once per index (hashing per click would break 50 ms)."""
+    if streams is None:
+        return None
+    cache = _cached(index)
+    known = cache.get("source")
+    if known is not None and len(known) == len(streams) and all(a is b or a == b for a, b in zip(known, streams, strict=True)):
+        return known
+    source = tuple(streams)
+    if not all(isinstance(s, bytes) for s in source) or len(source) != len(index.stream_digests) or tuple(
+        hashlib.sha256(s).digest() for s in source
+    ) != tuple(index.stream_digests):
+        raise ValueError("the streams differ from the ones the index was built from")
+    cache["source"] = source
+    return source
+
+
+def select(
+    index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
+    *, streams: Sequence[bytes] | None = None,
+) -> np.ndarray:
+    """Bool mask over paths; non-editable rows are never set.  ``streams`` enables the ink probe for a click."""
+    if not len(index.paths):
+        return np.zeros(0, dtype=bool)
+    return _select(index, rect, tolerance, mode, _editable(index), _source(index, streams))
 
 
 def select_counting_skipped(
-    index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"]
+    index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
+    *, streams: Sequence[bytes] | None = None,
 ) -> tuple[np.ndarray, int]:
     """(mask, skipped): one geometry pass over all rows, split by EDITABLE.
 
@@ -132,28 +176,34 @@ def select_counting_skipped(
         if mode not in _MODES:
             raise ValueError(f"unknown mode {mode!r}")
         return np.zeros(0, dtype=bool), 0
+    source = _source(index, streams)
     editable = _editable(index)
     countable = _countable(index)
     cache = _cached(index)
     if "eligible" not in cache:
         cache["eligible"] = editable | countable
-    hit = _select(index, rect, tolerance, mode, cache["eligible"])  # rows nobody sees never cover a row
+    hit = _select(index, rect, tolerance, mode, cache["eligible"], source)  # rows nobody sees never cover a row
     if mode == "click":
         if not hit.any():
             return hit, 0
         if bool((hit & editable).any()):
             return hit, 0
         # the topmost visible row under the click is not editable: look underneath it for an editable one
-        mask = _select(index, rect, tolerance, mode, editable)
+        mask = _select(index, rect, tolerance, mode, editable, source)
         return mask, int(not mask.any())
     return hit & editable, int((hit & countable).sum())
 
 
-def skipped_by_query(index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"]) -> int:
-    return select_counting_skipped(index, rect, tolerance, mode)[1]
+def skipped_by_query(
+    index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
+    *, streams: Sequence[bytes] | None = None,
+) -> int:
+    return select_counting_skipped(index, rect, tolerance, mode, streams=streams)[1]
 
 
-def _select(index: VectorIndex, rect: Rect, tolerance: float, mode: str, editable: np.ndarray) -> np.ndarray:
+def _select(
+    index: VectorIndex, rect: Rect, tolerance: float, mode: str, editable: np.ndarray, source: tuple[bytes, ...] | None,
+) -> np.ndarray:
     if mode not in _MODES:
         raise ValueError(f"unknown mode {mode!r}")
     n = len(index.paths)
@@ -162,7 +212,7 @@ def _select(index: VectorIndex, rect: Rect, tolerance: float, mode: str, editabl
         return out
     x0, y0, x1, y1 = (float(v) for v in rect)
     if mode == "click":
-        return _click(index, (x0 + x1) / 2.0, (y0 + y1) / 2.0, max(0.0, float(tolerance)), editable)
+        return _click(index, (x0 + x1) / 2.0, (y0 + y1) / 2.0, max(0.0, float(tolerance)), editable, source)
     if not (x1 > x0 and y1 > y0):
         return out
     bbox = index.paths["bbox"].astype(np.float64)
@@ -211,118 +261,58 @@ def _segments_touch(seg: np.ndarray, rect: Rect) -> np.ndarray:
 # --------------------------------------------------------------------------- click
 
 
-def _click(index: VectorIndex, px: float, py: float, tol: float, editable: np.ndarray) -> np.ndarray:
+def _click(
+    index: VectorIndex, px: float, py: float, tol: float, editable: np.ndarray, source: tuple[bytes, ...] | None,
+) -> np.ndarray:
     paths = index.paths
     out = np.zeros(len(paths), dtype=bool)
-    bbox, codes, stroke_row, fill_row, half = _click_arrays(index)
-    radius = np.where(stroke_row, np.maximum(tol, half), tol) + np.where(fill_row, CUBIC_EXTRA, 0.0)
+    bbox, codes, stroke_row, fill_row, half, reach, probe_row = _click_arrays(index)
+    legacy = np.where(stroke_row, np.maximum(tol, half), tol) + np.where(fill_row, CUBIC_EXTRA, 0.0)
+    probed = probe_row if source is not None and tol <= probe.MAX_TOLERANCE else np.zeros(len(paths), dtype=bool)
+    radius = np.where(probed, reach + tol, legacy)
     near = (
         editable
-        & (paths["seg_count"] > 0)
+        & ((paths["seg_count"] > 0) | probed)  # the probe also sees a lone dot ('x y m h' under a round cap)
         & (bbox[:, 0] - radius <= px)
         & (bbox[:, 2] + radius >= px)
         & (bbox[:, 1] - radius <= py)
         & (bbox[:, 3] + radius >= py)
     )
-    dot_hit = _dot_click_rows(index, px, py, tol, half, editable)
+    dot_hit = _dot_click_rows(index, px, py, tol, half, editable)  # also the fallback of a probe that cannot answer
     for i in np.flatnonzero(near | dot_hit)[::-1]:  # topmost (largest row) first
-        name = PAINT_NAMES[int(codes[i])]
-        if dot_hit[i] or _row_hits(index, int(i), name, px, py, tol, float(half[i])):
-            out[i] = True
+        row = int(i)
+        if probed[row]:
+            assert source is not None
+            found = probe.ink(index, row, source, px, py, tol, float(reach[row]))
+            if found is not None:
+                if found:
+                    out[row] = True
+                    break
+                continue
+        if dot_hit[row] or _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol, float(half[row])):
+            out[row] = True
             break
     return out
 
 
 def _dot_click_rows(index: VectorIndex, px: float, py: float, tol: float, half: np.ndarray, editable: np.ndarray) -> np.ndarray:
-    """Bool per row: a stored round-cap dot reaches the query."""
+    """Bool per row: a stored round-cap dot reaches the query (the bytes-only test)."""
     rows = np.zeros(len(index.paths), dtype=bool)
     dots = index.dots
     if len(dots) == 0:
         return rows
     owner = dots["path"]
     dx, dy = px - dots["x"], py - dots["y"]
-    distance2 = dx * dx + dy * dy
-    pen = index.stroke_pen
-    if pen is None:
-        rows[owner[(distance2 <= np.maximum(tol, half[owner]) ** 2) & editable[owner]]] = True
-        return rows
-    dot_pen = pen[owner]
-    exact = (dot_pen["cap"] == 1) & (dot_pen["width"] > 0)
-    radius = np.where(dot_pen["legacy_width"] & ~exact, np.maximum(tol, half[owner]), tol)
-    rows[owner[(distance2 <= radius**2) & editable[owner]]] = True
-    near = exact & (distance2 > tol**2) & (distance2 <= half[owner] ** 2) & editable[owner]
-    if near.any():
-        ids = owner[near]
-        ux, uy = _user_offsets(index.paths["ctm"][ids].T, index.frame, dx[near], dy[near])
-        rows[ids[np.hypot(ux, uy) <= pen["width"][ids] / 2.0]] = True
+    rows[owner[(dx * dx + dy * dy <= np.maximum(tol, half[owner]) ** 2) & editable[owner]]] = True
     return rows
 
 
-def _user_offsets(ctm, frame: Frame, dx: np.ndarray, dy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Map page-space offsets through the linear part of the inverse paint transform."""
-    a, b, c, d, _, _ = affine_concat(ctm, frame)
-    det = a * d - b * c
-    return (dx * d - dy * c) / det, (dy * a - dx * b) / det
-
-
-def _flat_subpaths(seg: np.ndarray) -> np.ndarray:
-    """Identify one-line subpaths where no line join can affect the endpoint test."""
-    same = seg["subpath"][1:] == seg["subpath"][:-1]
-    isolated = ~seg["from_cubic"]
-    isolated[1:] &= ~same
-    isolated[:-1] &= ~same
-    return isolated
-
-
-def _stroke_hits(index: VectorIndex, i: int, seg: np.ndarray, px: float, py: float, tol: float, half: float) -> bool:
+def _stroke_hits(seg: np.ndarray, px: float, py: float, tol: float, half: float) -> bool:
     if not len(seg):
         return False
     a = np.stack([seg["x0"], seg["y0"]], axis=1)
     b = np.stack([seg["x1"], seg["y1"]], axis=1)
-    distance = _point_segment_distance(px, py, a, b)
-    if index.stroke_pen is None:
-        return bool((distance <= max(tol, half)).any())
-    pen = index.stroke_pen[i]
-    if pen["suppress_dash"] and tol == 0:
-        return False
-    width, cap = float(pen["width"]), int(pen["cap"])
-    legacy = bool(pen["legacy_width"])
-    radius = max(tol, half) if legacy else tol
-    if not width > 0:
-        return bool((distance <= radius).any())
-
-    # On bytes-only geometry D3 narrows the original radius only at open butt
-    # ends or around a proved round dot. Chords and joins keep their base reach.
-    if legacy and cap not in (0, 1):
-        return bool((distance <= radius).any())
-    refine = _flat_subpaths(seg) if legacy else ~seg["from_cubic"]
-    if legacy and cap == 1:
-        refine &= (a == b).all(axis=1)
-    if (distance[~refine] <= radius).any() or (tol > 0 and (distance[refine] <= tol).any()):
-        return True
-    if not refine.any():
-        return False
-
-    ctm, frame = index.paths["ctm"][i], index.frame
-    delta = (b - a)[refine]
-    offset = (np.array([px, py]) - a)[refine]
-    dx, dy = _user_offsets(ctm, frame, delta[:, 0], delta[:, 1])
-    ux, uy = _user_offsets(ctm, frame, offset[:, 0], offset[:, 1])
-    length2 = dx * dx + dy * dy
-    flat = length2 > 0
-    along = ux * dx + uy * dy
-    strip = flat & (along >= 0) & (along <= length2)
-    within_reach = distance[refine] <= radius
-    if not legacy:
-        across = np.abs(ux * dy - uy * dx)
-        within_reach = across <= width / 2 * np.sqrt(length2)
-    if (strip & within_reach).any():
-        return True
-    dots = ~flat & (np.hypot(ux, uy) <= width / 2)
-    if cap == 1 and (dots & (distance[refine] <= max(tol, half))).any():
-        return True
-    # Unproved caps and square degenerates retain the centreline tolerance.
-    return not legacy and cap != 0 and bool((distance[refine] <= tol).any())
+    return bool((_point_segment_distance(px, py, a, b) <= max(tol, half)).any())
 
 
 def _point_segment_distance(px: float, py: float, a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -342,7 +332,7 @@ def _row_hits(index: VectorIndex, i: int, name: str, px: float, py: float, tol: 
     row = index.paths[i]
     a0, k = int(row["seg_start"]), int(row["seg_count"])
     seg = index.segments[a0 : a0 + k]
-    if name in _STROKE and _stroke_hits(index, i, seg, px, py, tol, half):
+    if name in _STROKE and _stroke_hits(seg, px, py, tol, half):
         return True
     if name in _FILL:
         return _fill_hits(index, i, seg, a0, name in _EVEN_ODD, px, py, tol)

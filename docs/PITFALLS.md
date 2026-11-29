@@ -6645,4 +6645,30 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 
 **Fix:** Start with the bytes-only picker for literal strokes and refine only proved D3 geometry. Carry per-row pen metadata in vector index schema 2. Compare the frozen topmost picker, MuPDF pixels and the masks from direct, loaded and delete-derived indexes on the same set of probes.
 
+**Amended 2026-11-29 (B7 P1):** D3's hand-derived geometry is gone (D6). Schema 3 carries the deduplicated pen table plus one int32 pen id per row on every index, and the click asks MuPDF for ink (see the two entries below). The parity rule stands: direct, child-loaded and delete-derived indexes are compared on the same probes, each given its own streams.
+
 **File:** model/vector_paths/index.py, model/vector_paths/transport.py, test_scripts/test_vector_pen_outcomes.py.
+
+## The vector ink probe draws on its own document, never the live handle
+
+**Area:** Vector click picking (`model/vector_paths/probe.py`, B7 D6).
+
+**Symptom:** Rendering a candidate row on the user's page would dirty or reflow the open document, leave a stale display list after an undo, or race the model thread's writes. Rendering the whole page into a 6 pt clip costs about 300 ms on the CAD sample, which breaks the 50 ms click budget.
+
+**Cause:** The question "does this row put ink here" only needs the row's own bytes, pen and transform. The live document adds resources, other rows and write hazards that have nothing to do with the answer.
+
+**Fix:** One private one-page in-memory document per process (a scan child gets its own), opened from a minimal PDF that already has its `/Contents` stream so no key is ever set (the exact-write guard rejects `xref_set_key` and `set_contents`), never saved, used under a lock. Each probe replaces that stream with `q <ctm∘frame∘shift∘probe-flip> cm 0 G 0 g <w J j M d> <path_start..paint_end bytes> Q` and renders about 0.04 ms. The click is shifted by whole pixels, so the probe's pixel grid is the real page's grid at the same zoom. Numbers are fixed-point float32 (`np.format_float_positional`), never exponent forms, and anything at or beyond 2**31 falls back to the old test.
+
+**File:** model/vector_paths/probe.py, model/vector_paths/index.py, test_scripts/test_vector_ink_probe.py.
+
+## MuPDF drops a stroke's joins outside a tiny render clip
+
+**Area:** Vector ink probe (`model/vector_paths/probe.py::ink`).
+
+**Symptom:** A click on a miter spike, for example 8 pt from the vertex of a 10 pt closed `s` triangle, rendered white into a 2 × 2 pt clip but black into a 12 × 8 pt clip and on the full page. The probe missed ink the user sees.
+
+**Cause:** Measured on MuPDF 1.27, not read from its source. The stroker skips a segment, and the join at its end, when the segment lies farther than about half the line width outside the clip. A join's ink can reach up to the miter limit times half the width from its vertex. A square cap reaches √2 times the half width.
+
+**Fix:** Widen the render clip by the row's page-space reach (half width × max(√2 for a square cap, the miter limit for a miter join)), plus two probe pixels, and read only the pixels near the click. This costs under 1 ms up to a 256 pt margin. The test oracle renders the whole page as is and with the row's paint replaced by `n`. Do not let the oracle render into the click clip: both renders would drop the same spike, and the test would agree with the bug.
+
+**File:** model/vector_paths/probe.py, model/vector_paths/index.py (`_click_arrays` reach), test_scripts/test_vector_ink_probe.py (`closed-s-miter`).

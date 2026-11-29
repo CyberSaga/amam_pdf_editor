@@ -59,7 +59,7 @@ def _legacy_pick(index, point, tol):
 
 
 PAGE = 200
-SCALE = 8
+ZOOM = 4  # oracle pixels (0.25 pt)
 LINE = "40 50 m 80 50 l"
 CUBIC = "40 50 m 50 64 70 64 80 50 c"
 IDENTITY = (1, 0, 0, 1, 0, 0)
@@ -76,54 +76,32 @@ class Stroke:
     transform: tuple = IDENTITY
     setup: str = ""
     width: int = 12
-    # The fixture declares exactly which D3 predicate is permitted at its probes.
-    butt: tuple[int, int] | None = None
-    dot: tuple[int, int] | None = None
-    required_removal: tuple[int, int] | None = None
-    # Explicit raster and pick assertions where the differential may have no changes.
-    sample: tuple[int, int, bool, bool] | None = None
-
-    def permits_removal(self, point, tol):
-        x, y = point
-        linear = fitz.Matrix(*self.transform[:4], 0, 0)
-        if self.butt is not None:
-            lo, hi = self.butt
-            if lo == hi:
-                return tol == 0 or abs(fitz.Point(x - lo, y - 50) * linear) > tol
-            if x < lo or x > hi:
-                end = lo if x < lo else hi
-                delta = fitz.Point(x - end, y - 50)
-                return abs(delta * linear) > tol
-        if self.dot is not None:
-            delta = fitz.Point(x - self.dot[0], y - self.dot[1])
-            return abs(delta) > self.width / 2 and abs(delta * linear) > tol
-        return False
+    # D6: a row with a known pen is probed; a clipped row keeps the frozen 470b9e0a test.
+    probed: bool = True
 
 
 STROKES = [
-    pytest.param(Stroke(0, butt=(40, 80), required_removal=(83, 50)), id="butt"),
-    pytest.param(Stroke(1, sample=(83, 50, True, True)), id="round"),
-    pytest.param(Stroke(2, sample=(83, 50, True, True)), id="square"),
-    pytest.param(Stroke(0, "40 50 m 40 50 l", butt=(40, 40), required_removal=(40, 50)), id="zero-line-butt"),
-    pytest.param(Stroke(1, "40 50 m 40 50 l", sample=(43, 50, True, True)), id="zero-line-round"),
-    pytest.param(Stroke(2, "40 50 m 40 50 l", sample=(40, 50, False, True)), id="zero-line-square"),
-    pytest.param(Stroke(0, "40 50 m h 40 85 m 55 85 l", sample=(40, 50, False, False)), id="zero-close-butt"),
-    pytest.param(Stroke(1, "40 50 m h 40 85 m 55 85 l", sample=(43, 50, True, True)), id="zero-close-round"),
-    pytest.param(Stroke(2, "40 50 m h 40 85 m 55 85 l", sample=(40, 50, False, False)), id="zero-close-square"),
+    pytest.param(Stroke(0), id="butt"),
+    pytest.param(Stroke(1), id="round"),
+    pytest.param(Stroke(2), id="square"),
+    pytest.param(Stroke(0, "40 50 m 40 50 l"), id="zero-line-butt"),
+    pytest.param(Stroke(1, "40 50 m 40 50 l"), id="zero-line-round"),
+    pytest.param(Stroke(2, "40 50 m 40 50 l"), id="zero-line-square"),
+    pytest.param(Stroke(0, "40 50 m h 40 85 m 55 85 l"), id="zero-close-butt"),
+    pytest.param(Stroke(1, "40 50 m h 40 85 m 55 85 l"), id="zero-close-round"),
+    pytest.param(Stroke(2, "40 50 m h 40 85 m 55 85 l"), id="zero-close-square"),
     pytest.param(Stroke(1, "40 50 m h"), id="isolated-zero-close-round"),
-    pytest.param(Stroke(0, setup="[10 10] 0 d", sample=(43, 50, True, True)), id="dash"),
-    pytest.param(Stroke(0, setup=CLIP), id="clipped-line"),
-    pytest.param(Stroke(0, CUBIC, setup=CLIP), id="clipped-cubic"),
+    pytest.param(Stroke(0, setup="[10 10] 0 d"), id="dash"),
+    pytest.param(Stroke(0, setup=CLIP, probed=False), id="clipped-line"),
+    pytest.param(Stroke(0, CUBIC, setup=CLIP, probed=False), id="clipped-cubic"),
     pytest.param(Stroke(0, CUBIC), id="cubic"),
-    pytest.param(Stroke(0, setup="[] 0 d", butt=(40, 80), required_removal=(83, 50)), id="solid-dash-reset"),
+    pytest.param(Stroke(0, setup="[] 0 d"), id="solid-dash-reset"),
     pytest.param(Stroke(0, "40 50 m 60 50 l 60 65 l"), id="joined-butt"),
-    pytest.param(Stroke(0, transform=ANISOTROPIC, butt=(40, 80)), id="anisotropic-butt"),
+    pytest.param(Stroke(0, transform=ANISOTROPIC), id="anisotropic-butt"),
     pytest.param(Stroke(2, transform=ROTATED), id="rotated-square"),
-    pytest.param(Stroke(0, transform=SHEARED, butt=(40, 80)), id="sheared-butt"),
-    pytest.param(Stroke(1, "40 50 m h 40 85 m 55 85 l", ANISOTROPIC, dot=(40, 50),
-                        required_removal=(40, 58)), id="anisotropic-closed-dot"),
-    pytest.param(Stroke(1, "40 50 m 40 50 l", ANISOTROPIC, dot=(40, 50),
-                        required_removal=(40, 58)), id="anisotropic-zero-line-dot"),
+    pytest.param(Stroke(0, transform=SHEARED), id="sheared-butt"),
+    pytest.param(Stroke(1, "40 50 m h 40 85 m 55 85 l", ANISOTROPIC), id="anisotropic-closed-dot"),
+    pytest.param(Stroke(1, "40 50 m 40 50 l", ANISOTROPIC), id="anisotropic-zero-line-dot"),
     pytest.param(Stroke(0, width=0), id="hairline"),
 ]
 PROBES = [(x, y) for x in (33, 37, 40, 43, 46, 50, 55, 60, 70, 77, 80, 83, 87)
@@ -138,20 +116,40 @@ def _install_stream(doc, page, body):
     return xref
 
 
-def _stroke_pdf(stroke):
+def _stroke_pdf(stroke, paint="S"):
     cm = " ".join(map(str, stroke.transform))
     # The editable white fill reveals every change of topmost row. Delete the last,
     # distant row through plan_delete so row IDs for the probes stay comparable.
     body = (f"1 g 0 0 {PAGE} {PAGE} re f q {cm} cm {stroke.setup} "
-            f"{stroke.width} w {stroke.cap} J {stroke.construction} S Q "
+            f"{stroke.width} w {stroke.cap} J {stroke.construction} {paint} Q "
             "190 190 2 2 re f").encode("ascii")
     with fitz.open() as doc:
         page = doc.new_page(width=PAGE, height=PAGE)
         xref = _install_stream(doc, page, body)
         frame = page.transformation_matrix
-        pix = page.get_pixmap(matrix=fitz.Matrix(SCALE, SCALE), colorspace=fitz.csGRAY)
+        pix = page.get_pixmap(matrix=fitz.Matrix(ZOOM, ZOOM), colorspace=fitz.csGRAY, alpha=False)
         streams = (doc.xref_stream(xref),)
     return streams, frame, pix
+
+
+def _oracle(stroke):
+    """Ink of the stroke row: its page rendered as is and with its paint replaced by n (the test's own source)."""
+    on, off = _stroke_pdf(stroke)[2], _stroke_pdf(stroke, "n")[2]
+    ink = np.frombuffer(on.samples, np.uint8).reshape(on.height, on.width) != np.frombuffer(
+        off.samples, np.uint8).reshape(off.height, off.width)
+
+    def at(point, tol):
+        # the pixel holding the point, and every pixel whose square comes within tol of it
+        x, y = point
+        for iy in range(math.floor(ZOOM * (y - tol)), math.floor(ZOOM * (y + tol)) + 1):
+            for ix in range(math.floor(ZOOM * (x - tol)), math.floor(ZOOM * (x + tol)) + 1):
+                dx = max(ix / ZOOM - x, 0.0, x - (ix + 1) / ZOOM)
+                dy = max(iy / ZOOM - y, 0.0, y - (iy + 1) / ZOOM)
+                if math.hypot(dx, dy) <= tol and ink[iy, ix]:
+                    return True
+        return False
+
+    return at
 
 
 def _picked(mask):
@@ -160,8 +158,8 @@ def _picked(mask):
     return hits[0] if hits else None
 
 
-def _mask(index, point, tol):
-    return select(index, (*point, *point), tol, "click")
+def _mask(index, point, tol, streams):
+    return select(index, (*point, *point), tol, "click", streams=streams)
 
 
 def _serialized(index):
@@ -175,36 +173,26 @@ def _serialized(index):
 
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
 @pytest.mark.parametrize("stroke", STROKES)
-def test_empty_table_picks_match_470b9e0a_and_d3_removes_only_blank_hits(stroke, fast):
-    streams, frame, pix = _stroke_pdf(stroke)
+def test_empty_table_picks_follow_the_ink_oracle_and_unprobed_rows_keep_470b9e0a(stroke, fast):
+    streams, frame, _ = _stroke_pdf(stroke)
     index = scan_page(streams, tuple(frame), accelerated=fast)
     assert index.scanner == ("F" if fast else "G")
     matrix = fitz.Matrix(*stroke.transform) * frame
     stroke_row = len(index.paths) - 2
-    removed = set()
+    assert (index.pen_id[stroke_row] >= 0) == stroke.probed
+    ink = _oracle(stroke)
     failures = []
     for probe in PROBES:
         point = tuple(fitz.Point(*probe) * matrix)
         for tol in (0.0, 2.0):
-            before = _legacy_pick(index, point, tol)
-            after = _picked(_mask(index, point, tol))
-            if after == before:
-                continue
-            if before != stroke_row or after != 0 or not stroke.permits_removal(probe, tol):
-                failures.append((probe, tol, before, after))
-            x, y = point
-            assert pix.pixel(int(x * SCALE), int(y * SCALE))[0] == 255, (probe, before, after)
-            if tol == 0:
-                removed.add(probe)
-    assert not failures, f"{len(failures)} picks changed outside D3: {failures[:5]}"
-    if stroke.required_removal is not None:
-        assert stroke.required_removal in removed
-    if stroke.sample is not None:
-        x, y, ink, picked = stroke.sample
-        point = fitz.Point(x, y) * matrix
-        pixel = pix.pixel(int(point.x * SCALE), int(point.y * SCALE))[0]
-        assert pixel < 200 if ink else pixel == 255
-        assert _picked(_mask(index, tuple(point), 0.0)) == (stroke_row if picked else 0)
+            if stroke.probed:
+                expected = stroke_row if ink(point, tol) else 0
+            else:
+                expected = _legacy_pick(index, point, tol)
+            got = _picked(_mask(index, point, tol, streams))
+            if got != expected:
+                failures.append((probe, tol, expected, got))
+    assert not failures, f"{len(failures)} picks (probe, tol, expected, got): {failures[:6]}"
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
@@ -214,21 +202,25 @@ def test_pick_masks_match_child_transport_and_delete_derived_index(stroke, fast)
     direct = scan_page(streams, tuple(frame), accelerated=fast)
     payload = _serialized(direct)
     loaded = transport._read(io.BytesIO(payload), len(payload))
-    assert loaded.stroke_pen.tobytes() == direct.stroke_pen.tobytes()
+    assert loaded.pens.tobytes() == direct.pens.tobytes()
+    assert loaded.pen_id.tobytes() == direct.pen_id.tobytes()
     deletion = np.arange(len(direct.paths)) == len(direct.paths) - 1
-    derived = plan_delete(direct, deletion, streams).derived
+    plan = plan_delete(direct, deletion, streams)
+    derived = plan.derived
+    derived_streams = tuple(n if n is not None else s for n, s in zip(plan.new_streams, streams, strict=True))
     assert len(derived.paths) == len(direct.paths) - 1
+    assert derived.pens.tobytes() == direct.pens.tobytes()
     matrix = fitz.Matrix(*stroke.transform) * frame
     for probe in PROBES:
         point = tuple(fitz.Point(*probe) * matrix)
         for tol in (0.0, 2.0):
-            direct_mask = _mask(direct, point, tol)
+            direct_mask = _mask(direct, point, tol, streams)
             assert not direct_mask[-1]
-            assert np.array_equal(_mask(loaded, point, tol), direct_mask), (probe, tol)
-            assert np.array_equal(_mask(derived, point, tol), direct_mask[:-1]), (probe, tol)
+            assert np.array_equal(_mask(loaded, point, tol, streams), direct_mask), (probe, tol)
+            assert np.array_equal(_mask(derived, point, tol, derived_streams), direct_mask[:-1]), (probe, tol)
 
 
-@pytest.mark.parametrize("schema", [None, 1, 3, 2.0])
+@pytest.mark.parametrize("schema", [None, 1, 2, 4, 3.0])
 def test_loader_rejects_missing_or_unsupported_vector_index_schema(schema):
     index = scan_page([b"40 50 m 80 50 l S"], IDENTITY)
     data = np.load(io.BytesIO(_serialized(index)), allow_pickle=False).tobytes()
@@ -286,5 +278,5 @@ def test_raw_duplicate_decoded_extgstate_name_has_unknown_pen(layout, object_str
         index = scan_page([page.read_contents()], tuple(page.transformation_matrix), extgstate=snapshot)
         assert math.isnan(index.paths["line_width"][0])
         assert b"/G1" not in snapshot
-        assert snapshot[b"/Good"] == (8, None)
+        assert snapshot[b"/Good"] == (8, None, None, None)
         assert index.paths["line_width"][1] == 8

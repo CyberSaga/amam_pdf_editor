@@ -794,19 +794,23 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     j_pos = np.flatnonzero(code == 11)  # J
     width_p = pen_at(w_pos, 0, 1.0)
     cap_p = pen_at(j_pos, 1, 0.0)
+    join_p = pen_at(np.flatnonzero(code == 12), 2, 0.0)  # j
+    miter_p = pen_at(np.flatnonzero(code == 13), 3, 10.0)  # M
     gs_p = sticky(g_pos, np.ones(len(g_pos)), pscope, paint_pos, 0.0) > 0
-    literal_width = (
-        sticky(
-            np.concatenate((w_pos, g_pos)), np.concatenate((np.ones(len(w_pos)), np.zeros(len(g_pos)))),
-            pscope, paint_pos, 1.0,
-        ) > 0
-        if len(g_pos) else np.ones(npath, dtype=np.bool_)
-    )
     unknown_pos = g_pos[np.array([u is S.UNKNOWN_PEN for u in pen_updates], dtype=np.bool_)] if pen_updates else g_pos
     unknown_stroke = sticky(unknown_pos, np.ones(len(unknown_pos)), pscope, paint_pos, 0.0) > 0
     dash_pos = np.flatnonzero(code == D_)
     dash_val = np.array([_EMPTY_DASH.match(joined, of[o]) is None for o in dash_pos])
     dashed = sticky(dash_pos, dash_val, pscope, paint_pos, 0.0) > 0
+    # B7 P1 (D7): the dash values of each d, deduplicated; -1 = the unknown dash (operands split across streams, ...)
+    dash_keys: dict[tuple, int] = {S._DEFAULT_DASH: 0}
+    dash_canon = np.empty(len(dash_pos), np.int64)
+    if len(dash_pos):
+        same_stream = stream_of(of[dash_pos]) == stream_of(ts[dash_pos])
+        for k, (o, same) in enumerate(zip(dash_pos.tolist(), same_stream.tolist(), strict=True)):
+            value = S._dash_operands(joined[of[o] : ol[o]]) if same else None
+            dash_canon[k] = -1 if value is None else dash_keys.setdefault(value, len(dash_keys))
+    dash_p = sticky(dash_pos, dash_canon.astype(np.float64), pscope, paint_pos, 0.0).astype(np.int64)
 
     # ---- state G keeps beside the graphics state: clip, text, marked content, colour spaces
     if hist[CLIP_] + hist[CLIPS_]:
@@ -1177,16 +1181,11 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         raise _NotAdmitted
     det_p = tot_p[:, 0] * tot_p[:, 3] - tot_p[:, 1] * tot_p[:, 2]
     stroke = np.isin(paint_code, (1, 2, 6, 7, 8, 9))
-    stroke_proved = (
-        stroke & ~(clipped_p | css_p | unknown_stroke | dashed)
+    visible = (
+        stroke & ~(clipped_p | css_p | unknown_stroke)
         & (np.abs(det_p) > S._SINGULAR_DET * np.maximum(1.0, sigma * sigma))
     )
-    stroke_pen = np.empty(npath, dtype=S._STROKE_PEN_DT)
-    stroke_pen["width"] = np.where(stroke_proved, np.abs(width_p), np.nan)
-    stroke_pen["cap"] = np.where(stroke_proved & np.isin(cap_p, (0, 1, 2)), cap_p, -1).astype(np.int8)
-    suppress_dash = dashed & gs_p & ~unknown_stroke
-    stroke_pen["legacy_width"] = stroke & literal_width & ~suppress_dash
-    stroke_pen["suppress_dash"] = stroke & suppress_dash
+    pens, pen_id = _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys)
     struct = np.flatnonzero(isq | isQ)
     pair = np.flatnonzero((code[struct[:-1]] == Q_) & (code[struct[1:]] == QQ_)) if len(struct) > 1 else np.empty(0, np.int64)
     bq = struct[pair]
@@ -1283,14 +1282,42 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
                 np.concatenate((j_pos, g_pos)), np.concatenate((np.ones(len(j_pos)), np.zeros(len(g_pos)))),
                 pscope, paint_pos, 1.0,
             ) > 0
-            keep &= literal_cap[dp] | stroke_proved[dp]
+            keep &= literal_cap[dp] | (visible & ~dashed)[dp]
         order = np.argsort(dp[keep], kind="stable")
         dp, ddx, ddy = dp[keep][order], ddx[keep][order], ddy[keep][order]
         dots = np.zeros(len(dp), dtype=S._DOT_DT)
         dots["path"], dots["x"], dots["y"] = dp, ddx, ddy
         dots["subpath"] = np.arange(len(dp)) - np.searchsorted(dp, dp, side="left")
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes + dots.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes, tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, stroke_pen)
+    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes, tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, pens, pen_id)
+
+
+def _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys: dict[tuple, int]) -> tuple[np.ndarray, np.ndarray]:
+    """G's pen table in G's first-use order: the same predicate as ``scan._pen_key``, vectorised."""
+    with np.errstate(invalid="ignore"):
+        known = (
+            visible & np.isfinite(width_p) & (width_p >= 0) & np.isfinite(miter_p) & (miter_p >= 1)
+            & np.isin(cap_p, (0.0, 1.0, 2.0)) & np.isin(join_p, (0.0, 1.0, 2.0)) & (dash_p >= 0)
+        )
+    rows = np.flatnonzero(known)
+    pen_id = np.full(len(visible), -1, np.int32)
+    if not len(rows):
+        return np.zeros(0, dtype=S._PEN_DT), pen_id
+    key = np.zeros(len(rows), dtype=[("width", "<f8"), ("miter", "<f8"), ("cap", "<i8"), ("join", "<i8"), ("dash", "<i8")])
+    key["width"] = width_p[rows] + 0.0  # +0.0 folds -0.0, as G does
+    key["miter"] = miter_p[rows]
+    key["cap"], key["join"], key["dash"] = cap_p[rows], join_p[rows], dash_p[rows]
+    unique, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+    order = np.argsort(first, kind="stable")
+    rank = np.empty(len(order), np.int32)
+    rank[order] = np.arange(len(order), dtype=np.int32)
+    pen_id[rows] = rank[inverse.reshape(-1)]
+    dashes = list(dash_keys)
+    keys = [
+        (float(u["width"]), int(u["cap"]), int(u["join"]), float(u["miter"]), dashes[int(u["dash"])][1], dashes[int(u["dash"])][0])
+        for u in unique[order]
+    ]
+    return S._pen_table(keys), pen_id
 
 
 def _finish_empty(frame, digests, stream_table, total: int) -> S.VectorIndex:
@@ -1299,7 +1326,7 @@ def _finish_empty(frame, digests, stream_table, total: int) -> S.VectorIndex:
     segments = np.zeros(0, dtype=S._SEG_DT)
     blocks = np.zeros(0, dtype=S._BLOCK_DT)
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True, stroke_pen=np.empty(0, dtype=S._STROKE_PEN_DT))
+    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True)
 
 
 def run(

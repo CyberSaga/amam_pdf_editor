@@ -12,6 +12,7 @@
 - Budgets measured vs limit: page-tree depth 4 (8), name 36 B (127), est. table ~118 KB (1 MiB), entries 4,100 in one veraPDF limit-test fail file (4,096 -> that page falls back to bytes-only). Indirect hops seen only as 0/1, so the limit of 4 is not validated by data. Budgets kept.
 
 - 11-29 03:46 LANE HALTED (stop rule decided before the review): Astra on b3d1c00f closed the 4 earlier must-fix but found 3 new ones in the same classes: (1) the strict test uses the broad-phase half-width for the transverse check, so an anisotropic CTM (2 0 0 .5) selects white; joined butt subpaths skip endpoint refinement; (2) a resolved gs with a dash suppresses picks inside painted dashes; (3) duplicate keys inside one state (/LW 4 /LW 16) are admitted. b255a885 suite 17645/0; b3d1c00f suite aborted (not pushable). Nothing pushed.
+- 11-29 P1 implemented in lane/gs-p1-opus (uncommitted; log below): schema 3 pen table + pen ids, the ink probe behind `select(..., streams=)`, D3 code removed. Next: owner review of the diff, then P2 (corpus oracle sample + CAD latency). Production still passes neither a table nor `streams` (D4).
 - Class proposal for the owner: stop deriving ink geometry by hand. For candidates the strict test would change, ask MuPDF: render the candidate row alone into a few-pixel clip around the click, ink = hit. One oracle for caps, dashes, CTMs and joins; latency to be measured against the 50 ms budget.
 
 ## Decisions (11-29)
@@ -133,3 +134,24 @@ Tried to refute paint-time width, the safety of the current circular hit radius,
 
 - Fence observations: the current nonempty-table dash policy can suppress a painted dash when a resolved `gs` is active. The owner comparison and D5 parity use the empty-table case. Also, a malformed decimal beyond MuPDF's signed 64-bit representation can already have wrapped inside the PDF parser before the typed value is exposed. D1 checks the complete typed 64-bit value. The fix does not add lexical value validation beyond the typed integer gate.
 - Independent plan review confirmed no defect within A–D. Fixture-dependent regression confirmation remains blocked at the pytest temporary root.
+- 11-29 P1 (Opus lane lane/gs-p1-opus, from 7befd808). Red first, before any source edit:
+  - New `test_scripts/test_vector_ink_probe.py`: 77 failed, 13 passed. The 13 passes are the oracle-label checks, except `fill`, whose fill was the same grey as the underlay; that fixture was fixed. The failures were `TypeError: select() got an unexpected keyword argument 'streams'`, missing `pens`/`pen_id`, the duplicate `/LW` state still admitted (`{b'/G1': (16.0, None)}`) and the 2-tuple snapshot.
+  - Today's click without `streams`, checked against the oracle, picked wrong in 10 of 14 cases in both G and F: rotated square-cap corner, MediaBox-origin miter spike and butt start, anisotropic narrow side, literal dash gap, resolved-gs dash, square-cap corner, joined butt (miter corner, both butt ends), gs round join, and closed `s` miter spike.
+  - Converted files: `test_vector_pen_outcomes.py` 95 failed / 13 passed, `test_vector_gs_ink.py` 18 failed / 12 passed, `test_vector_scan_fast.py` 1,175 failed / 1,506 passed (`_same` now compares dots, pens and pen ids).
+- P1 design as built:
+  - `select`/`select_counting_skipped`/`skipped_by_query` take keyword-only `streams=`, verified against `stream_digests` once per index and cached. Without it every row keeps the pre-D3 radius test, which is today's production behaviour.
+  - Probeable rows are fill-only rows, and stroking rows with a pen id ≥ 0 that are not CLIPPED, IMPURE, SPANS_STREAMS or CTM_SINGULAR. Their broad phase reaches half × max(√2 for a square cap, ML for a miter join) + 2 px, and a lone round-cap dot row is a candidate.
+  - The probe (`probe.py`) keeps the row's own paint operator (`s`/`b` close implicitly) and forces `0 G 0 g`.
+- Dead end, measured: rendering into the click clip alone misses miter spikes. MuPDF drops a segment and its join when the segment lies farther than about half the width outside the clip. The fix widens the clip by the row's reach, costing under 1 ms up to a 256 pt margin (PITFALLS entry). The spec's clip-rendered oracle would have hidden this, so the test oracle renders the whole page.
+- P1 green, serial, `-q --tb=short -p no:cacheprovider`:
+  - Test files: ink_probe 91, pen_outcomes 108, gs_ink 30, scan_fast 2,681, dots 41, page_source 15 and exact_object_text 187 passed. The first exact_object_text run failed `test_xref_set_key_is_called_only_by_the_exact_helper` on the probe's own `xref_set_key`. The probe now opens a minimal PDF that already has its `/Contents`.
+  - Static checks: `ruff check .` clean, mypy model/ utils/ clean, PITFALLS index regenerated.
+  - Informal check: dashed and round-cap cubics, 160,000 pixel-centre clicks, 0 disagreements with the full-page oracle, median 0.24 ms and max 4.4 ms per click. This is not the P2 latency gate.
+- Advisor finding, fixed red-first: a probed row whose probe cannot answer (reach off the probe page, a number ≥ 2**31, a MuPDF error) lost its round-dot fallback.
+  - Red: the new case `unprobeable-reach-dot` (`8 w 1 J 1000000 M ... 50 50 m h S`) failed in G and F, picking the underlay at the dot.
+  - Fix: `dot_hit` now covers every editable row and applies only when the probe gives no answer. The pad check runs before the content is built.
+  - Green: ink_probe 96, pen_outcomes 108, gs_ink 30, dots 41, page_source 15, exact_object_text 187. ruff and mypy clean.
+- Owner items from P1:
+  - The test oracle renders the whole page, not the click clip as P1 wrote it, and the probe widens D6's "click rect ± tolerance" clip by the row's reach. Both are needed because of MuPDF's clip culling (PITFALLS). Ratify both. For P2, a whole CAD sheet at 288 dpi is costly, so use a clip widened by a fixed generous margin there.
+  - With D3 removed, callers without `streams=` are back to the 470b9e0a radius test. That includes production (`PDFModel.vector_select`), so the over-select past butt ends returns there. Wiring is outside P1.
+  - Not run: plan-code-reviewer (this session has no Agent tool), the other vector test files (`test_vector_scan`, `test_vector_scan_child`, `test_vector_index_queries`, `test_vector_movable_subset`, `test_vector_select_model`, `test_vector_delete_*`) and `run_suite.py`. Child parity was checked through `transport._read` on the payload bytes, not through a real child process.

@@ -22,7 +22,7 @@ from model.vector_paths.scan import VectorIndex, VectorPageRefused, VectorScanCa
 
 IDENT6 = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 PAGE = (1.0, 0.0, 0.0, -1.0, 0.0, 792.0)
-_TABLES = ("paths", "cubics", "segments", "blocks", "streams")
+_TABLES = ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id")
 
 
 def _same(a: VectorIndex, b: VectorIndex) -> None:
@@ -364,6 +364,14 @@ MASKED = {
     "comment_crosses_streams": [b"0 0 m 5 5 l S %c", b"10 10 m\n20 20 40 40 re f"],
     "comment_ends_at_stream_end": [b"0 0 m 5 5 l S %c\n", b"10 10 m 20 20 l S"],
     "dash_after_cross_stream_cm": [b"q 1 0 0 1 3 3 cm", b"[1] 0 d 0 0 m 5 5 l S Q"],
+    # B7 P1 pen table (D7): join, miter limit, dash values and phase, scoped by q/Q, deduplicated in first-use order
+    "pen_join_miter_dash": b"2 j 4 M [3 %c ]\n 2] 1.5 d 0 0 m 5 5 l S q 1 j 1 0 0 1 2 2 cm 0 0 m 5 5 l S Q 0 0 m 5 5 l S",
+    "pen_dash_values_float32": b"[0.1 1 3.00000001] 0.30000001 d 0 0 m 5 5 l S [16777217] 0 d 1 1 m 2 2 l S",
+    "pen_long_dash_unknown": b"[" + b"1 " * 17 + b"] 0 d 0 0 m 5 5 l S [" + b"1 " * 16 + b"] 0 d 1 1 m 2 2 l S",
+    "pen_bad_values_unknown": b"1.5 j 0 0 m 5 5 l S 0 j 0.5 M 1 1 m 2 2 l S 10 M [1 -1] 0 d 3 3 m 4 4 l S",
+    "pen_dash_operands_split": [b"[3 2]", b"0 d 0 0 m 5 5 l S"],
+    "pen_dash_phase_split": [b"[3 2] 0", b"d 0 0 m 5 5 l S"],
+    "pen_fill_rows": b"10 w 0 0 m 5 5 l h f 0 0 m 5 5 l S 0 0 m 5 5 l B",
 }
 
 

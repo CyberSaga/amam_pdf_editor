@@ -13,10 +13,11 @@ if TYPE_CHECKING:
     import fitz
 
 
-PenUpdate = tuple[float | None, int | None]
+# (/LW, /LC, /LJ, /ML) of one admitted state; None keeps the field the state does not set.
+PenUpdate = tuple[float | None, int | None, int | None, float | None]
 ExtGStateTable = Mapping[bytes, PenUpdate]
 EMPTY_EXTGSTATE: ExtGStateTable = MappingProxyType({})
-UNKNOWN_PEN = (math.nan, math.nan)
+UNKNOWN_PEN = (math.nan, math.nan, math.nan, math.nan)  # an identity sentinel: scanners test it with ``is``
 
 MAX_PAGE_HOPS = 8
 MAX_INDIRECT_HOPS = 4
@@ -117,7 +118,7 @@ class _Resolver:
             return EMPTY_EXTGSTATE
         path = () if mu.pdf_is_indirect(ref) else (*path, "ExtGState")
         holder = mu.pdf_obj_parent_num(states)
-        ambiguous = self._duplicate_names(holder, path)
+        ambiguous, repeated = self._duplicate_names(holder, path)
         table: dict[bytes, PenUpdate] = {}
         seen: set[bytes] = set()
         size = 2  # brackets around the encoded list
@@ -136,7 +137,14 @@ class _Resolver:
                 table.pop(name, None)
                 continue
             seen.add(name)
-            update = self._state(self._direct(mu.pdf_dict_get_val(states, i)))
+            raw = mu.pdf_dict_get_val(states, i)
+            state = self._direct(raw)
+            if decoded in repeated or (
+                state is not None and mu.pdf_is_indirect(raw)
+                and self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0]
+            ):
+                continue  # a key twice inside one state (/LW 4 /LW 16): the typed dictionary kept only one
+            update = self._state(state)
             if update is not None:
                 row = (name.hex(), *update)
                 size += bool(table) + len(json.dumps(row, separators=(",", ":")))
@@ -145,12 +153,14 @@ class _Resolver:
                 table[name] = update
         return MappingProxyType(table) if table else EMPTY_EXTGSTATE
 
-    def _duplicate_names(self, holder: int, path: tuple[str, ...]) -> set[str]:
-        """The typed dictionary has already collapsed aliases such as /G1 and /G#31."""
+    def _duplicate_names(self, holder: int, path: tuple[str, ...]) -> tuple[set[str], set[str]]:
+        """(keys seen twice in the dictionary at ``path``, keys whose inline dictionary value repeats a key).
+
+        The typed dictionary has already collapsed aliases such as /G1 and /G#31, and /LW 4 /LW 16."""
         mu, pdf = self.mu, self.pdf
         file = pdf.m_internal.file
         if file is None:
-            return set()  # a new document has only the current, in-memory dictionary
+            return set(), set()  # a new document has only the current, in-memory dictionary
         entry = mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, holder)
         if entry is None or entry.type not in ("n", "o") or entry.ofs <= 0:
             # A rewritten holder in an opened PDF no longer has an xref
@@ -164,7 +174,7 @@ class _Resolver:
                     if reader.integer() != holder or reader.integer() != entry.gen:
                         raise ValueError("wrong ExtGState holder")
                     reader.expect(mu.PDF_TOK_OBJ)
-                    return reader.names(path)
+                    return reader.names(path), reader.repeated
             container, ordinal = entry.ofs, entry.gen
             compressed = mu.pdf_load_object(pdf, container)
             first = mu.pdf_dict_gets(compressed, "First")
@@ -181,7 +191,8 @@ class _Resolver:
                 if number != holder or offset < 0 or not mu.ll_fz_tell(bounded) <= target < MAX_TABLE_BYTES:
                     raise ValueError("bad ExtGState object stream offset")
                 mu.ll_fz_seek(bounded, target, 0)
-                return _RawStateNames(mu, bounded).names(path)
+                reader = _RawStateNames(mu, bounded)
+                return reader.names(path), reader.repeated
         finally:
             mu.ll_fz_seek(file, position, 0)
 
@@ -189,7 +200,7 @@ class _Resolver:
         mu = self.mu
         if obj is None or not mu.pdf_is_dict(obj) or mu.pdf_dict_len(obj) > len(_ALLOWED):
             return None
-        lw = lc = None
+        lw = lc = lj = ml = None
         seen: set[str] = set()
         for i in range(mu.pdf_dict_len(obj)):
             key = mu.pdf_to_name(mu.pdf_dict_get_key(obj, i))
@@ -203,7 +214,11 @@ class _Resolver:
                 lw = mu.pdf_to_real(value)
             elif key == "LC":
                 lc = mu.pdf_to_int64(value)
-        return lw, lc
+            elif key == "LJ":
+                lj = mu.pdf_to_int64(value)
+            elif key == "ML":
+                ml = mu.pdf_to_real(value)
+        return lw, lc, lj, ml
 
     def _valid(self, key: str, value: Any) -> bool:
         mu = self.mu
@@ -246,6 +261,7 @@ class _RawStateNames:
         self.mu = mu
         self.stream = stream
         self.lex = mu.PdfLexbuf(mu.PDF_LEXBUF_SMALL)
+        self.repeated: set[str] = set()  # leaf keys whose inline dictionary repeats one of its own keys
         self._advance()
 
     def _advance(self) -> None:
@@ -291,11 +307,31 @@ class _RawStateNames:
                 found = True
                 duplicates = self.names(path[1:])
                 self._advance()  # nested dictionary's closing token
+            elif not path and self.token == mu.PDF_TOK_OPEN_DICT:
+                if self._keys_repeat():
+                    self.repeated.add(key)
             else:
                 self._skip_value()
         if path and not found:
             raise ValueError("missing ExtGState holder")
         return duplicates
+
+    def _keys_repeat(self) -> bool:
+        """Walk one inline dictionary (through its closing token); True when a key occurs twice."""
+        mu = self.mu
+        self.expect(mu.PDF_TOK_OPEN_DICT)
+        seen: set[str] = set()
+        repeat = False
+        while self.token != mu.PDF_TOK_CLOSE_DICT:
+            if self.token != mu.PDF_TOK_NAME:
+                raise ValueError("expected dictionary key in ExtGState source")
+            key = self.lex.m_internal.scratch
+            repeat |= key in seen
+            seen.add(key)
+            self._advance()
+            self._skip_value()
+        self._advance()
+        return repeat
 
     def _skip_value(self) -> None:
         mu = self.mu

@@ -162,6 +162,67 @@ assert [int(f) for f in (PathFlag.EDITABLE, PathFlag.DEGENERATE, PathFlag.SETS_C
 ]
 
 
+def _dash_operands(raw: bytes) -> tuple[tuple[float, ...], float] | None:
+    """The ``d`` operands ``[a b ...] phase`` as MuPDF reads them (float32); None when a pen cannot carry them.
+
+    Shared by both scanners, so G and F agree on every value.  ``raw`` runs from the ``[`` to the end of the phase."""
+    values: list[float] = []
+    state = 0  # 0 before '[', 1 inside the array, 2 after ']', 3 after the phase
+    pos = 0
+    while pos < len(raw):
+        m = _DASH_TOKEN.match(raw, pos)
+        if m is None:
+            return None
+        tok = m.group()
+        pos = m.end()
+        if tok[0] in _WS_BYTES or tok[0] == 0x25:
+            continue
+        if tok == b"[":
+            if state != 0:
+                return None
+            state = 1
+        elif tok == b"]":
+            if state != 1:
+                return None
+            state = 2
+        elif state in (1, 2):
+            if len(tok) > 64:
+                return None
+            _F32[0] = float(tok)
+            v = _F32[0]
+            if not (v - v == 0.0) or abs(v) >= _MUPDF_REAL_LIMIT:
+                return None
+            values.append(v + 0.0)  # +0.0 folds a -0.0 into one pen
+            if state == 2:
+                state = 3
+        else:
+            return None
+    if state != 3:
+        return None
+    *dash, phase = values
+    if len(dash) > MAX_DASH or any(v < 0 for v in dash):
+        return None
+    return tuple(dash), phase
+
+
+def _pen_key(width: float, cap: float, join: float, miter: float, dash: tuple | None) -> tuple | None:
+    """The pen-table key of a stroke whose pen is fully known, else None."""
+    if dash is None or not (width - width == 0.0 and width >= 0 and miter - miter == 0.0 and miter >= 1):
+        return None
+    if cap not in (0.0, 1.0, 2.0) or join not in (0.0, 1.0, 2.0):
+        return None
+    return (width + 0.0, int(cap), int(join), miter, dash[1], dash[0])
+
+
+def _pen_table(keys: Sequence[tuple]) -> np.ndarray:
+    pens = np.zeros(len(keys), dtype=_PEN_DT)
+    for k, (width, cap, join, miter, phase, dash) in enumerate(keys):
+        pens["width"][k], pens["cap"][k], pens["join"][k] = width, cap, join
+        pens["miter"][k], pens["dash_phase"][k], pens["dash_count"][k] = miter, phase, len(dash)
+        pens["dash"][k, : len(dash)] = dash
+    return pens
+
+
 class VectorScanCancelled(Exception):
     """``cancel()`` answered true while scanning (nothing was returned, nothing was touched)."""
 
@@ -211,9 +272,16 @@ _STREAM_DT = np.dtype([("xref", np.int64), ("global_start", np.int64), ("length"
 # Sparse table of round-cap dots (B7): a closed zero-length subpath in a stroked path that also draws something.
 # ``subpath`` is the dot's ordinal inside its path; x, y are unrotated page space.  Sorted by (path, subpath).
 _DOT_DT = np.dtype([("path", "<i4"), ("subpath", "<i4"), ("x", "<f8"), ("y", "<f8")])
-_STROKE_PEN_DT = np.dtype([
-    ("width", "<f8"), ("cap", "i1"), ("legacy_width", np.bool_), ("suppress_dash", np.bool_),
+# B7 P1 (D7): the deduplicated pen table, one row per distinct known stroke pen in first-use order, and one int32 pen id
+# per path row (-1: not a stroke, or a pen or visibility the scanner cannot prove).  Values are what MuPDF reads (float32).
+MAX_DASH = 16  # dash entries a known pen may carry; a longer array makes the pen unknown
+_PEN_DT = np.dtype([
+    ("width", "<f8"), ("cap", "i1"), ("join", "i1"), ("miter", "<f8"), ("dash_phase", "<f8"), ("dash_count", "<i4"),
+    ("dash", "<f8", (MAX_DASH,)),
 ])
+_PEN_ID_DT = np.dtype("<i4")
+_DEFAULT_DASH: tuple[tuple[float, ...], float] = ((), 0.0)
+_DASH_TOKEN = re.compile(rb"[\x00\t\n\x0c\r ]++|%[^\r\n]*+|\[|\]|[+-]?+(?:\d++\.?+\d*+|\.\d++)")
 
 
 @dataclass
@@ -236,8 +304,9 @@ class VectorIndex:
     scanner: str = "G"
     accelerated: bool = False
     dots: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_DOT_DT))
-    # A NaN width denies strict geometry. A cap of -1 means it was not proved.
-    stroke_pen: np.ndarray | None = None
+    # B7 P1 (D7, index schema 3): the pen table and one pen id per path row (-1 = unknown; the click keeps its old test)
+    pens: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PEN_DT))
+    pen_id: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PEN_ID_DT))
 
 
 # ----------------------------------------------------------------------------- lexing
@@ -340,7 +409,9 @@ class _Scanner:
         self.cs_fill = False
         self.cs_stroke = False
         self.width = 1.0
-        self.literal_width = True
+        self.join = 0.0  # j: 0 miter, 1 round, 2 bevel; NaN when unknown
+        self.miter = 10.0  # M
+        self.dash: tuple[tuple[float, ...], float] | None = _DEFAULT_DASH  # d values; None when unknown
         self.literal_cap = True
         self.tr = 0
         self.stack: list[tuple[object, ...]] = []
@@ -395,7 +466,8 @@ class _Scanner:
         self.c_flags: list[int] = []
         self.c_bbox: list[list[float]] = []
         self.c_width: list[float] = []
-        self.stroke_pen: list[tuple[float, int, bool, bool]] = []
+        self.pen_ids: list[int] = []
+        self.pen_keys: dict[tuple, int] = {}
         self.c_ctm: list[tuple[float, ...]] = []
         self.c_sstart: list[int] = []
         self.c_scount: list[int] = []
@@ -746,24 +818,35 @@ class _Scanner:
                     blk[4] = False
         elif op == b"w":
             self.width = float(ops[0])  # type: ignore[arg-type]
-            self.literal_width = True
         elif op == b"J":
             self.cap = float(ops[0])  # type: ignore[arg-type]
             self.literal_cap = True
+        elif op == b"j":
+            self.join = float(ops[0])  # type: ignore[arg-type]
+        elif op == b"M":
+            self.miter = float(ops[0])  # type: ignore[arg-type]
         elif op == b"d":
             self.dashed = ops[0] is not _EMPTY_NUMARR
+            # operands split across streams: both scanners give up on the values (the pen becomes unknown)
+            if self.opnd_stream == self.stream:
+                self.dash = _dash_operands(self.streams[self.stream][self.opnd_start - self.base : self.last_end - self.base])
+            else:
+                self.dash = None
         elif op == b"gs":
             self.gs = True
-            self.literal_width = False  # without the snapshot, gs would wipe the width
             self.literal_cap = False  # the bytes-only scanner would also lose the cap
             update = self.extgstate.get(_decode_name(ops[0]), UNKNOWN_PEN)  # type: ignore[arg-type]
-            lw, lc = update
+            lw, lc, lj, ml = update
             if update is UNKNOWN_PEN:
                 self.unknown_stroke = True
             if lw is not None:
                 self.width = lw
             if lc is not None:
                 self.cap = lc
+            if lj is not None:
+                self.join = lj
+            if ml is not None:
+                self.miter = ml
         elif op == b"W" or op == b"W*":
             if self.open:
                 self.has_w = True
@@ -816,8 +899,8 @@ class _Scanner:
             self.blk[2] = True  # the parent is no longer a leaf
         self.stack.append((
             self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
-            self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.literal_width,
-            self.literal_cap,
+            self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.join, self.miter,
+            self.dash, self.literal_cap,
         ))
         # [q_start, q_stream, has_child, n_paints, inert, n_cm, cm_a, cm_b, n_records, path ids, open at q]
         self.blk = [ts, self.stream, False, 0, True, 0, -1, -1, 0, [], self.open, []]
@@ -840,8 +923,8 @@ class _Scanner:
                 self.c_block[pid] = index
         (
             self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
-            self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.literal_width,
-            self.literal_cap,
+            self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.join, self.miter,
+            self.dash, self.literal_cap,
         ) = self.stack.pop()  # type: ignore[assignment]
 
     # -- paths ------------------------------------------------------------------------------------
@@ -998,12 +1081,12 @@ class _Scanner:
         sigma = math.hypot((a + d) / 2, (b - c) / 2) + math.hypot((a - d) / 2, (b + c) / 2)
         width = abs(self.width) * sigma
         stroking = op in _STROKE_PAINTS
-        stroke_proved = (
-            stroking and not (self.clipped or self.cs_stroke or self.unknown_stroke or self.dashed)
+        visible = (
+            stroking and not (self.clipped or self.cs_stroke or self.unknown_stroke)
             and abs(a * d - b * c) > _SINGULAR_DET * max(1.0, sigma * sigma)
         )
-        # Keep dots already known from J. A cap recovered by the table needs proof of visibility.
-        round_dots = stroking and self.cap == 1.0 and bool(self.prims) and (self.literal_cap or stroke_proved)
+        # Keep dots already known from J. A cap recovered by the table needs proof of a solid, visible stroke.
+        round_dots = stroking and self.cap == 1.0 and bool(self.prims) and (self.literal_cap or (visible and not self.dashed))
         for k, (x, y) in enumerate(self.dots):  # a zero-length closed subpath in a mixed path still paints a dot under a round cap
             dx, dy = x * a + y * c + e, x * b + y * d + f
             if not (-lim <= dx <= lim and -lim <= dy <= lim):
@@ -1049,14 +1132,11 @@ class _Scanner:
         self.c_flags.append(int(flags))
         self.c_bbox.append([bx0, by0, bx1, by1])
         self.c_width.append(width)
-        # Width known to the bytes-only picker keeps its original reach on
-        # geometry that D3 cannot refine. A resolved gs can never widen dashes.
-        suppress_dash = self.dashed and self.gs and not self.unknown_stroke
-        cap = int(self.cap) if stroke_proved and self.cap in (0, 1, 2) else -1
-        self.stroke_pen.append((
-            abs(self.width) if stroke_proved else math.nan, cap,
-            stroking and self.literal_width and not suppress_dash, stroking and suppress_dash,
-        ))
+        key = _pen_key(self.width, self.cap, self.join, self.miter, self.dash) if visible else None
+        if key is None:
+            self.pen_ids.append(-1)
+        else:
+            self.pen_ids.append(self.pen_keys.setdefault(key, len(self.pen_keys)))
         self.c_ctm.append(ctm)
         self.c_sstart.append(seg_start)
         self.c_scount.append(self.nseg - seg_start)
@@ -1165,7 +1245,8 @@ class _Scanner:
         self._poll()
         return VectorIndex(
             paths, cubics, segments, blocks, table, indexed_end, stopped, self.frame,
-            digests, nbytes, tuple(self.b_res), dots=dots, stroke_pen=np.array(self.stroke_pen, dtype=_STROKE_PEN_DT),
+            digests, nbytes, tuple(self.b_res), dots=dots,
+            pens=_pen_table(list(self.pen_keys)), pen_id=np.array(self.pen_ids, dtype=_PEN_ID_DT),
         )
 
 
