@@ -81,35 +81,62 @@ def queue(tmp_path: Path) -> Path:
 
 def test_brief_output_passes(queue: Path) -> None:
     msg = "向量刪除的測試都通過了。\n\n" + oa.brief(queue)
-    assert guard.decide(msg, stop_hook_active=False, open_ids=oa.open_ids(queue)) is None
+    assert guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue)) is None
 
 
 def test_ask_outside_the_brief_block_is_blocked(queue: Path) -> None:
     msg = oa.brief(queue) + "\n\n另外，要不要順便 push？"
-    reason = guard.decide(msg, stop_hook_active=False, open_ids=oa.open_ids(queue))
+    reason = guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue))
     assert reason and "要不要順便 push" in reason
     assert "owner_ask.py add" in reason and "decisions.md" in reason
 
 
 def test_unknown_or_answered_id_does_not_exempt(queue: Path) -> None:
     fake = "- [OA-20261130-07] 要不要改成紅色？"
-    assert guard.decide(fake, stop_hook_active=False, open_ids=oa.open_ids(queue))
+    assert guard.decide(fake, stop_hook_active=False, allowed=oa.brief_lines(queue))
+    genuine = oa.brief(queue)
     oa.answer_item(queue, "OA-20261130-01", "A", now=datetime(2026, 11, 30, 10))
-    assert guard.decide(oa.brief(queue).replace("目前沒有", "") + "\n- [OA-20261130-01] 要不要一次 Undo？",
-                        stop_hook_active=False, open_ids=oa.open_ids(queue))
+    assert guard.decide(genuine, stop_hook_active=False, allowed=oa.brief_lines(queue))
+
+
+def test_open_id_with_a_substituted_question_is_blocked(queue: Path) -> None:
+    msg = "- [OA-20261130-01] （U）要不要順便 push？"
+    assert guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue))
+
+
+def test_unrelated_ask_indented_under_a_real_item_is_blocked(queue: Path) -> None:
+    msg = oa.brief(queue) + "\n  - 要不要順便 push？"
+    reason = guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue))
+    assert reason and "push" in reason
+
+
+@pytest.mark.parametrize("fence", ["```\n~~~\n```", "````\n```\n````", "~~~\n```\n~~~"])
+def test_ask_after_a_fence_with_other_delimiters_is_found(fence: str) -> None:
+    assert guard.ask_sentences(fence + "\nShould I push?")
+
+
+@pytest.mark.parametrize("text", ["Please\nconfirm the memory cap.", "Can you confirm the memory cap?",
+                                  "請你\n確認記憶體上限。"])
+def test_wrapped_and_polite_asks_are_found(text: str) -> None:
+    assert guard.ask_sentences(text), text
+
+
+@pytest.mark.parametrize("text", ["No action needs your approval.", "Nothing here needs your decision."])
+def test_negated_needs_your_is_not_an_ask(text: str) -> None:
+    assert guard.ask_sentences(text) == [], text
 
 
 def test_heading_alone_does_not_exempt(queue: Path) -> None:
     msg = "**等你決定**\n- 要不要 commit？"
-    assert guard.decide(msg, stop_hook_active=False, open_ids=oa.open_ids(queue))
+    assert guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue))
 
 
 def test_second_stop_passes() -> None:
-    assert guard.decide("要不要 commit？", stop_hook_active=True, open_ids=set()) is None
+    assert guard.decide("要不要 commit？", stop_hook_active=True, allowed=set()) is None
 
 
 def test_clean_message_passes() -> None:
-    assert guard.decide("全套測試通過，已 commit 到 lane。", stop_hook_active=False, open_ids=set()) is None
+    assert guard.decide("全套測試通過，已 commit 到 lane。", stop_hook_active=False, allowed=set()) is None
 
 
 def _run(payload: object, env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> tuple[int, str]:
@@ -142,6 +169,22 @@ def test_main_off_mode_and_subagents_pass(tmp_path: Path, monkeypatch: pytest.Mo
     assert _run({"last_assistant_message": "要不要 commit？"}, env, monkeypatch) == (0, "")
     env["OWNER_ASK_GUARD_MODE"] = "block"
     assert _run({"last_assistant_message": "要不要 commit？", "agent_id": "a1"}, env, monkeypatch) == (0, "")
+
+
+def test_main_fails_open_when_the_queue_is_unreadable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    q = tmp_path / "q.jsonl"
+    q.write_bytes(b"\xff\xfe not utf-8")
+    env = {"OWNER_ASK_QUEUE": str(q), "OWNER_ASK_GUARD_MODE": "block"}
+    code, out = _run({"last_assistant_message": "Should I enable Undo?", "stop_hook_active": False}, env, monkeypatch)
+    assert code == 1 and out == ""
+
+
+def test_retry_stop_reads_no_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a: object, **_k: object) -> set[str]:
+        raise AssertionError("queue read on a retry stop")
+    monkeypatch.setattr(oa, "brief_lines", boom)
+    env = {"OWNER_ASK_QUEUE": str(tmp_path / "q.jsonl"), "OWNER_ASK_GUARD_MODE": "block"}
+    assert _run({"last_assistant_message": "要不要 commit？", "stop_hook_active": True}, env, monkeypatch) == (0, "")
 
 
 def test_main_fails_open_on_bad_payload(monkeypatch: pytest.MonkeyPatch) -> None:

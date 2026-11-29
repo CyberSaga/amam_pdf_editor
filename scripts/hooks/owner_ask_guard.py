@@ -7,8 +7,10 @@ plans/owner-load-reduction.md §3.2.  The memory-only rule "只報影響使用�
 It finds sentences that ask the owner to choose, approve, confirm or reply
 (zh-TW and English cues; past references such as 「照你選的 A」 do not count;
 fenced code is ignored).  Such a sentence passes only on a line carrying an
-open queue ID, `[OA-YYYYMMDD-NN]`, as `owner_ask.py brief` writes it, or on an
-indented line under one.  No heading exempts anything.
+exact line that `owner_ask.py brief` prints for an open item right now (the
+heading, an item line with its queue ID `[OA-YYYYMMDD-NN]`, or one of its
+option lines).  A substituted question or an extra line under a real item is
+checked like any other line.  Soft-wrapped prose is joined before matching.
 
 The first stop is blocked (`stop_hook_active` false) with the sentences and
 what to do; the rewritten message then passes, so the hook cannot loop.
@@ -39,6 +41,7 @@ STRIP_RE = re.compile(
     r"|你(?:之前|先前|已經|曾)?說過"
     r"|沒有(?:要|需要)?等你決定"
 )
+STRIP_EN_RE = re.compile(r"\b(?:no|nothing)\b[^.?!\n]{0,40}\bneeds? your\b", re.I)
 
 ZH_CUE_RE = re.compile(
     r"要你|請你|需要你|等你|由你|你同意|你決定|你選|你確認|你批准|你核准|你回覆|看你"
@@ -49,14 +52,15 @@ ZH_QUESTION_RE = re.compile(r"(?:決定|同意|批准|選|確認|核准|是否|�
 EN_CUE_RE = re.compile(
     r"\b(?:shall|should) (?:I|we)\b|\bwant me to\b|\bdo you want\b|\bwould you like\b"
     r"|\byour (?:call|decision|go-ahead|approval|word)\b|\bdecisions? for you\b|\bneeds? your\b"
+    r"|\b(?:can|could|would|will) you (?:confirm|decide|approve|choose|pick|check|review|reply|tell)\b"
     r"|\bplease (?:confirm|decide|approve|choose|reply|answer|let me know|tell me)\b|\blet me know\b",
     re.I,
 )
 EN_QUESTION_RE = re.compile(r"\b(?:ok(?:ay)? to|go ahead|approve|which (?:one|option)|prefer)\b", re.I)
 
-ID_RE = re.compile(r"\[(OA-\d{8}-\d{2,})\]")
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
-SENTENCE_RE = re.compile(r"[^。！？?!\n]*(?:[。！？?!]+|$)|(?<=\. )")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+BLOCK_START_RE = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>)")
+SENTENCE_END = tuple("。！？?!.:：;；")
 
 
 def _sentences(line: str) -> list[str]:
@@ -69,7 +73,7 @@ def _sentences(line: str) -> list[str]:
 
 
 def _is_ask(sentence: str) -> bool:
-    s = STRIP_RE.sub("", sentence)
+    s = STRIP_EN_RE.sub("", STRIP_RE.sub("", sentence))
     if ZH_CUE_RE.search(s) or EN_CUE_RE.search(s):
         return True
     if s.rstrip("*_ ").endswith(("？", "?")):
@@ -78,41 +82,55 @@ def _is_ask(sentence: str) -> bool:
 
 
 def _lines_outside_fences(text: str) -> list[str]:
+    """Lines outside fenced code; a fence closes only on its own character, at least as long."""
     out: list[str] = []
-    fenced = False
-    for line in text.splitlines():
-        if FENCE_RE.match(line):
-            fenced = not fenced
-            continue
-        if not fenced:
+    opener: str | None = None
+    for line in text.split("\n"):
+        m = FENCE_RE.match(line)
+        if opener is None:
+            if m:
+                opener = m.group(1)
+                continue
             out.append(line)
+        elif m and m.group(1)[0] == opener[0] and len(m.group(1)) >= len(opener) and not line.strip()[len(m.group(1)):].strip():
+            opener = None
     return out
 
 
-def ask_sentences(text: str, open_ids: set[str] | None = None) -> list[str]:
-    """Ask sentences not covered by an open queue item, in order."""
-    found: list[str] = []
-    in_item = False
-    for line in _lines_outside_fences(text):
-        if line.strip() == owner_ask.BRIEF_HEADING and open_ids is not None:
-            continue  # the heading brief writes; the items under it are still checked one by one
-        ids = ID_RE.findall(line)
-        if ids:
-            in_item = bool(open_ids) and all(i in open_ids for i in ids)  # type: ignore[operator]
-            if in_item:
-                continue
-        elif in_item and line.startswith((" ", "\t")) and line.strip():
+def _join(prev: str, cur: str) -> str:
+    sep = "" if prev and cur and not prev[-1].isascii() and not cur[0].isascii() else " "
+    return prev + sep + cur
+
+
+def _paragraph_lines(lines: list[str], allowed: set[str]) -> list[str]:
+    """Checked lines with soft wraps joined; exempt brief lines are dropped and break paragraphs."""
+    out: list[str] = []
+    open_para = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped in allowed:
+            open_para = False
             continue
+        if open_para and out and not out[-1].endswith(SENTENCE_END) and not BLOCK_START_RE.match(line):
+            out[-1] = _join(out[-1], stripped)
         else:
-            in_item = False
+            out.append(stripped)
+        open_para = True
+    return out
+
+
+def ask_sentences(text: str, allowed: set[str] | None = None) -> list[str]:
+    """Ask sentences on lines that are not exact current brief lines, in order."""
+    found: list[str] = []
+    for line in _paragraph_lines(_lines_outside_fences(text), allowed or set()):
         found.extend(s for s in _sentences(line) if _is_ask(s))
     return found
 
 
-def decide(message: str, *, stop_hook_active: bool, open_ids: set[str]) -> str | None:
+def decide(message: str, *, stop_hook_active: bool, allowed: set[str]) -> str | None:
     if stop_hook_active:
         return None
-    asks = ask_sentences(message, open_ids)
+    asks = ask_sentences(message, allowed)
     if not asks:
         return None
     shown = "\n".join(f"  - {s[:200]}" for s in asks[:8])
@@ -126,7 +144,7 @@ def decide(message: str, *, stop_hook_active: bool, open_ids: set[str]) -> str |
         "user sees (U), file/data risk (R) or scope/time/cost (S), run "
         "`python scripts/owner_ask.py add --class U|R|S --question ... --option-a ... --option-b ... "
         "--recommend ... --key ...`, then rewrite the message with the output of "
-        "`python scripts/owner_ask.py brief` as the only place the owner is asked. "
+        "`python scripts/owner_ask.py brief`, pasted verbatim, as the only place the owner is asked. "
         "If add refuses (cap or repeated key), follow its message."
     )
 
@@ -144,13 +162,13 @@ def main() -> int:
     if current == "off" or kit.is_subagent(payload):
         return 0
     message = str(payload.get("last_assistant_message") or "")
-    if not message.strip():
-        return 0
-    reason = decide(
-        message,
-        stop_hook_active=bool(payload.get("stop_hook_active")),
-        open_ids=owner_ask.open_ids(owner_ask.queue_path()),
-    )
+    if not message.strip() or payload.get("stop_hook_active") or not ask_sentences(message):
+        return 0  # nothing to check, or the retry stop: no queue read at all
+    try:
+        allowed = owner_ask.brief_lines(owner_ask.queue_path())
+    except owner_ask.QueueUnreadable as exc:
+        return kit.fail_open(HOOK, str(exc))
+    reason = decide(message, stop_hook_active=False, allowed=allowed)
     if not reason:
         return 0
     if current == "warn":

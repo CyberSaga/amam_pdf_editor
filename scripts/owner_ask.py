@@ -32,9 +32,12 @@ later, an answer line {"answer_for": id, ...}.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
+import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
@@ -43,6 +46,13 @@ OWNER_CLASSES = ("U", "R", "S")
 REFUSED_CLASSES = ("I", "P")
 REQUIRED = ("question", "option_a", "option_b", "recommend", "key")
 BRIEF_HEADING = "**等你決定**"
+EMPTY_BRIEF = "- 目前沒有等你決定的事。"
+LOCK_TIMEOUT_S = 5.0
+LOCK_STALE_S = 30.0
+
+
+class QueueUnreadable(Exception):
+    """The queue file exists but cannot be read or decoded."""
 
 
 def queue_path() -> Path:
@@ -54,11 +64,13 @@ def queue_path() -> Path:
 
 def _rows(queue: Path) -> list[dict]:
     try:
-        text = queue.read_text(encoding="utf-8")
-    except OSError:
+        text = queue.read_bytes().decode("utf-8")
+    except FileNotFoundError:
         return []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise QueueUnreadable(f"queue {queue} is unreadable: {exc}") from exc
     rows: list[dict] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):  # physical lines only; U+2028 etc. stay inside a JSON string
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
@@ -68,16 +80,70 @@ def _rows(queue: Path) -> list[dict]:
     return rows
 
 
-def _items(rows: list[dict]) -> list[dict]:
-    """Item rows with their answer folded in (the last answer line wins)."""
+def _clean(value: str) -> str:
+    """One line of text: every line break (incl. U+2028/U+2029/U+0085) becomes a space."""
+    return " ".join(part.strip() for part in str(value or "").splitlines() if part.strip())
+
+
+def _parse_time(value: object) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _items(rows: list[dict], now: datetime | None = None) -> list[dict]:
+    """Item rows with their answer folded in (the last non-blank answer line wins).
+
+    An unanswered U item whose default is due (`default_after` <= now) counts as
+    answered by its default, in every view (brief, open IDs, repeated key).
+    """
     items = [dict(r) for r in rows if isinstance(r.get("id"), str) and isinstance(r.get("key"), str)]
     by_id = {it["id"]: it for it in items}
+    for it in items:
+        if not str(it.get("answer") or "").strip():
+            it["answer"] = None
     for r in rows:
         target = by_id.get(r.get("answer_for"))  # type: ignore[arg-type]
-        if target is not None:
+        if target is not None and str(r.get("answer") or "").strip():
             target["answer"] = r.get("answer")
             target["answered_at"] = r.get("at")
+    if now is not None:
+        for it in items:
+            due = _parse_time(it.get("default_after"))
+            if (it.get("answer") is None and it.get("default") and it.get("cls") == "U"
+                    and not it.get("critical") and due is not None and due <= now):
+                it["answer"] = f"預設 {it['default']}（{it['default_after']} 之後生效，你沒有反對）"
     return items
+
+
+@contextlib.contextmanager
+def _locked(queue: Path) -> Iterator[bool]:
+    """Cross-process lock around read-validate-append; yields False on timeout."""
+    lock = queue.with_name(queue.name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + LOCK_TIMEOUT_S
+    fd = None
+    while fd is None:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+                    lock.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.05)
+    try:
+        yield True
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            lock.unlink()
 
 
 def _append(queue: Path, row: dict) -> None:
@@ -107,6 +173,23 @@ def add_item(
 ) -> tuple[int, str]:
     """Append one item; (0, message with the new ID) or (2, why it was refused)."""
     now = now or datetime.now()
+    with _locked(queue) as got:
+        if not got:
+            return 2, f"queue lock busy for {LOCK_TIMEOUT_S} s (another session is writing); retry"
+        try:
+            return _add_locked(queue, cls=cls, question=question, option_a=option_a, option_b=option_b,
+                               recommend=recommend, key=key, critical=critical, default=default,
+                               default_after=default_after, session=session, now=now)
+        except QueueUnreadable as exc:
+            return 2, f"{exc}; nothing was added"
+
+
+def _add_locked(
+    queue: Path, *, cls: str, question: str, option_a: str, option_b: str, recommend: str, key: str,
+    critical: bool, default: str | None, default_after: str | None, session: str | None, now: datetime,
+) -> tuple[int, str]:
+    question, option_a, option_b, recommend, key = (
+        _clean(question), _clean(option_a), _clean(option_b), _clean(recommend), _clean(key))
     cls = (cls or "").strip().upper()
     if cls in REFUSED_CLASSES:
         return 2, (
@@ -125,12 +208,12 @@ def add_item(
     if default is not None:
         if cls != "U" or is_critical:
             return 2, "只有可逆、非重大的 U 項目可以有預設；R、安全、不可逆、擴大範圍、增加花費沒有預設"
-        if not default_after:
-            return 2, "a default needs --default-after (the time after which the first session applies it)"
+        if not default_after or _parse_time(default_after) is None:
+            return 2, "a default needs a valid --default-after (ISO time, e.g. 2026-12-01T08:00)"
 
-    items = _items(_rows(queue))
+    items = _items(_rows(queue), now)
     for it in items:
-        if it["key"] == key.strip():
+        if it["key"] == key:
             asked = str(it.get("asked_at", ""))[:10]
             if it.get("answer") is None:
                 return 2, f"key {key!r} was already asked on {asked} as {it['id']} and is 尚未回覆; wait for it"
@@ -150,9 +233,9 @@ def add_item(
     seq = max((int(i.rsplit("-", 1)[1]) for i in taken if i.rsplit("-", 1)[1].isdigit()), default=0) + 1
     item_id = f"OA-{stamp}-{seq:02d}"
     _append(queue, {
-        "id": item_id, "cls": cls, "critical": is_critical, "question": question.strip(),
-        "option_a": option_a.strip(), "option_b": option_b.strip(), "recommend": recommend.strip(),
-        "key": key.strip(), "default": default, "default_after": default_after, "session": session,
+        "id": item_id, "cls": cls, "critical": is_critical, "question": question,
+        "option_a": option_a, "option_b": option_b, "recommend": recommend,
+        "key": key, "default": _clean(default) if default else None, "default_after": default_after, "session": session,
         "asked_at": now.isoformat(timespec="seconds"), "answer": None,
     })
     return 0, f"queued {item_id}; put the output of `owner_ask.py brief` in your message"
@@ -160,25 +243,41 @@ def add_item(
 
 def answer_item(queue: Path, item_id: str, text: str, now: datetime | None = None) -> tuple[int, str]:
     now = now or datetime.now()
-    if item_id not in {it["id"] for it in _items(_rows(queue))}:
-        return 2, f"no item {item_id}"
-    _append(queue, {"answer_for": item_id, "answer": text, "at": now.isoformat(timespec="seconds")})
+    text = _clean(text)
+    if not text:
+        return 2, "the answer is blank; nothing was recorded"
+    with _locked(queue) as got:
+        if not got:
+            return 2, f"queue lock busy for {LOCK_TIMEOUT_S} s (another session is writing); retry"
+        try:
+            known = {it["id"] for it in _items(_rows(queue))}
+        except QueueUnreadable as exc:
+            return 2, f"{exc}; nothing was recorded"
+        if item_id not in known:
+            return 2, f"no item {item_id}"
+        _append(queue, {"answer_for": item_id, "answer": text, "at": now.isoformat(timespec="seconds")})
     return 0, f"recorded the answer to {item_id}"
 
 
-def open_items(queue: Path) -> list[dict]:
-    items = [it for it in _items(_rows(queue)) if it.get("answer") is None]
+def open_items(queue: Path, now: datetime | None = None) -> list[dict]:
+    """Unanswered items, critical first.  Raises QueueUnreadable."""
+    items = [it for it in _items(_rows(queue), now or datetime.now()) if it.get("answer") is None]
     return sorted(items, key=lambda it: (not _is_critical(it), it["id"]))
 
 
-def open_ids(queue: Path) -> set[str]:
-    return {it["id"] for it in open_items(queue)}
+def open_ids(queue: Path, now: datetime | None = None) -> set[str]:
+    return {it["id"] for it in open_items(queue, now)}
+
+
+def brief_lines(queue: Path, now: datetime | None = None) -> set[str]:
+    """The stripped lines `brief` prints now: the only lines the guard lets ask the owner."""
+    return {line.strip() for line in brief(queue, now).split("\n") if line.strip()}
 
 
 def brief(queue: Path, now: datetime | None = None) -> str:
-    items = open_items(queue)
+    items = open_items(queue, now)
     if not items:
-        return f"{BRIEF_HEADING}\n- 目前沒有等你決定的事。"
+        return f"{BRIEF_HEADING}\n{EMPTY_BRIEF}"
     lines = [BRIEF_HEADING]
     for it in items:
         tag = "重大" if _is_critical(it) else it["cls"]
@@ -212,8 +311,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     queue = args.queue or queue_path()
     if args.cmd == "brief":
-        out = brief(queue)
-        code = 0
+        try:
+            out, code = brief(queue), 0
+        except QueueUnreadable as exc:
+            out, code = str(exc), 2
     elif args.cmd == "answer":
         code, out = answer_item(queue, args.id, args.text)
     else:

@@ -188,3 +188,73 @@ def test_cli_add_and_brief(queue: Path, capsys: pytest.CaptureFixture[str]) -> N
     capsys.readouterr()
     assert oa.main(["--queue", str(queue), "brief"]) == 0
     assert "Q？" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("sep", [chr(0x2028), chr(0x2029), chr(0x85), "\n", "\r"])
+def test_line_separators_in_fields_survive_a_round_trip(queue: Path, sep: str) -> None:
+    assert _add(queue, question=f"選 A{sep}還是 B？")[0] == 0
+    assert oa.open_ids(queue) == {"OA-20261130-01"}
+    assert _add(queue)[0] != 0  # the key is still known
+    assert all(sep not in line for line in oa.brief_lines(queue))
+
+
+def test_unreadable_queue_refuses_mutations(queue: Path) -> None:
+    queue.write_bytes(b"\xff\xfe not utf-8")
+    code, msg = _add(queue)
+    assert code != 0 and "unreadable" in msg
+    with pytest.raises(oa.QueueUnreadable):
+        oa.open_ids(queue)
+
+
+def test_due_default_resolves_the_item_in_every_view(queue: Path) -> None:
+    _add(queue, default="A", default_after="2026-12-01T08:00")
+    before, after = datetime(2026, 12, 1, 7), datetime(2026, 12, 2, 9)
+    assert oa.open_ids(queue, now=before) == {"OA-20261130-01"}
+    assert oa.open_ids(queue, now=after) == set()
+    assert "OA-20261130-01" not in oa.brief(queue, now=after)
+    code, msg = _add(queue, now=after)
+    assert code != 0 and "預設" in msg
+
+
+def test_owner_answer_before_the_deadline_wins(queue: Path) -> None:
+    _add(queue, default="A", default_after="2026-12-01T08:00")
+    oa.answer_item(queue, "OA-20261130-01", "選 B", now=DAY1)
+    code, msg = _add(queue, now=datetime(2026, 12, 3, 9))
+    assert code != 0 and "選 B" in msg
+
+
+def test_bad_default_time_is_refused(queue: Path) -> None:
+    code, msg = _add(queue, default="A", default_after="never")
+    assert code != 0 and "default-after" in msg
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n"])
+def test_blank_answer_is_refused(queue: Path, text: str) -> None:
+    _add(queue, cls="R")
+    assert oa.answer_item(queue, "OA-20261130-01", text, now=DAY1)[0] != 0
+    assert oa.open_ids(queue) == {"OA-20261130-01"}
+
+
+def test_whitespace_answer_on_disk_counts_as_unanswered(queue: Path) -> None:
+    _add(queue, cls="R")
+    with open(queue, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"answer_for": "OA-20261130-01", "answer": "  ", "at": "x"}) + "\n")
+    assert oa.open_ids(queue) == {"OA-20261130-01"}
+
+
+def test_concurrent_adds_hold_the_lock(queue: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second writer arriving between another writer's read and append must wait for it."""
+    _add(queue, key="k0")
+    real_append = oa._append
+    inner: list[tuple[int, str]] = []
+
+    def racing_append(q: Path, row: dict) -> None:
+        if not inner and row.get("key") == "shared":
+            monkeypatch.setattr(oa, "LOCK_TIMEOUT_S", 0.2)
+            inner.append(_add(queue, key="shared"))  # lock held by the outer add -> times out
+        real_append(q, row)
+
+    monkeypatch.setattr(oa, "_append", racing_append)
+    assert _add(queue, key="shared")[0] == 0
+    assert inner and inner[0][0] != 0 and "lock" in inner[0][1]
+    assert len(oa.open_ids(queue)) == 2
