@@ -1,11 +1,11 @@
 """One-file transport of a ``VectorIndex`` between the ``vector-scan`` child and the GUI process (H21).
 
-The index is six structured arrays plus a few scalars.  The child writes ONE ``numpy.save`` file
+The index is seven structured arrays plus a few scalars.  The child writes ONE ``numpy.save`` file
 (``allow_pickle=False``) holding a flat ``uint8`` array::
 
-    [8-byte little-endian length N][N bytes of UTF-8 JSON metadata][paths][cubics][segments][blocks][streams][dots]
+    [8-byte little-endian length N][N bytes of UTF-8 JSON metadata][paths][cubics][segments][blocks][streams][dots][stroke_pen]
 
-The metadata carries the row counts, ``indexed_end``, ``stopped_at_inline_image``, the frame, the hex
+The metadata carries the vector index schema, row counts, ``indexed_end``, ``stopped_at_inline_image``, the frame, the hex
 stream digests, ``nbytes``, the per-block resource pairs (hex) and the scanner that produced the tables.
 
 The file comes from a child that may be damaged or hostile, so ``load_index`` never lets the file size
@@ -36,6 +36,7 @@ from model.vector_paths.scan import (
     _DOT_DT,
     _SEG_DT,
     _STREAM_DT,
+    _STROKE_PEN_DT,
     VectorIndex,
 )
 
@@ -46,8 +47,10 @@ _TABLES = (
     ("blocks", _BLOCK_DT),
     ("streams", _STREAM_DT),
     ("dots", _DOT_DT),
+    ("stroke_pen", _STROKE_PEN_DT),
 )
-#: the largest flat ``uint8`` payload the GUI process agrees to read from a child (all five tables + metadata)
+_INDEX_SCHEMA = 2
+#: the largest flat ``uint8`` payload the GUI process agrees to read from a child (tables + metadata)
 MAX_PAYLOAD_BYTES = 512 * 1024 * 1024
 #: the largest JSON metadata block (digests and block resources) the GUI process parses
 MAX_META_BYTES = 64 * 1024 * 1024
@@ -58,6 +61,7 @@ _READ_CHUNK = 64 * 1024 * 1024
 def save_index(index: VectorIndex, path: str | Path) -> None:
     """Write ``index`` to ``path`` as one ``.npy`` file (the caller owns the file's lifetime)."""
     meta = {
+        "schema": _INDEX_SCHEMA,
         "counts": {name: int(len(getattr(index, name))) for name, _ in _TABLES},
         "indexed_end": int(index.indexed_end),
         "stopped": bool(index.stopped_at_inline_image),
@@ -148,6 +152,9 @@ def _read(handle: BufferedReader, file_size: int) -> VectorIndex:
     meta = json.loads(_read_exact(handle, meta_len))
     if not isinstance(meta, dict):
         raise ValueError("bad metadata")
+    schema = meta.get("schema")
+    if type(schema) is not int or schema != _INDEX_SCHEMA:
+        raise ValueError("unsupported vector index schema")
     counts = meta["counts"]
     if not isinstance(counts, dict) or set(counts) != {name for name, _ in _TABLES}:
         raise ValueError("bad counts")
@@ -157,6 +164,8 @@ def _read(handle: BufferedReader, file_size: int) -> VectorIndex:
         if type(count) is not int or count < 0:
             raise ValueError("bad count")
         expected += count * dtype.itemsize
+    if counts["stroke_pen"] != counts["paths"]:
+        raise ValueError("stroke pen count does not match the path count")
     if expected != payload:
         raise ValueError("table sizes do not match the file")
     indexed_end, stopped, nbytes = meta["indexed_end"], meta["stopped"], meta["nbytes"]
@@ -193,7 +202,7 @@ def _read(handle: BufferedReader, file_size: int) -> VectorIndex:
     return VectorIndex(
         tables["paths"], tables["cubics"], tables["segments"], tables["blocks"], tables["streams"],
         indexed_end, stopped, tuple(float(v) for v in frame), digests, nbytes, resources,  # type: ignore[arg-type]
-        scanner, accelerated, tables["dots"],
+        scanner, accelerated, tables["dots"], tables["stroke_pen"],
     )
 
 
@@ -203,8 +212,16 @@ def _validate(tables: dict[str, np.ndarray], indexed_end: int, nbytes: int, dige
     paths, cubics, segments = tables["paths"], tables["cubics"], tables["segments"]
     blocks, streams = tables["blocks"], tables["streams"]
     dots = tables["dots"]
-    if nbytes != sum(int(table.nbytes) for table in tables.values()):
+    pen = tables["stroke_pen"]
+    if nbytes != sum(int(table.nbytes) for name, table in tables.items() if name != "stroke_pen"):
         raise ValueError("nbytes does not match the tables")
+    width, cap = pen["width"], pen["cap"]
+    if (
+        np.isinf(width).any() or (width < 0).any()
+        or ((cap < -1) | (cap > 2) | (np.isnan(width) & (cap != -1))).any()
+        or (pen["suppress_dash"] & (pen["legacy_width"] | ~np.isnan(width))).any()
+    ):
+        raise ValueError("bad stroke pen")
     if digest_count != len(streams):
         raise ValueError("digest count does not match the stream count")
 

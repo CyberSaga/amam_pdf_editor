@@ -211,7 +211,9 @@ _STREAM_DT = np.dtype([("xref", np.int64), ("global_start", np.int64), ("length"
 # Sparse table of round-cap dots (B7): a closed zero-length subpath in a stroked path that also draws something.
 # ``subpath`` is the dot's ordinal inside its path; x, y are unrotated page space.  Sorted by (path, subpath).
 _DOT_DT = np.dtype([("path", "<i4"), ("subpath", "<i4"), ("x", "<f8"), ("y", "<f8")])
-_STROKE_PEN_DT = np.dtype([("width", np.float64), ("dashed", np.bool_), ("legacy_curve_width", np.bool_)])
+_STROKE_PEN_DT = np.dtype([
+    ("width", "<f8"), ("cap", "i1"), ("legacy_width", np.bool_), ("suppress_dash", np.bool_),
+])
 
 
 @dataclass
@@ -234,7 +236,7 @@ class VectorIndex:
     scanner: str = "G"
     accelerated: bool = False
     dots: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_DOT_DT))
-    # In-process only until the child schema changes. A NaN width denies stroke widening for this row.
+    # A NaN width denies strict geometry. A cap of -1 means it was not proved.
     stroke_pen: np.ndarray | None = None
 
 
@@ -393,7 +395,7 @@ class _Scanner:
         self.c_flags: list[int] = []
         self.c_bbox: list[list[float]] = []
         self.c_width: list[float] = []
-        self.stroke_pen: list[tuple[float, bool, bool]] = []
+        self.stroke_pen: list[tuple[float, int, bool, bool]] = []
         self.c_ctm: list[tuple[float, ...]] = []
         self.c_sstart: list[int] = []
         self.c_scount: list[int] = []
@@ -1047,9 +1049,13 @@ class _Scanner:
         self.c_flags.append(int(flags))
         self.c_bbox.append([bx0, by0, bx1, by1])
         self.c_width.append(width)
+        # Width known to the bytes-only picker keeps its original reach on
+        # geometry that D3 cannot refine. A resolved gs can never widen dashes.
+        suppress_dash = self.dashed and self.gs and not self.unknown_stroke
+        cap = int(self.cap) if stroke_proved and self.cap in (0, 1, 2) else -1
         self.stroke_pen.append((
-            abs(self.width) if stroke_proved else math.nan,
-            self.dashed, stroke_proved and self.literal_width,
+            abs(self.width) if stroke_proved else math.nan, cap,
+            stroking and self.literal_width and not suppress_dash, stroking and suppress_dash,
         ))
         self.c_ctm.append(ctm)
         self.c_sstart.append(seg_start)

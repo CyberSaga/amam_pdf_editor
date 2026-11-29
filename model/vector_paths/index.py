@@ -46,7 +46,7 @@ def warm(index: VectorIndex) -> None:
 
 
 def resident_bytes(index: VectorIndex) -> int:
-    """Bytes held by in-process pen data and per-index query caches beyond the wire tables."""
+    """Bytes held by pen metadata and query caches beyond the base index tables."""
     total = 0 if index.stroke_pen is None else int(index.stroke_pen.nbytes)
     for value in _cached(index).values():
         total += sum(int(a.nbytes) for a in value) if isinstance(value, tuple) else int(value.nbytes)
@@ -241,13 +241,16 @@ def _dot_click_rows(index: VectorIndex, px: float, py: float, tol: float, half: 
         return rows
     owner = dots["path"]
     dx, dy = px - dots["x"], py - dots["y"]
-    distance = np.hypot(dx, dy)
+    distance2 = dx * dx + dy * dy
     pen = index.stroke_pen
-    if pen is None:  # The existing wire schema has no pen data.
-        rows[owner[(distance <= np.maximum(tol, half[owner])) & editable[owner]]] = True
+    if pen is None:
+        rows[owner[(distance2 <= np.maximum(tol, half[owner]) ** 2) & editable[owner]]] = True
         return rows
-    rows[owner[(distance <= tol) & editable[owner]]] = True
-    near = (distance > tol) & (distance <= half[owner]) & (pen["width"][owner] > 0) & editable[owner]
+    dot_pen = pen[owner]
+    exact = (dot_pen["cap"] == 1) & (dot_pen["width"] > 0)
+    radius = np.where(dot_pen["legacy_width"] & ~exact, np.maximum(tol, half[owner]), tol)
+    rows[owner[(distance2 <= radius**2) & editable[owner]]] = True
+    near = exact & (distance2 > tol**2) & (distance2 <= half[owner] ** 2) & editable[owner]
     if near.any():
         ids = owner[near]
         ux, uy = _user_offsets(index.paths["ctm"][ids].T, index.frame, dx[near], dy[near])
@@ -262,15 +265,64 @@ def _user_offsets(ctm, frame: Frame, dx: np.ndarray, dy: np.ndarray) -> tuple[np
     return (dx * d - dy * c) / det, (dy * a - dx * b) / det
 
 
-def _stroke_strip_hits(ctm, frame: Frame, seg: np.ndarray, px: float, py: float, width: float) -> bool:
-    straight = seg[~seg["from_cubic"]]
-    x, y = straight["x0"], straight["y0"]
-    dx, dy = _user_offsets(ctm, frame, straight["x1"] - x, straight["y1"] - y)
-    ux, uy = _user_offsets(ctm, frame, px - x, py - y)
+def _flat_subpaths(seg: np.ndarray) -> np.ndarray:
+    """Identify one-line subpaths where no line join can affect the endpoint test."""
+    same = seg["subpath"][1:] == seg["subpath"][:-1]
+    isolated = ~seg["from_cubic"]
+    isolated[1:] &= ~same
+    isolated[:-1] &= ~same
+    return isolated
+
+
+def _stroke_hits(index: VectorIndex, i: int, seg: np.ndarray, px: float, py: float, tol: float, half: float) -> bool:
+    if not len(seg):
+        return False
+    a = np.stack([seg["x0"], seg["y0"]], axis=1)
+    b = np.stack([seg["x1"], seg["y1"]], axis=1)
+    distance = _point_segment_distance(px, py, a, b)
+    if index.stroke_pen is None:
+        return bool((distance <= max(tol, half)).any())
+    pen = index.stroke_pen[i]
+    if pen["suppress_dash"] and tol == 0:
+        return False
+    width, cap = float(pen["width"]), int(pen["cap"])
+    legacy = bool(pen["legacy_width"])
+    radius = max(tol, half) if legacy else tol
+    if not width > 0:
+        return bool((distance <= radius).any())
+
+    # On bytes-only geometry D3 narrows the original radius only at open butt
+    # ends or around a proved round dot. Chords and joins keep their base reach.
+    if legacy and cap not in (0, 1):
+        return bool((distance <= radius).any())
+    refine = _flat_subpaths(seg) if legacy else ~seg["from_cubic"]
+    if legacy and cap == 1:
+        refine &= (a == b).all(axis=1)
+    if (distance[~refine] <= radius).any() or (tol > 0 and (distance[refine] <= tol).any()):
+        return True
+    if not refine.any():
+        return False
+
+    ctm, frame = index.paths["ctm"][i], index.frame
+    delta = (b - a)[refine]
+    offset = (np.array([px, py]) - a)[refine]
+    dx, dy = _user_offsets(ctm, frame, delta[:, 0], delta[:, 1])
+    ux, uy = _user_offsets(ctm, frame, offset[:, 0], offset[:, 1])
     length2 = dx * dx + dy * dy
+    flat = length2 > 0
     along = ux * dx + uy * dy
-    across = np.abs(ux * dy - uy * dx)
-    return bool(((length2 > 0) & (along >= 0) & (along <= length2) & (across <= width / 2.0 * np.sqrt(length2))).any())
+    strip = flat & (along >= 0) & (along <= length2)
+    within_reach = distance[refine] <= radius
+    if not legacy:
+        across = np.abs(ux * dy - uy * dx)
+        within_reach = across <= width / 2 * np.sqrt(length2)
+    if (strip & within_reach).any():
+        return True
+    dots = ~flat & (np.hypot(ux, uy) <= width / 2)
+    if cap == 1 and (dots & (distance[refine] <= max(tol, half))).any():
+        return True
+    # Unproved caps and square degenerates retain the centreline tolerance.
+    return not legacy and cap != 0 and bool((distance[refine] <= tol).any())
 
 
 def _point_segment_distance(px: float, py: float, a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -290,18 +342,8 @@ def _row_hits(index: VectorIndex, i: int, name: str, px: float, py: float, tol: 
     row = index.paths[i]
     a0, k = int(row["seg_start"]), int(row["seg_count"])
     seg = index.segments[a0 : a0 + k]
-    pen = None if index.stroke_pen is None else index.stroke_pen[i]
-    # A dashed centreline gives no proof of ink at zero tolerance.
-    if name in _STROKE and (pen is None or tol > 0 or not pen["dashed"]):
-        a = np.stack([seg["x0"], seg["y0"]], axis=1)
-        b = np.stack([seg["x1"], seg["y1"]], axis=1)
-        radius: float | np.ndarray = max(tol, half) if pen is None else tol
-        if pen is not None and pen["legacy_curve_width"] and half > tol:
-            radius = np.where(seg["from_cubic"], half, tol)
-        if bool((_point_segment_distance(px, py, a, b) <= radius).any()):
-            return True
-        if pen is not None and pen["width"] > 0 and _stroke_strip_hits(row["ctm"], index.frame, seg, px, py, pen["width"]):
-            return True
+    if name in _STROKE and _stroke_hits(index, i, seg, px, py, tol, half):
+        return True
     if name in _FILL:
         return _fill_hits(index, i, seg, a0, name in _EVEN_ODD, px, py, tol)
     return False

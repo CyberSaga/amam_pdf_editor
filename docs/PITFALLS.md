@@ -6622,3 +6622,27 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 **Fix:** Preserve dot emission when the cap is known from the bytes alone. A `gs` wipes that cap knowledge even if its resolved entry keeps the cap, and `Q` restores the saved provenance. Require the visibility check when the cap depends on the snapshot.
 
 **File:** model/vector_paths/scan.py, model/vector_paths/scan_fast.py, test_scripts/test_vector_gs_ink.py.
+
+## A parsed ExtGState dictionary can hide ambiguous names
+
+**Area:** Vector ExtGState resolution.
+
+**Symptom:** A stroke acquires a known pen from `/G1` even though the serialized ExtGState dictionary also defines `/G#31`.
+
+**Cause:** MuPDF merges decoded dictionary keys during parsing. Iterating or printing the parsed object sees one entry. Separately, the 32-bit integer getter can truncate an out-of-range cap, join or overprint mode into the admitted range.
+
+**Fix:** Lex raw holder keys with MuPDF under the resolver's byte and entry budgets and omit each duplicate decoded name. Read values through typed MuPDF objects and validate constrained integers at their full width.
+
+**File:** model/vector_paths/extgstate.py, test_scripts/test_vector_pen_outcomes.py.
+
+## A stricter vector click test needs the same pen metadata on every index
+
+**Area:** Vector hit testing and index transport.
+
+**Symptom:** A painted literal dash or a clipped curve loses its previous selection, or the same click picks a different row after a child scan.
+
+**Cause:** The conservative width of a literal stroke and the proof needed to narrow it serve different purposes. Keeping proof only on in-process indexes gives the wire reader different geometry.
+
+**Fix:** Start with the bytes-only picker for literal strokes and refine only proved D3 geometry. Carry per-row pen metadata in vector index schema 2. Compare the frozen topmost picker, MuPDF pixels and the masks from direct, loaded and delete-derived indexes on the same set of probes.
+
+**File:** model/vector_paths/index.py, model/vector_paths/transport.py, test_scripts/test_vector_pen_outcomes.py.

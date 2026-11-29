@@ -1,12 +1,12 @@
 # B7 follow-up: resolve ExtGState /LW and /LC for the vector index (separate round, owner go-ahead 2026-11-28)
 
 ## Current state (at most 40 lines)
-- Step 1 implementation and raster tests are in the worktree. Production scanners still get the empty default. The pen data is in-process until the source-identity and child work.
+- Step 1 and the single review fix round are in this lane. Production scanners still get the empty default. Vector index schema 2 carries per-row stroke pen metadata across the child result.
 - The step 1 fix restores bytes-only dot emission in both scanners. A clipped dot whose cap depends on the snapshot still requires visibility proof. The reference scanner defaults to the empty table.
 - Owner 11-28: "gs 的 /LC、/LW 允許另開一輪". Design by Astra (effort xhigh) below.
 - Before step 1, any gs set width and cap to NaN. Both scanners still do this for unresolved names.
 - The design needs more than the table lookup: (1) the resolved table must be part of the source identity (stream digests + frame + ExtGState digest), carried on the index, the selection and the plan, checked before the first write; (2) a stricter click test for strokes that gain hits, because the current circular radius already selects blank pixels (Astra probe: a point 2 pt past a butt end, and the narrow side of an anisotropic dot, were selected by both scanners and rendered white by MuPDF).
-- Child job schema 2 (payload head with the table and its digest), index schema 2, limits.
+- The child job schema, resource digest, source identity and stale-selection work remain deferred. Index schema 2 is independent of those changes.
 - 11-29 owner: "驗證上面的數字是否還能更好，照建議實作". Lane: worktree wt_gs, branch lane/gs-lwlc from 470b9e0a.
 - Measured 11-29 (test_files, 4,422 PDFs; counts are /Type /ExtGState objects file-wide, not gs invocations): allowlist A (/LW /LC /Type /ca) admits 55 of 15,688 states and 0 of the 22 that set /LW or /LC. Widened allowlist B (below) admits 6,829 (44 %) and 12 of 22. Main gain: opacity/blend-only gs stops wiping the known width.
 - Budgets measured vs limit: page-tree depth 4 (8), name 36 B (127), est. table ~118 KB (1 MiB), entries 4,100 in one veraPDF limit-test fail file (4,096 -> that page falls back to bytes-only). Indirect hops seen only as 0/1, so the limit of 4 is not validated by data. Budgets kept.
@@ -16,6 +16,7 @@
 - D2 budgets as designed (8 / 4 / 4,096 / 127 B / 1 MiB / 4 MiB); over budget -> keep today's bytes-only selection (no refusal).
 - D3 the strict hit test (straight-segment strip within its endpoints, round dot by actual radius in user space) replaces today's test for all straight strokes, gs or not (fixes the over-select past a butt end). Flag PDF_EDITOR_VECTOR_EDIT stays OFF.
 - D4 scope: steps 1-3 of section 5 only, in model/vector_paths, with every production caller still passing an EMPTY table (no user-visible change). Section 3 (source identity, dispatch revision, stale refusal) and step 4 are the reader-revision class that halted lane/b7-step3: held until the owner directs the class fix.
+- D5 (owner, 11-29): vector index metadata schema 2 carries the per-row pen data for strict picking. The loader rejects missing and unsupported schemas. Direct, child-loaded and delete-derived indexes must agree on the same empty-table source and probes. D4 still defers the ExtGState table in the child job, source identity and digests, dispatch revision, stale refusal, and controller/view changes.
 - Stop rule (decided before the first review): one fix round per finding class; if Astra's review after that round has a must-fix in the same class, the lane halts into the briefing. Nothing pushed without the gate.
 - Next: sections 5.2 and 5.3 remain separate runs.
 ## Design (Astra, xhigh; paths made relative)
@@ -90,3 +91,37 @@ Tried to refute paint-time width, the safety of the current circular hit radius,
 - Step 1 final checks: 22 raster tests and 2,660 fast-scanner tests passed. The same 40 temporary-root setup errors blocked the remaining three files. Full-tree ruff, model/utils mypy and the PITFALLS index regeneration passed.
 - Step 1 clipped-dot and constructor fix, red before source edits (`test_vector_gs_ink.py` and `test_the_scanner_has_no_dead_tick_attribute`): `5 failed, 26 passed` (exit 1). Both scanners reported `AssertionError: assert 0 == 1` for the literal cap and for `J` after `gs`. The existing constructor test reported `TypeError: _Scanner.__init__() missing 1 required positional argument: 'extgstate'`.
 - Step 1 clipped-dot and constructor fix checks, with `-p no:cacheprovider`: gs ink 30 passed, reference scanner 522 passed, fast scanner 2,660 passed, index queries 87 passed. Movable subset had 2 passes and 11 temporary-root setup errors, and dots had 36 passes and 5 temporary-root setup errors (`PermissionError: [WinError 5]`). A direct G/F scan emitted the reported clip's dot at `(120, 280)` with the empty default and confirmed that `Q` restores cap provenance. Full-tree ruff and model/utils mypy passed.
+- Single review fix round, red before source edits. `test_vector_pen_outcomes.py` exited 1 with **67 failed, 36 passed**. The frozen 470b9e0a reference compares topmost picks on generated PDFs. MuPDF renders every changed-pick probe, and the same grid is used for index transport and delete-derived selection.
+
+  ```text
+  round-G: AssertionError: ((37, 45), 1, 0)  [raster pixel 0, expected 255]
+  clipped-cubic-G: topmost picks changed outside D3
+  test_pick_masks_match_child_transport_and_delete_derived_index[butt-G] FAILED
+  test_loader_rejects_missing_or_unsupported_vector_index_schema[None] FAILED
+  test_extgstate_constrained_integers_use_the_full_pdf_integer[4294967297-LC] FAILED
+  test_raw_duplicate_decoded_extgstate_name_has_unknown_pen[embedded] FAILED
+  67 failed, 36 passed
+  ```
+
+- The picker starts from the bytes-only radius. It narrows only single straight butt subpaths and proven round dots, with caller tolerance kept in page space. A degenerate butt segment has no strip. Literal dashed and clipped rows, curves, joins, and other cap extensions retain their former reach. The zero-length square `l` remains a legacy hit at its blank center under the explicit D3 exceptions.
+- Typed integer admission uses the full 64-bit value. MuPDF's lexer checks keys in the bounded raw holder before the dictionary can collapse aliases. Values still come from typed MuPDF objects. Both normal and compressed xref objects are covered. A file-backed holder with no verifiable source offset falls back to bytes-only.
+- Schema 2 declares a binary per-row pen table in the index metadata. The base `nbytes` contract and the total resident-memory budget are both preserved. The NPY envelope stays at 1.0. Focused outcome checks passed, including raw aliases in embedded, indirect and inherited resources. The first regression run caught a base `nbytes` regression in the dots tests, which the transport accounting now preserves.
+- Final serial gate used `.venv\Scripts\python.exe -m pytest -q --tb=short -p no:cacheprovider` on each requested file.
+
+  | Test file | Passed | Setup errors |
+  | --- | ---: | ---: |
+  | `test_vector_gs_ink.py` | 30 | 0 |
+  | `test_vector_pen_outcomes.py` | 107 | 0 |
+  | `test_vector_scan.py` | 522 | 0 |
+  | `test_vector_scan_fast.py` | 2,660 | 0 |
+  | `test_vector_dots.py` | 36 | 5 |
+  | `test_vector_index_queries.py` | 87 | 0 |
+  | `test_vector_scan_child.py` | 17 | 83 |
+  | `test_vector_movable_subset.py` | 2 | 11 |
+  | `test_vector_delete_model.py` | 1 | 14 |
+  | `test_exact_object_text.py` | 166 | 21 |
+
+  All 134 setup errors were `PermissionError: [WinError 5]` on the sandbox's pytest temporary root. The final run had no assertion failures. Full-tree ruff, model/utils mypy, PITFALLS index regeneration, and `git diff --check` passed. The full suite was outside the requested gate.
+
+- Fence observations: the current nonempty-table dash policy can suppress a painted dash when a resolved `gs` is active. The owner comparison and D5 parity use the empty-table case. Also, a malformed decimal beyond MuPDF's signed 64-bit representation can already have wrapped inside the PDF parser before the typed value is exposed. D1 checks the complete typed 64-bit value. The fix does not add lexical value validation beyond the typed integer gate.
+- Independent plan review confirmed no defect within A–D. Fixture-dependent regression confirmation remains blocked at the pytest temporary root.

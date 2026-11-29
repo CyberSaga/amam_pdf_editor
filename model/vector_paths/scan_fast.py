@@ -1183,8 +1183,10 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     )
     stroke_pen = np.empty(npath, dtype=S._STROKE_PEN_DT)
     stroke_pen["width"] = np.where(stroke_proved, np.abs(width_p), np.nan)
-    stroke_pen["dashed"] = dashed
-    stroke_pen["legacy_curve_width"] = stroke_proved & literal_width
+    stroke_pen["cap"] = np.where(stroke_proved & np.isin(cap_p, (0, 1, 2)), cap_p, -1).astype(np.int8)
+    suppress_dash = dashed & gs_p & ~unknown_stroke
+    stroke_pen["legacy_width"] = stroke & literal_width & ~suppress_dash
+    stroke_pen["suppress_dash"] = stroke & suppress_dash
     struct = np.flatnonzero(isq | isQ)
     pair = np.flatnonzero((code[struct[:-1]] == Q_) & (code[struct[1:]] == QQ_)) if len(struct) > 1 else np.empty(0, np.int64)
     bq = struct[pair]
