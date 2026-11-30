@@ -30,8 +30,16 @@ logger = logging.getLogger(__name__)
 _clock = time.perf_counter  # the click deadline's clock (tests replace it)
 
 
-class _ClickDeadline(Exception):
-    """A click's candidate walk passed limits.CLICK_DEADLINE_S: the click picks nothing (D9)."""
+class _NoPick(Exception):
+    """The click picks nothing and stops both passes of select_counting_skipped (never a lower row)."""
+
+
+class _ClickDeadline(_NoPick):
+    """A click's candidate walk passed limits.CLICK_DEADLINE_S (D9)."""
+
+
+class _ClickUnresolved(_NoPick):
+    """The topmost reached row would win only through ink the index cannot resolve (a clipped dot, D11)."""
 
 EDGE_BATCH = 65536  # edges per numpy crossing pass; a module constant so tests can force a batch break
 CUBIC_EXTRA = 0.0025  # pt: one-sided allowance for a fill click beside a cubic (the stored chords are 0.01 pt)
@@ -193,7 +201,7 @@ def select(
     deadline = _clock() + limits.CLICK_DEADLINE_S if mode == "click" else None
     try:
         return _select(index, rect, tolerance, mode, _editable(index), source, deadline)
-    except _ClickDeadline:
+    except _NoPick:
         return np.zeros(len(index.paths), dtype=bool)
 
 
@@ -229,7 +237,7 @@ def select_counting_skipped(
             # the topmost visible row under the click is not editable: look underneath it for an editable one
             mask = _select(index, rect, tolerance, mode, editable, source, deadline)
             return mask, int(not mask.any())
-    except _ClickDeadline:
+    except _NoPick:
         return np.zeros(n, dtype=bool), 0
     return hit & editable, int((hit & countable).sum())
 
@@ -368,8 +376,9 @@ def _click(
             break
         if dot_hit[row]:
             if gated and clipped[row]:
-                return out  # MuPDF draws a clipped dot only when the unknown clip holds it and the rest of its path:
+                # MuPDF draws a clipped dot only when the unknown clip holds it and the rest of its path:
                 # unresolved, and it may cover a lower row, so nothing is picked (plan vector-delete-ui D11)
+                raise _ClickUnresolved
             out[row] = True
             break
     return out

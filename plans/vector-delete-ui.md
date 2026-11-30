@@ -15,7 +15,7 @@
   4. Below 30 % zoom the gate stops at 10 pt (the view asks up to 30 pt).
   5. Near-equal opaque colours (< 8/255) pick the upper fill.
   Steps 2, 4, 5 are geometry classes that halted two lanes: each needs an outcome check through the oracle (tests compare to the real page render), not another patch.
-  6. UI wiring and flag on. A timed-out click must be distinguishable from a blank click: today `vector_select` combines an empty fresh mask with `replace` and clears the selection, so the model needs a `timed_out` outcome on the returned info; the UI keeps the selection and shows the message (acceptance row 「太密的點選」).
+  6. UI wiring and flag on. A timed-out click must be distinguishable from a blank click: today `vector_select` combines an empty fresh mask with `replace` and clears the selection, so the model needs a no-pick reason on the returned info (`timed_out` D9, `unresolved` D11: both raise `index._NoPick`); the UI keeps the selection on either and shows the message for the reason (acceptance rows 「太密的點選」 and 「無法判定的點選」).
 - Acceptance contract `plans/vector-delete-ui-acceptance.md`: drafted 11-30, not approved; owner approval needs an ask slot (daily cap used on 11-30).
 
 ## Running log

@@ -6623,6 +6623,18 @@ General rule: when a consent gate becomes the only sanctioned route to a destruc
 
 **File:** model/vector_paths/scan.py, model/vector_paths/scan_fast.py, test_scripts/test_vector_gs_ink.py.
 
+## MuPDF draws a clipped round-cap dot only when the clip holds the dot and the rest of its path
+
+**Area:** Vector click (D8 ink gate), round-cap `m h` dots under a `W n` clip.
+
+**Symptom:** A click over a grey fill picked a clipped dot row the page does not show: the bytes-only dot test admitted it, and the real page had ink there (the fill).
+
+**Cause:** Measured 11-30 with full-page renders, paint removed per row (PyMuPDF 1.27): a lone `m h` draws nothing, clipped or not; with another segment, an unclipped dot is drawn; under a clip, the dot is drawn only when the clip holds the dot AND the rest of the path (rest outside the clip: MuPDF culls the whole path, dot included). The index keeps no clip geometry, so it cannot tell which.
+
+**Fix:** Under the ink gate, a CLIPPED row that would win only through a stored dot makes the click pick nothing (`index._ClickUnresolved`, both passes stop), never a lower row it may cover. Oracle: test_scripts/test_vector_clipped_dot_oracle.py.
+
+**File:** model/vector_paths/index.py, test_scripts/test_vector_clipped_dot_oracle.py.
+
 ## A parsed ExtGState dictionary can hide ambiguous names
 
 **Area:** Vector ExtGState resolution.

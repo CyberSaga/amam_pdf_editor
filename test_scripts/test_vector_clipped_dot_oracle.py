@@ -15,7 +15,7 @@ import pytest
 
 from model.pdf_content_ops import page_user_space_matrix
 from model.vector_paths import probe
-from model.vector_paths.index import select
+from model.vector_paths.index import select, select_counting_skipped
 from model.vector_paths.scan import scan_page
 
 ZOOM = 4
@@ -70,9 +70,10 @@ def _visible_rows(rows, x: float, y: float, tol: float) -> list[int]:
     return out
 
 
+@pytest.mark.parametrize("via", ["select", "counting"])
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
 @pytest.mark.parametrize(("clip", "other", "under"), list(itertools.product(CLIPS, OTHER, UNDER)))
-def test_a_click_on_a_clipped_dot_never_picks_what_the_page_does_not_show(clip, other, under, fast):
+def test_a_click_on_a_clipped_dot_never_picks_what_the_page_does_not_show(clip, other, under, fast, via):
     rows = _rows(CLIPS[clip], OTHER[other], UNDER[under])
     body = _body(rows, None)
     _doc, page, streams = _page(body)
@@ -80,6 +81,14 @@ def test_a_click_on_a_clipped_dot_never_picks_what_the_page_does_not_show(clip, 
     assert len(index.paths) == len(rows)
     ink = probe.PageInk(page, streams)
     visible = _visible_rows(rows, 50.0, 50.0, 3.0)
-    picked = np.flatnonzero(select(index, (50, 50, 50, 50), 3.0, "click", ink=ink)).tolist()
-    allowed = [[], [max(visible)]] if visible else [[]]
-    assert picked in allowed, f"picked {picked}, page shows rows {visible} near the click"
+    if via == "select":
+        picked = np.flatnonzero(select(index, (50, 50, 50, 50), 3.0, "click", ink=ink)).tolist()
+    else:  # the production path (PDFModel.vector_select): both passes stop, nothing is counted as skipped
+        mask, skipped = select_counting_skipped(index, (50, 50, 50, 50), 3.0, "click", ink=ink)
+        picked = np.flatnonzero(mask).tolist()
+        assert skipped == 0
+    assert picked in ([[], [max(visible)]] if visible else [[]]), f"picked {picked}, page shows rows {visible} near the click"
+    # pinned outcomes: unclipped dots follow the page; a stored clipped dot reached by the click is unresolved (D11);
+    # a lone `m h` is never stored as a dot (MuPDF draws it nowhere), so the row beneath wins
+    unresolved = clip != "none" and other != "lone"
+    assert picked == ([] if unresolved or not visible else [max(visible)])
