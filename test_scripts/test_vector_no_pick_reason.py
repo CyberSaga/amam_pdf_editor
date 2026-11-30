@@ -85,6 +85,20 @@ def test_an_unresolved_click_keeps_the_selection_and_says_so(tmp_path):
         model.close()
 
 
+def test_a_no_pick_click_reports_the_live_token_or_zero_when_the_selection_died(tmp_path):
+    model = _open(tmp_path)
+    try:
+        first = _selected_line(model)
+        assert _click(model, DOT).token == first.token  # alive: the caller keeps showing it
+        streams, frame = model.vector_page_source(1)
+        model.install_vector_index(1, scan_page(list(streams), frame))  # a new index (as after a cache eviction)
+        assert model.vector_selection_page(first.token) is None
+        info = _click(model, DOT)
+        assert info.no_pick_reason == "unresolved" and info.token == 0  # dead: the caller clears what it shows
+    finally:
+        model.close()
+
+
 def test_a_blank_click_still_clears_and_a_hit_still_replaces(tmp_path):
     model = _open(tmp_path)
     try:

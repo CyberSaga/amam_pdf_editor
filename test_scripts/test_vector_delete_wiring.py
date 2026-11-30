@@ -201,6 +201,24 @@ def test_del_while_the_gate_is_held_is_consumed_and_writes_nothing(qapp, monkeyp
         _close(view, model, qapp)
 
 
+def test_a_no_pick_click_whose_selection_died_clears_the_view(qapp, monkeypatch, tmp_path):
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    toasts: list[str] = []
+    monkeypatch.setattr(controller, "_vector_toast", toasts.append)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, fitz.Point(170, 220))
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        monkeypatch.setattr(model, "vector_select", lambda q: VectorSelectionInfo(
+            q.page_num, 0, b"", 0, 0, None, supports_move=False, supports_delete=False, no_pick_reason="timed_out"))
+        _click_visual(qapp, view, fitz.Point(70, 30))
+        _pump(qapp, 10)
+        assert toasts == ["這裡線條太密，請放大後再點"]
+        assert _selected_token(view) is None  # token 0: the model's selection is gone, so the view shows none
+    finally:
+        _close(view, model, qapp)
+
+
 @pytest.mark.parametrize(("reason", "message"), [
     ("timed_out", "這裡線條太密，請放大後再點"),
     ("unresolved", "無法判定這裡點到哪條線，請換個位置點選"),
@@ -218,8 +236,8 @@ def test_a_click_that_picks_nothing_for_a_reason_keeps_the_selection_and_says_wh
 
         def no_pick(query):  # the model's answer for such a click: nothing picked, its live selection untouched
             calls.append(query)
-            return VectorSelectionInfo(query.page_num, 0, b"", 0, 0, None, supports_move=False, supports_delete=False,
-                                       no_pick_reason=reason)
+            return VectorSelectionInfo(query.page_num, token, b"", 0, 0, None, supports_move=False,
+                                       supports_delete=False, no_pick_reason=reason)
 
         monkeypatch.setattr(model, "vector_select", no_pick)
         _click_visual(qapp, view, fitz.Point(70, 30))

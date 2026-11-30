@@ -5317,6 +5317,8 @@ class PDFController:
         if info is not None and info.no_pick_reason is not None:
             # nothing picked for a reason (D9 / D11): unlike a blank click, the displayed selection stays
             self._vector_toast(_VECTOR_NO_PICK_MESSAGES.get(info.no_pick_reason, "此處沒有可編輯的向量路徑"))
+            if info.token == 0:  # the selection died during this click (an index eviction): show none, Del has nothing
+                self.view.clear_vector_selection()
             return
         if info is None or info.count == 0:
             self.view.clear_vector_selection()

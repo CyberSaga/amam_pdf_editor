@@ -33,7 +33,7 @@ _clock = time.perf_counter  # the click deadline's clock (tests replace it)
 class _NoPick(Exception):
     """The click picks nothing and stops both passes of select_counting_skipped (never a lower row)."""
 
-    reason = ""
+    reason: str | None = None  # a subclass names it; None reads as a blank click
 
 
 class _ClickDeadline(_NoPick):

@@ -4726,8 +4726,10 @@ class PDFModel:
             )
             self.vector_last_click_probe_count = ink.last_probe_count if ink is not None else 0
             if reason is not None:  # timed out or unresolved: not a blank click, the live selection stays as it is
+                live = self._live_vector_selection()  # the token says whether it still is (0: an eviction killed it)
                 return VectorSelectionInfo(
-                    query.page_num, 0, b"", 0, 0, None, supports_move=False, supports_delete=False, no_pick_reason=reason,
+                    query.page_num, int(live[1]) if live is not None else 0, b"", 0, 0, None,
+                    supports_move=False, supports_delete=False, no_pick_reason=reason,
                 )
             how = query.combine
         state = self.__dict__.get("_vector_selection")

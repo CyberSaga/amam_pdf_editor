@@ -127,5 +127,6 @@ class VectorSelectionInfo:
     supports_delete: bool
     movable_count: int = 0  # rows of the selection that can move; the rest can only be deleted
     # "timed_out" (D9) | "unresolved" (D11): a click that picked nothing for a reason.  The live selection and its token
-    # are unchanged (unlike a blank click, which clears under "replace"); the other fields then describe nothing.
+    # are unchanged (unlike a blank click, which clears under "replace"); token is then the live selection's token, or 0
+    # when none is live any more (an index eviction during this click); the other fields describe nothing.
     no_pick_reason: str | None = None
