@@ -13,8 +13,9 @@
   4. Below 30 % zoom the gate stops at 10 pt (the view asks up to 30 pt).
   5. Near-equal opaque colours (< 8/255) pick the upper fill.
   Steps 2, 4, 5 are geometry classes that halted two lanes: each needs an outcome check through the oracle (tests compare to the real page render), not another patch.
-  6. UI wiring and flag on; user message when a click times out (D9) is part of the acceptance contract.
-- Acceptance contract `plans/vector-delete-ui-acceptance.md`: to draft; owner approval needs an ask slot (daily cap used on 11-30).
+  6. UI wiring and flag on. A timed-out click must be distinguishable from a blank click: today `vector_select` combines an empty fresh mask with `replace` and clears the selection, so the model needs a `timed_out` outcome on the returned info; the UI keeps the selection and shows the message (acceptance row 「太密的點選」).
+- Acceptance contract `plans/vector-delete-ui-acceptance.md`: drafted 11-30, not approved; owner approval needs an ask slot (daily cap used on 11-30).
 
 ## Running log
 - 11-30 step 1. Measured before (30,000 distinct overlapping strokes, one click, ink gate on): 972 ms, all in the per-row Python walk (`_content` 1.0 s and `_row_hits` 0.77 s cumulative under the profiler; 103 clip renders 0.14 s). After: 200 ms, nothing picked. Tests: test_scripts/test_vector_click_deadline.py (injected clock: no pick, walk stops, no second pass; marquee unaffected; real-time check on 30,000 rows).
+- 11-30 step 1 check (advisor): the deadline also covers the per-index cache builds inside `select_counting_skipped` (the display list is built before it, in `_vector_page_ink`). Measured on test_files/cad_vector/before.pdf, fresh index, densest cell (10,946 rows), through `PDFModel.vector_select`: cold select 25.1 ms at 3 pt, 28.7 ms at 10 pt; warm 23.2 / 28.7 ms. Far under 0.2 s, so the deadline stays at entry. 21 other vector test files pass one by one; `mypy model/ utils/` clean.
