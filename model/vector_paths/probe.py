@@ -36,9 +36,9 @@ logger = logging.getLogger(__name__)
 ZOOM = 4  # device pixels per pt (288 dpi), the grid of both renders up to ZOOM_TOLERANCE
 ZOOM_TOLERANCE = 6.0  # pt; a wider click (a zoomed-out view) renders at ZOOM * ZOOM_TOLERANCE / tolerance, so the
 # click square stays 48 px wide: still finer than the screen, whose own tolerance is 3 px
-MAX_TOLERANCE = 10.0  # pt (view zoom below 30 %: 3 px > 10 pt); a wider click keeps the bytes-only test, ungated.
-# Measured 11-30 on the CAD page: the display-list render costs per path in the clip, 40 ms max at 10 pt, 100 ms at
-# 30 pt; at that zoom one screen pixel is over 3 pt, coarser than the over-selection the gate removes.
+MAX_TOLERANCE = 30.0  # pt: the widest click the view asks (3 px at the 0.1 render-scale floor); wider is gated at it.
+# Measured 11-30 on the CAD page (plan vector-delete-ui step 4): a 30 pt click 58 ms median, 107 ms max (the click
+# deadline, limits.CLICK_DEADLINE_S, bounds the walk after the render).
 MAX_PAD = 16.0  # pt; stroke reach beyond this is culled alike in both renders (a far miter spike can be missed)
 VISIBLE = 8  # of 255: a smaller change is not ink.  Faint edge coverage of the same path differs between a clipped
 # and a full-page render by a level or two (a hairline measured 11-30: alpha 1 on the page, 0 in a clip), and the

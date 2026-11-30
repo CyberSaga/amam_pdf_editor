@@ -318,7 +318,7 @@ def _click(
     out = np.zeros(len(paths), dtype=bool)
     gated = source is not None
     if source is not None:
-        tol = min(tol, probe.MAX_TOLERANCE)  # a wider click (zoomed far out) is gated at 10 pt, never ungated
+        tol = min(tol, probe.MAX_TOLERANCE)  # wider than the view ever asks: gated at the limit, never ungated
     bbox, codes, stroke_row, fill_row, half, reach, probe_row = _click_arrays(index)
     legacy = np.where(stroke_row, np.maximum(tol, half), tol) + np.where(fill_row, CUBIC_EXTRA, 0.0)
     probed = probe_row if source is not None and source.can_probe else np.zeros(len(paths), dtype=bool)

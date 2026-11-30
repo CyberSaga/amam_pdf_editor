@@ -237,12 +237,24 @@ def test_click_picks_what_the_real_page_shows(name, tol, fast):
     assert not wrong, f"{len(wrong)} wrong of {len(page.points())}: (visual point, oracle row, picked row) {wrong[:8]}"
 
 
+@pytest.mark.parametrize("tol", [20.0, 30.0])
+@pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
+def test_a_zoomed_out_click_is_gated_at_its_own_tolerance(fast, tol):
+    # the view asks 3 px / render scale, floor 0.1: up to 30 pt; the gate answers at that tolerance (plan step 4)
+    page = _page("butt-rot90")
+    index = scan_page(page.streams, page.frame, accelerated=fast)
+    ink = probe.PageInk(page.page, page.streams)
+    wrong = [(v, page.expected(v, tol), _pick(index, page, ink, v, tol)) for v in page.points()[::7]]
+    wrong = [w for w in wrong if w[1] != w[2]]
+    assert not wrong, wrong[:8]
+
+
 @pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
 def test_a_click_wider_than_the_gate_is_gated_at_its_limit(fast):
     page = _page("butt-rot90")
     index = scan_page(page.streams, page.frame, accelerated=fast)
     ink = probe.PageInk(page.page, page.streams)
-    wrong = [(v, page.expected(v, probe.MAX_TOLERANCE), _pick(index, page, ink, v, 30.0)) for v in page.points()[::7]]
+    wrong = [(v, page.expected(v, probe.MAX_TOLERANCE), _pick(index, page, ink, v, 60.0)) for v in page.points()[::7]]
     wrong = [w for w in wrong if w[1] != w[2]]
     assert not wrong, wrong[:8]
 
