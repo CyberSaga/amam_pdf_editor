@@ -41,13 +41,6 @@ STRIP_RE = re.compile(
     r"|你(?:之前|先前|已經|曾)?說過"
     r"|沒有(?:要|需要)?等你決定"
 )
-# "你選 A 接受的…": a chosen option (A, 「A」, "A 和 B") is a past reference only when a past or
-# attributive marker follows it (了、過、接受、的那…); "你選 A 我就開始" stays an ask.  Question
-# sentences are never stripped (see _is_ask).
-PAST_OPTION_RE = re.compile(
-    r"你(?:之前|先前|已經|已|當時)?選(?:了|定了)?\s*「?[A-Z]」?(?![A-Za-z])(?:\s*(?:和|跟)\s*「?[A-Z]」?(?![A-Za-z]))*"
-    r"(?=\s*(?:了|過|接受|核准|同意|的那|的方案|的選項))"
-)
 STRIP_EN_RE = re.compile(r"\b(?:no|nothing)\b[^.?!\n]{0,40}\bneeds? your\b", re.I)
 
 ZH_CUE_RE = re.compile(
@@ -65,15 +58,6 @@ EN_CUE_RE = re.compile(
 )
 EN_QUESTION_RE = re.compile(r"\b(?:ok(?:ay)? to|go ahead|approve|which (?:one|option)|prefer)\b", re.I)
 
-# Quoted spans on one line.  One counts as a quoted example (not the speaker's own ask)
-# only when its own clause says so: a marker right before it or right after it.
-QUOTE_RE = re.compile(r'「[^」\n]{0,500}」|『[^』\n]{0,500}』|“[^”\n]{0,500}”|"[^"\n]{1,500}"')
-QUOTE_MARK = "「…」"
-EXAMPLE_BEFORE_RE = re.compile(
-    r"(?:例如|比如|像是|例句|範例|測過|試過|引用|寫著)"
-    r"[^。！？?!\n「『“\"]{0,6}[：:，,]?\s*$"
-)
-EXAMPLE_AFTER_RE = re.compile(r"^\s*(?:這種|這句|這類|這樣的|之類|一類|會被擋|的(?:問句|句子|說法|寫法|字樣))")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 BLOCK_START_RE = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>)")
 SENTENCE_END = tuple("。！？?!.:：;；")
@@ -90,8 +74,6 @@ def _sentences(line: str) -> list[str]:
 
 def _is_ask(sentence: str) -> bool:
     s = STRIP_EN_RE.sub("", STRIP_RE.sub("", sentence))
-    if not s.rstrip("*_ ").endswith(("？", "?")):
-        s = PAST_OPTION_RE.sub("", s)
     if ZH_CUE_RE.search(s) or EN_CUE_RE.search(s):
         return True
     if s.rstrip("*_ ").endswith(("？", "?")):
@@ -137,27 +119,11 @@ def _paragraph_lines(lines: list[str], allowed: set[str]) -> list[str]:
     return out
 
 
-def _neutralize_quotes(line: str) -> str:
-    """Replace each quoted example with a mark, so it neither asks nor splits the sentence.
-
-    A quote is an example only when a marker sits in its own clause right before it
-    (例如、測過、例句…) or right after it (這種、會被…).  A lead-in such as
-    「最後一個問題：」, a list number or an earlier sentence does not make it one.
-    """
-    def repl(m: re.Match[str]) -> str:
-        before, after = line[:m.start()], line[m.end():]
-        if EXAMPLE_BEFORE_RE.search(before) or EXAMPLE_AFTER_RE.match(after):
-            return QUOTE_MARK
-        return m.group(0)
-
-    return QUOTE_RE.sub(repl, line)
-
-
 def ask_sentences(text: str, allowed: set[str] | None = None) -> list[str]:
     """Ask sentences on lines that are not exact current brief lines, in order."""
     found: list[str] = []
     for line in _paragraph_lines(_lines_outside_fences(text), allowed or set()):
-        found.extend(s for s in _sentences(_neutralize_quotes(line)) if _is_ask(s))
+        found.extend(s for s in _sentences(line) if _is_ask(s))
     return found
 
 
