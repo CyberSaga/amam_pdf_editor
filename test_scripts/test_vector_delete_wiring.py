@@ -5,10 +5,12 @@ done (WatermarkTool.on_session_open and the pdf_object_ops free functions still 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import sys
 from pathlib import Path
 
 import fitz
+import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
@@ -195,6 +197,34 @@ def test_del_while_the_gate_is_held_is_consumed_and_writes_nothing(qapp, monkeyp
             lease.release()
         assert event.isAccepted()  # it must not fall through to the object delete
         assert _stream(model) == before and model.command_manager.undo_count == 0
+    finally:
+        _close(view, model, qapp)
+
+
+@pytest.mark.parametrize(("reason", "message"), [
+    ("timed_out", "這裡線條太密，請放大後再點"),
+    ("unresolved", "無法判定這裡點到哪條線，請換個位置點選"),
+])
+def test_a_click_that_picks_nothing_for_a_reason_keeps_the_selection_and_says_why(qapp, monkeypatch, tmp_path, reason, message):
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    toasts: list[str] = []
+    monkeypatch.setattr(controller, "_vector_toast", toasts.append)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, fitz.Point(170, 220))
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        token = _selected_token(view)
+        real = model.vector_select
+
+        def no_pick(query):
+            info = real(query)
+            return dataclasses.replace(info, no_pick_reason=reason)  # the reason as the model reports it
+
+        monkeypatch.setattr(model, "vector_select", no_pick)
+        _click_visual(qapp, view, fitz.Point(70, 30))
+        _pump(qapp, 10)
+        assert toasts == [message]
+        assert _selected_token(view) == token  # the displayed selection stays, and Del still deletes it
     finally:
         _close(view, model, qapp)
 

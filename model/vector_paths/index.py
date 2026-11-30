@@ -33,13 +33,19 @@ _clock = time.perf_counter  # the click deadline's clock (tests replace it)
 class _NoPick(Exception):
     """The click picks nothing and stops both passes of select_counting_skipped (never a lower row)."""
 
+    reason = ""
+
 
 class _ClickDeadline(_NoPick):
     """A click's candidate walk passed limits.CLICK_DEADLINE_S (D9)."""
 
+    reason = "timed_out"
+
 
 class _ClickUnresolved(_NoPick):
     """The topmost reached row would win only through ink the index cannot resolve (a clipped dot, D11)."""
+
+    reason = "unresolved"
 
 EDGE_BATCH = 65536  # edges per numpy crossing pass; a module constant so tests can force a batch break
 CUBIC_EXTRA = 0.0025  # pt: one-sided allowance for a fill click beside a cubic (the stored chords are 0.01 pt)
@@ -213,11 +219,21 @@ def select_counting_skipped(
 
     skipped = countable rows the geometry reaches (a click: 1 when nothing editable is hit but a countable row is);
     see _countable.  The mask equals select(...) exactly."""
+    mask, skipped, _reason = select_with_reason(index, rect, tolerance, mode, ink=ink)
+    return mask, skipped
+
+
+def select_with_reason(
+    index: VectorIndex, rect: Rect, tolerance: float, mode: Literal["click", "touch", "contain"],
+    *, ink: probe.PageInk | None = None,
+) -> tuple[np.ndarray, int, str | None]:
+    """select_counting_skipped plus why a click picked nothing when it was not blank: "timed_out" (D9) or
+    "unresolved" (D11); None otherwise (a hit, a blank click, a marquee)."""
     n = len(index.paths)
     if n == 0:
         if mode not in _MODES:
             raise ValueError(f"unknown mode {mode!r}")
-        return np.zeros(0, dtype=bool), 0
+        return np.zeros(0, dtype=bool), 0, None
     source = _ink(index, ink)
     if source is not None:
         source.begin_click()  # one render cache across both passes below
@@ -231,15 +247,15 @@ def select_counting_skipped(
         hit = _select(index, rect, tolerance, mode, cache["eligible"], source, deadline)  # rows nobody sees never cover a row
         if mode == "click":
             if not hit.any():
-                return hit, 0
+                return hit, 0, None
             if bool((hit & editable).any()):
-                return hit, 0
+                return hit, 0, None
             # the topmost visible row under the click is not editable: look underneath it for an editable one
             mask = _select(index, rect, tolerance, mode, editable, source, deadline)
-            return mask, int(not mask.any())
-    except _NoPick:
-        return np.zeros(n, dtype=bool), 0
-    return hit & editable, int((hit & countable).sum())
+            return mask, int(not mask.any()), None
+    except _NoPick as stop:
+        return np.zeros(n, dtype=bool), 0, stop.reason
+    return hit & editable, int((hit & countable).sum()), None
 
 
 def skipped_by_query(

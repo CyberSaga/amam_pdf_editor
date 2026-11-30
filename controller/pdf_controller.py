@@ -121,6 +121,12 @@ DEFERRED_SESSION_ACTIVATION_RETRY_MS = 150
 
 logger = logging.getLogger(__name__)
 
+# a vector click that picked nothing for a reason (VectorSelectionInfo.no_pick_reason); the selection stays
+_VECTOR_NO_PICK_MESSAGES = {
+    "timed_out": "這裡線條太密，請放大後再點",  # D9: the walk passed limits.CLICK_DEADLINE_S
+    "unresolved": "無法判定這裡點到哪條線，請換個位置點選",  # D11: a clipped dot the index cannot resolve
+}
+
 BUSY_SENTENCE = "文件正在處理另一項編輯，請稍後再試。"
 
 PRINT_STATUS_MESSAGE = "列印中..."
@@ -5308,6 +5314,10 @@ class PDFController:
         from model.object_requests import VectorSelectionQuery
 
         info = self.model.vector_select(VectorSelectionQuery(page_num, (x, y, x, y), tolerance, "click", combine))
+        if info is not None and info.no_pick_reason is not None:
+            # nothing picked for a reason (D9 / D11): unlike a blank click, the displayed selection stays
+            self._vector_toast(_VECTOR_NO_PICK_MESSAGES.get(info.no_pick_reason, "此處沒有可編輯的向量路徑"))
+            return
         if info is None or info.count == 0:
             self.view.clear_vector_selection()
             self._vector_toast("此處沒有可編輯的向量路徑")

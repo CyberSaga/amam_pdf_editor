@@ -4721,10 +4721,14 @@ class PDFModel:
         else:
             r = visual_to_unrotated_rect(page, fitz.Rect(*query.rect))  # normalised: min/max after the quarter turn
             ink = self._vector_page_ink(query.page_num, index) if mode == "click" else None
-            fresh, skipped = vector_queries.select_counting_skipped(
+            fresh, skipped, reason = vector_queries.select_with_reason(
                 index, (r.x0, r.y0, r.x1, r.y1), float(query.tolerance), mode, ink=ink,  # type: ignore[arg-type]
             )
             self.vector_last_click_probe_count = ink.last_probe_count if ink is not None else 0
+            if reason is not None:  # timed out or unresolved: not a blank click, the live selection stays as it is
+                return VectorSelectionInfo(
+                    query.page_num, 0, b"", 0, 0, None, supports_move=False, supports_delete=False, no_pick_reason=reason,
+                )
             how = query.combine
         state = self.__dict__.get("_vector_selection")
         same_index = state is not None and state[0] == query.page_num and state[3] is index and state[4] == self.handle_generation
