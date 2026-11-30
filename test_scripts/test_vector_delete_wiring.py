@@ -5,7 +5,6 @@ done (WatermarkTool.on_session_open and the pdf_object_ops free functions still 
 from __future__ import annotations
 
 import ast
-import dataclasses
 import sys
 from pathlib import Path
 
@@ -21,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import main  # noqa: E402
 from controller.vector_edit_coordinator import VectorEditCoordinator  # noqa: E402
+from model.object_requests import VectorSelectionInfo  # noqa: E402
 
 BODY = b"0 0 0 RG 1 w 20 370 m 120 370 l S 1 0 0 rg 150 160 40 40 re f"
 RECT_VISUAL = fitz.Rect(150, 200, 190, 240)  # the filled square, visual (top-left origin) page coordinates
@@ -214,17 +214,22 @@ def test_a_click_that_picks_nothing_for_a_reason_keeps_the_selection_and_says_wh
         _click_visual(qapp, view, fitz.Point(170, 220))
         assert _wait(qapp, lambda: _selected_token(view) is not None)
         token = _selected_token(view)
-        real = model.vector_select
+        calls: list = []
 
-        def no_pick(query):
-            info = real(query)
-            return dataclasses.replace(info, no_pick_reason=reason)  # the reason as the model reports it
+        def no_pick(query):  # the model's answer for such a click: nothing picked, its live selection untouched
+            calls.append(query)
+            return VectorSelectionInfo(query.page_num, 0, b"", 0, 0, None, supports_move=False, supports_delete=False,
+                                       no_pick_reason=reason)
 
         monkeypatch.setattr(model, "vector_select", no_pick)
         _click_visual(qapp, view, fitz.Point(70, 30))
         _pump(qapp, 10)
-        assert toasts == [message]
-        assert _selected_token(view) == token  # the displayed selection stays, and Del still deletes it
+        assert len(calls) == 1 and toasts == [message]
+        assert _selected_token(view) == token and model.vector_selection_page(token) == 1  # view and model agree
+        event = _press_delete(view)  # Del still deletes what is shown
+        assert event.isAccepted()
+        assert _wait(qapp, lambda: b"150 160 40 40 re f" not in _stream(model))
+        assert b"20 370 m 120 370 l S" in _stream(model) and model.command_manager.undo_count == 1
     finally:
         _close(view, model, qapp)
 
