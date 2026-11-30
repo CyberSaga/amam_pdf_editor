@@ -326,6 +326,7 @@ def _click(
     dot_hit = _dot_click_rows(index, px, py, tol, half, editable)
     candidates = np.flatnonzero(near | dot_hit)[::-1]  # topmost (largest row) first
     has_dot = _has_dot(index)
+    clipped = (paths["flags"] & int(PathFlag.CLIPPED)) != 0
     region = None
     blank = False
     if source is not None:
@@ -362,7 +363,13 @@ def _click(
                     continue
             if blank:
                 continue  # bare paper here: only a probed round dot (a clipped render cannot show it) may win
-        if dot_hit[row] or _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol, float(half[row])):
+        if _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol, float(half[row])):
+            out[row] = True
+            break
+        if dot_hit[row]:
+            if gated and clipped[row]:
+                return out  # MuPDF draws a clipped dot only when the unknown clip holds it and the rest of its path:
+                # unresolved, and it may cover a lower row, so nothing is picked (plan vector-delete-ui D11)
             out[row] = True
             break
     return out
