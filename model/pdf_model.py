@@ -4598,7 +4598,7 @@ class PDFModel:
         self.vector_editing_blocked = LATCH_RESTORE_MISMATCH
         return False
     _VECTOR_CACHE_BYTES = 256 * 1024 * 1024
-    vector_last_click_probe_count = 0  # probes the last click rendered (B7 D8 cap: probe.MAX_PROBES)
+    vector_last_click_probe_count = 0  # distinct probe renders the last click made (bounded by the click deadline, D9)
 
     def install_vector_index(self, page_num: int, index: Any) -> None:
         """Keep the scanned index of ``page_num`` (1-based) for queries.  LRU by ``index.nbytes`` (256 MB).

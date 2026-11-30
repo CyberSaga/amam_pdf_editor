@@ -248,7 +248,7 @@ def test_a_click_wider_than_the_gate_is_gated_at_its_limit(fast):
 
 
 @pytest.mark.parametrize("count", [63, 64, 65, 70])
-def test_over_the_probe_budget_no_row_falls_back_to_the_radius(count):
+def test_coincident_rejected_rows_never_fall_back_to_the_radius(count):
     # many coincident butt strokes ending at x=80 over a grey fill; 4 pt past the end only the fill shows
     rows = " ".join("q 0 G 10 w 0 J 20 50 m 80 50 l S Q" for _ in range(count))
     doc = fitz.open()
@@ -263,9 +263,29 @@ def test_over_the_probe_budget_no_row_falls_back_to_the_radius(count):
     ink = probe.PageInk(page, streams)
     hits = np.flatnonzero(select(index, (84, 50, 84, 50), 3.0, "click", ink=ink)).tolist()
     assert hits == [0]
-    assert ink.last_probe_count <= probe.MAX_PROBES
+    assert ink.last_probe_count <= 2  # identical strokes share one render
     on = np.flatnonzero(select(index, (60, 50, 60, 50), 0.0, "click", ink=ink)).tolist()
     assert on == [count]  # on the strokes: the topmost one
+
+
+@pytest.mark.parametrize("count", [64, 70, 200])
+def test_many_distinct_rejected_rows_never_hide_the_visible_underlay(count):
+    # distinct butt strokes ending at x=80 (each its own render) over a grey fill; 4 pt past the end only the fill shows.
+    # The click time limit (D9) bounds the walk; a probe count cap would reject the fill unprobed (plan step 3).
+    rows = " ".join(f"q 0 G 10 w 0 J 20 {50 + k / 1000:.3f} m 80 {50 + k / 1000:.3f} l S Q" for k in range(count))
+    doc = fitz.open()
+    page = doc.new_page(width=120, height=100)
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<< >>")
+    doc.update_stream(xref, ("0.8 g 0 0 120 100 re f " + rows).encode())
+    doc.xref_set_key(page.xref, "Contents", f"{xref} 0 R")
+    page = doc[0]
+    streams = (doc.xref_stream(xref),)
+    index = scan_page(streams, page_user_space_matrix(page))
+    ink = probe.PageInk(page, streams)
+    hits = np.flatnonzero(select(index, (84, 50, 84, 50), 3.0, "click", ink=ink)).tolist()
+    assert hits == [0]
+    assert ink.last_probe_count == count + 1  # every stroke rendered once and rejected, then the fill
 
 
 def test_points_past_the_page_pick_nothing():
@@ -342,7 +362,7 @@ def test_production_click_past_a_butt_end_picks_the_underlay(tmp_path):
         assert rows == [0]
         _info, rows = _click(model, (138.0, 203.0), 0.0)  # on the stroke
         assert rows == [1]
-        assert 1 <= model.vector_last_click_probe_count <= probe.MAX_PROBES
+        assert model.vector_last_click_probe_count >= 1
     finally:
         model.close()
 

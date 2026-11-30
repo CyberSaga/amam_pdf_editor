@@ -212,7 +212,7 @@ def select_counting_skipped(
         return np.zeros(0, dtype=bool), 0
     source = _ink(index, ink)
     if source is not None:
-        source.begin_click()  # one probe budget across both passes below
+        source.begin_click()  # one render cache across both passes below
     deadline = _clock() + limits.CLICK_DEADLINE_S if mode == "click" else None  # one deadline for both passes too
     editable = _editable(index)
     countable = _countable(index)
@@ -346,8 +346,6 @@ def _click(
     for i in candidates:
         if deadline is not None and _clock() > deadline:
             logger.info("vector click: %d candidates not walked within %.2f s; nothing picked", candidates.size, limits.CLICK_DEADLINE_S)
-            if source is not None:
-                source.last_probe_count = probe.MAX_PROBES - source.probes_left
             raise _ClickDeadline  # rows above a lower hit are unresolved: picking it could pick covered ink
         row = int(i)
         if gated and source is not None and region is not None:
@@ -356,7 +354,7 @@ def _click(
                     index, row, PAINT_NAMES[int(codes[row])], px, py, tol + float(reach[row]), 0.0,
                 ):
                     continue  # no segment within its reach of the click: its ink cannot be there (exact lower bound)
-                found = region.row_meets_ink(index, row)  # over its budget: False, never the radius test
+                found = region.row_meets_ink(index, row)
                 if found is not None:
                     if found:
                         out[row] = True
@@ -367,8 +365,6 @@ def _click(
         if dot_hit[row] or _row_hits(index, row, PAINT_NAMES[int(codes[row])], px, py, tol, float(half[row])):
             out[row] = True
             break
-    if source is not None:
-        source.last_probe_count = probe.MAX_PROBES - source.probes_left
     return out
 
 

@@ -40,7 +40,6 @@ MAX_TOLERANCE = 10.0  # pt (view zoom below 30 %: 3 px > 10 pt); a wider click k
 # Measured 11-30 on the CAD page: the display-list render costs per path in the clip, 40 ms max at 10 pt, 100 ms at
 # 30 pt; at that zoom one screen pixel is over 3 pt, coarser than the over-selection the gate removes.
 MAX_PAD = 16.0  # pt; stroke reach beyond this is culled alike in both renders (a far miter spike can be missed)
-MAX_PROBES = 64  # distinct renders per click (identical rows share one); past it a probeable row is not picked
 VISIBLE = 8  # of 255: a smaller change is not ink.  Faint edge coverage of the same path differs between a clipped
 # and a full-page render by a level or two (a hairline measured 11-30: alpha 1 on the page, 0 in a clip), and the
 # viewer's own tiles are clipped renders, so sub-visible pixels are not stable evidence either way.
@@ -94,8 +93,7 @@ class PageInk:
 
         self.streams: tuple[bytes, ...] = tuple(streams)
         self.digests = tuple(hashlib.sha256(s).digest() for s in self.streams)
-        self.last_probe_count = 0
-        self.probes_left = MAX_PROBES
+        self.last_probe_count = 0  # distinct renders the last click made (identical rows share one)
         self.seen: dict[bytes, bool] = {}  # this click's verdicts by probe content: identical rows render once
         with _lock:
             self._list = page.get_displaylist(annots=False)
@@ -125,8 +123,7 @@ class PageInk:
         self.nbytes = sum(len(s) for s in self.streams) * 3
 
     def begin_click(self) -> None:
-        """A new click: one probe budget for all of its passes."""
-        self.probes_left = MAX_PROBES
+        """A new click: one render cache and count for all of its passes (the click deadline bounds them, D9)."""
         self.last_probe_count = 0
         self.seen = {}
 
@@ -227,9 +224,7 @@ class Region:
         known = self.owner.seen.get(key)
         if known is not None:
             return known
-        if self.owner.probes_left <= 0:
-            return False  # over budget: never picked, never handed to the radius test
-        self.owner.probes_left -= 1
+        self.owner.last_probe_count += 1
         found = self._meets(content, dots)
         if found is not None:
             self.owner.seen[key] = found
