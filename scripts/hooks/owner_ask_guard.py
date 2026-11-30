@@ -41,11 +41,12 @@ STRIP_RE = re.compile(
     r"|你(?:之前|先前|已經|曾)?說過"
     r"|沒有(?:要|需要)?等你決定"
 )
-# "你選 A 接受的…": a chosen option (A, 「A」, "A 和 B") is a past reference unless an
-# alternative follows or the sentence is itself a question (see _strip).
+# "你選 A 接受的…": a chosen option (A, 「A」, "A 和 B") is a past reference only when a past or
+# attributive marker follows it (了、過、接受、的那…); "你選 A 我就開始" stays an ask.  Question
+# sentences are never stripped (see _is_ask).
 PAST_OPTION_RE = re.compile(
     r"你(?:之前|先前|已經|已|當時)?選(?:了|定了)?\s*「?[A-Z]」?(?![A-Za-z])(?:\s*(?:和|跟)\s*「?[A-Z]」?(?![A-Za-z]))*"
-    r"(?!\s*(?:或|還是|/|、))"
+    r"(?=\s*(?:了|過|接受|核准|同意|的那|的方案|的選項))"
 )
 STRIP_EN_RE = re.compile(r"\b(?:no|nothing)\b[^.?!\n]{0,40}\bneeds? your\b", re.I)
 
@@ -69,10 +70,10 @@ EN_QUESTION_RE = re.compile(r"\b(?:ok(?:ay)? to|go ahead|approve|which (?:one|op
 QUOTE_RE = re.compile(r'「[^」\n]{0,500}」|『[^』\n]{0,500}』|“[^”\n]{0,500}”|"[^"\n]{1,500}"')
 QUOTE_MARK = "「…」"
 EXAMPLE_BEFORE_RE = re.compile(
-    r"(?:例如|比如|像是|例句|範例|測過|測試|試過|引用|寫著|叫做|名為|標題|按鈕|選項|訊息|字樣|句子|問句)"
+    r"(?:例如|比如|像是|例句|範例|測過|試過|引用|寫著)"
     r"[^。！？?!\n「『“\"]{0,6}[：:，,]?\s*$"
 )
-EXAMPLE_AFTER_RE = re.compile(r"^\s*(?:這種|這句|這類|這樣的|之類|一類|等(?:等|句)?|會被|被|的(?:問句|句子|說法|寫法|字樣))")
+EXAMPLE_AFTER_RE = re.compile(r"^\s*(?:這種|這句|這類|這樣的|之類|一類|會被擋|的(?:問句|句子|說法|寫法|字樣))")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 BLOCK_START_RE = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>)")
 SENTENCE_END = tuple("。！？?!.:：;；")
