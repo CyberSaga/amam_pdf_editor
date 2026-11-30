@@ -40,6 +40,8 @@ STRIP_RE = re.compile(
     r"|不用你(?:來)?(?:決定|確認)"
     r"|你(?:之前|先前|已經|曾)?說過"
     r"|沒有(?:要|需要)?等你決定"
+    # "你選 A 接受的…": a chosen option letter is a past reference unless an alternative follows.
+    r"|你(?:之前|先前|已經|已|當時)?選(?:了|定了)?\s*[A-Z](?![A-Za-z])(?!\s*(?:或|還是|/|、|跟|和))"
 )
 STRIP_EN_RE = re.compile(r"\b(?:no|nothing)\b[^.?!\n]{0,40}\bneeds? your\b", re.I)
 
@@ -58,6 +60,9 @@ EN_CUE_RE = re.compile(
 )
 EN_QUESTION_RE = re.compile(r"\b(?:ok(?:ay)? to|go ahead|approve|which (?:one|option)|prefer)\b", re.I)
 
+# Quoted spans (examples, titles) on one line; their content is not the speaker's own ask.
+QUOTE_RE = re.compile(r"「[^」\n]{0,200}」|『[^』\n]{0,200}』|“[^”\n]{0,200}”")
+QUOTE_MARK = "「…」"
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 BLOCK_START_RE = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>)")
 SENTENCE_END = tuple("。！？?!.:：;；")
@@ -119,11 +124,24 @@ def _paragraph_lines(lines: list[str], allowed: set[str]) -> list[str]:
     return out
 
 
+def _neutralize_quotes(line: str) -> str:
+    """Replace quoted spans with a mark, so a quoted example neither asks nor splits the sentence.
+
+    A line that is nothing but quotes (and punctuation) is left as it is: a bare quoted
+    question is still the speaker's own ask.
+    """
+    replaced = QUOTE_RE.sub(QUOTE_MARK, line)
+    rest = replaced.replace(QUOTE_MARK, "")
+    if not re.sub(r"[\W_]+", "", rest):
+        return line
+    return replaced
+
+
 def ask_sentences(text: str, allowed: set[str] | None = None) -> list[str]:
     """Ask sentences on lines that are not exact current brief lines, in order."""
     found: list[str] = []
     for line in _paragraph_lines(_lines_outside_fences(text), allowed or set()):
-        found.extend(s for s in _sentences(line) if _is_ask(s))
+        found.extend(s for s in _sentences(_neutralize_quotes(line)) if _is_ask(s))
     return found
 
 

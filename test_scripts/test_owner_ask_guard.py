@@ -41,6 +41,11 @@ ASKS = [
     "Please confirm the memory cap.",
     "It's your call.",
     "Do you want the strict rule?",
+    "你選 A 還是 B？",
+    "你選 A 或 B。",
+    "你選 A 嗎？",
+    "「要不要先做 B？」",
+    "請你看「方案 A」，選一個。",
 ]
 
 NOT_ASKS = [
@@ -54,6 +59,9 @@ NOT_ASKS = [
     "The suite passed and nothing is pushed.",
     "I should note that the cache was cold.",
     "決定：照交接文件，用獨立模式。",
+    "你選 A 接受的那幾個極端情況已經寫進 TODOS，包括「開啟向量編輯前要先加每次點選的時間上限」。",
+    "我手動測過：「要不要我先做 B？」這種問句會被擋，一般的進度回報不會。",
+    "你已經選了 B，所以我照 B 做。",
 ]
 
 
