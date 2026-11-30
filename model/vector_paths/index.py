@@ -17,14 +17,21 @@ from typing import Literal
 
 import logging
 import math
+import time
 
 import numpy as np
 
-from model.vector_paths import probe
+from model.vector_paths import limits, probe
 from model.vector_paths.scan import PAINT_NAMES, PathFlag, VectorIndex
 
 Rect = tuple[float, float, float, float]
 logger = logging.getLogger(__name__)
+
+_clock = time.perf_counter  # the click deadline's clock (tests replace it)
+
+
+class _ClickDeadline(Exception):
+    """A click's candidate walk passed limits.CLICK_DEADLINE_S: the click picks nothing (D9)."""
 
 EDGE_BATCH = 65536  # edges per numpy crossing pass; a module constant so tests can force a batch break
 CUBIC_EXTRA = 0.0025  # pt: one-sided allowance for a fill click beside a cubic (the stored chords are 0.01 pt)
@@ -183,7 +190,11 @@ def select(
     source = _ink(index, ink)
     if source is not None:
         source.begin_click()
-    return _select(index, rect, tolerance, mode, _editable(index), source)
+    deadline = _clock() + limits.CLICK_DEADLINE_S if mode == "click" else None
+    try:
+        return _select(index, rect, tolerance, mode, _editable(index), source, deadline)
+    except _ClickDeadline:
+        return np.zeros(len(index.paths), dtype=bool)
 
 
 def select_counting_skipped(
@@ -202,20 +213,24 @@ def select_counting_skipped(
     source = _ink(index, ink)
     if source is not None:
         source.begin_click()  # one probe budget across both passes below
+    deadline = _clock() + limits.CLICK_DEADLINE_S if mode == "click" else None  # one deadline for both passes too
     editable = _editable(index)
     countable = _countable(index)
     cache = _cached(index)
     if "eligible" not in cache:
         cache["eligible"] = editable | countable
-    hit = _select(index, rect, tolerance, mode, cache["eligible"], source)  # rows nobody sees never cover a row
-    if mode == "click":
-        if not hit.any():
-            return hit, 0
-        if bool((hit & editable).any()):
-            return hit, 0
-        # the topmost visible row under the click is not editable: look underneath it for an editable one
-        mask = _select(index, rect, tolerance, mode, editable, source)
-        return mask, int(not mask.any())
+    try:
+        hit = _select(index, rect, tolerance, mode, cache["eligible"], source, deadline)  # rows nobody sees never cover a row
+        if mode == "click":
+            if not hit.any():
+                return hit, 0
+            if bool((hit & editable).any()):
+                return hit, 0
+            # the topmost visible row under the click is not editable: look underneath it for an editable one
+            mask = _select(index, rect, tolerance, mode, editable, source, deadline)
+            return mask, int(not mask.any())
+    except _ClickDeadline:
+        return np.zeros(n, dtype=bool), 0
     return hit & editable, int((hit & countable).sum())
 
 
@@ -228,6 +243,7 @@ def skipped_by_query(
 
 def _select(
     index: VectorIndex, rect: Rect, tolerance: float, mode: str, editable: np.ndarray, source: probe.PageInk | None,
+    deadline: float | None = None,
 ) -> np.ndarray:
     if mode not in _MODES:
         raise ValueError(f"unknown mode {mode!r}")
@@ -237,7 +253,7 @@ def _select(
         return out
     x0, y0, x1, y1 = (float(v) for v in rect)
     if mode == "click":
-        return _click(index, (x0 + x1) / 2.0, (y0 + y1) / 2.0, max(0.0, float(tolerance)), editable, source)
+        return _click(index, (x0 + x1) / 2.0, (y0 + y1) / 2.0, max(0.0, float(tolerance)), editable, source, deadline)
     if not (x1 > x0 and y1 > y0):
         return out
     bbox = index.paths["bbox"].astype(np.float64)
@@ -288,6 +304,7 @@ def _segments_touch(seg: np.ndarray, rect: Rect) -> np.ndarray:
 
 def _click(
     index: VectorIndex, px: float, py: float, tol: float, editable: np.ndarray, source: probe.PageInk | None,
+    deadline: float | None = None,
 ) -> np.ndarray:
     paths = index.paths
     out = np.zeros(len(paths), dtype=bool)
@@ -327,6 +344,11 @@ def _click(
             if blank and not bool((has_dot & probed)[candidates].any()):
                 return out  # the real page has no ink near the click: nothing is picked (D8 gate)
     for i in candidates:
+        if deadline is not None and _clock() > deadline:
+            logger.info("vector click: %d candidates not walked within %.2f s; nothing picked", candidates.size, limits.CLICK_DEADLINE_S)
+            if source is not None:
+                source.last_probe_count = probe.MAX_PROBES - source.probes_left
+            raise _ClickDeadline  # rows above a lower hit are unresolved: picking it could pick covered ink
         row = int(i)
         if gated and source is not None and region is not None:
             if probed[row]:

@@ -1,0 +1,3 @@
+# Vector delete into the UI: internal decisions (I/P)
+
+- D9 (I, 11-30): one wall-clock deadline per click, `model/vector_paths/limits.py` `CLICK_DEADLINE_S` = 0.2 s, taken at `select`/`select_counting_skipped` entry and shared by both passes; checked before each candidate row. Past it the click picks NOTHING (never a lower row: the rows above it are unresolved and may cover it). Marquee (touch/contain) is vectorised and not limited. Why 0.2 s: the densest real CAD cell clicks in 33 ms in total (D8), so a slower machine keeps 6x margin, and 0.2 s is below a visible freeze. Alternatives not taken: vectorising the per-row reach test (cuts the common case, does not bound unknown-pen rows or the ungated fallback); a row-count cap (does not bound time per row).

@@ -13,6 +13,10 @@ MAX_STREAMS = 100_000
 #: decoded bytes above which a page is scanned by the accelerated scanner F (card B4); at or below, G (the
 #: oracle) runs: F's start-up cost is not worth it on a small page
 ACCELERATE_ABOVE_BYTES = 1 << 20
+#: wall-clock limit of one click's candidate walk (D9, plans/vector-delete-ui.md): past it the click picks nothing.
+#: A crafted page can stack 30,000 distinct rows under one point (about 1 s unbounded, 11-30); the densest real CAD
+#: cell clicks in 33 ms in total (D8), so 0.2 s leaves a slower machine six times that
+CLICK_DEADLINE_S = 0.2
 
 
 class VectorPageRefused(Exception):
