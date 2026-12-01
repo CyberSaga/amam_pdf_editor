@@ -130,3 +130,17 @@ def test_a_clipped_dot_whose_segment_is_far_from_the_click_follows_the_page(case
     mask, _skipped, reason = select_with_reason(index, (50, 50, 50, 50), 3.0, "click", ink=ink)
     expected = [0] if case == "covered-unclipped-dot" else []
     assert (visible, np.flatnonzero(mask).tolist(), reason) == (expected, expected, None)
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
+def test_the_second_pass_under_a_countable_row_keeps_the_unresolved_stop(fast):
+    """Verification review r1 (injected defect D1 survived): when the topmost row at the click is countable (IN_OC),
+    the second pass walks editable rows under the same deadline and stop; a clipped dot it reaches is unresolved, not
+    a blank click (which would clear the selection and count the countable row as skipped)."""
+    body = (b"0.8 g 0 0 100 100 re f q 40 40 20 20 re W n 0 G 8 w 1 J 20 80 m 30 80 l 50 50 m h S Q "
+            b"/OC /x BDC 0 G 1 w 40 50 m 60 50 l S EMC")
+    _doc, page, streams = _page(body)
+    index = scan_page(streams, page_user_space_matrix(page), accelerated=fast)
+    ink = probe.PageInk(page, streams)
+    mask, skipped, reason = select_with_reason(index, (50, 50, 50, 50), 3.0, "click", ink=ink)
+    assert (np.flatnonzero(mask).tolist(), skipped, reason) == ([], 0, "unresolved")

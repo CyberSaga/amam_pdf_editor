@@ -277,3 +277,21 @@ def test_the_controller_never_commits_a_vector_plan_without_a_lease():
         isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "commit_vector_plan"
         for n in ast.walk(ast.parse((REPO_ROOT / "controller" / "pdf_controller.py").read_text(encoding="utf-8")))
     ), "the controller has no vector delete flow"
+
+
+def test_a_blank_click_clears_the_drawn_selection_through_the_real_model(qapp, monkeypatch, tmp_path):
+    """Verification review r1 (injected defect D7 survived): a click on paper clears the model selection AND the
+    view, so Del has nothing to act on and no stale box stays on screen.  No stub: the real vector_select runs."""
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, fitz.Point(170, 220))
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        _click_visual(qapp, view, fitz.Point(260, 120))  # paper, far from the line and the square
+        assert _wait(qapp, lambda: _selected_token(view) is None)
+        before = _stream(model)
+        _press_delete(view)
+        _pump(qapp, 10)
+        assert _stream(model) == before and model.command_manager.undo_count == 0
+    finally:
+        _close(view, model, qapp)
