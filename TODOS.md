@@ -1210,9 +1210,25 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
 - [ ] **`mypy model/ utils/` could not run locally in round 5** (venv mypy native module blocked by the
   machine's application-control policy: "DLL load failed while importing base64"). A pure-python mypy 1.17.1
   substitute passed (56 files); CI must confirm the real command.
-- [ ] **`render_page_pixmap` overlay path still calls `insert_pdf` on the live doc** (`model/tools/manager.py`),
+- [x] **`render_page_pixmap` overlay path still calls `insert_pdf` on the live doc** (`model/tools/manager.py`),
   which rewrites the live annotations' `/P` order (key value intact). Pre-existing, out of scope of the
-  snapshot fix.
+  snapshot fix. **Fixed 2026-12-01 (B7 drafts 1a, flag off):** the render overlay, the print overlay and
+  `export_pages` graft from `doc_bytes.isolated_copy`; the plain print route saves with `no_new_id=1`. The live
+  handle's objects, trailer and dirty flag stay unchanged (`test_live_handle_isolation.py`, plain + repaired AES-256).
+- [ ] **Grafted copies carry widgets without `/P` (owner decision, found 2026-12-01 in B7 drafts 1a).** `insert_pdf`
+  never writes `/P` on the annotations it grafts, from any source (measured 1.27.1), so the exported PDF and the
+  overlay print input have widgets with no `/P` (the live document is no longer affected). Pinned as absent in
+  `test_live_handle_isolation.py::_assert_grafted_widget`; restoring it (set each grafted annotation's `/P` to its
+  new page) changes exported file content, so it waits for the owner.
+- [ ] **Readers still rewrite the live trailer `/ID` (B7 drafts 1b, found by review r1 of 1a, 2026-12-01).** Measured:
+  `compose_merged_document` with a "current" source (`_capture_doc_snapshot`, plain), `build_pdf_audit_report` (plain +
+  AES), `capture_optimize_source` and `save_optimized_copy` (AES) change the second `/ID` string of the live handle
+  (objects and dirty flag unchanged). Fix as a class: extend `test_live_handle_isolation.py`'s purity matrix to every
+  reader in `write_gate.NOT_A_WRITE_ENTRY` and the `capture_*` readers, then pass `no_new_id=1`.
+- [ ] **Watermarked pages pay a full-document serialization per overlay render / thumbnail (B7 drafts 1a cost, owner U).**
+  `isolated_copy` runs per page: review r1 measured 0.8 -> 43.6 ms per page on a 36 MB / 300-page file (thumbnail fill
+  ~0.2 s -> ~13 s on the GUI thread), ~90 ms per page on the 46 MB fixture. Fix: cache the copy per published revision
+  (B7 step 3, D15 "owned frozen revision bytes"), or the owner accepts the cost.
 
 ## 2026-10-06 True-text UI part 5 round 4 -- found, not fixed
 

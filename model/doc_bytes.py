@@ -42,7 +42,8 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import fitz
@@ -177,6 +178,33 @@ def keep_snapshot_in_memory(doc: fitz.Document) -> bytes:
     model keeps the bytes in memory rather than guess.
     """
     return serialize_doc(doc, encryption=fitz.PDF_ENCRYPT_KEEP, in_memory=True)
+
+
+@contextmanager
+def isolated_copy(doc: fitz.Document, password: str | None) -> Iterator[fitz.Document]:
+    """A private, authenticated copy of ``doc`` for the duration of the ``with``.
+
+    The one source a full ``insert_pdf`` graft (annotations, links or widgets on)
+    may read when ``doc`` is a session's live handle: such a graft mutates its
+    SOURCE (strips widget ``/P``, marks it dirty; plans/b7-drafts.md P3).  The copy
+    comes from :func:`serialize_in_memory` with ``garbage=0`` (numbering kept, so
+    page/xref numbers mean the same in both), ``no_new_id=1`` (without it the
+    write rewrites ``doc``'s own trailer ``/ID``, P5) and ``encryption=KEEP``
+    (crypt-state safe on an authenticated handle); never a disk file, so an
+    encrypted source's plaintext never spills.  ``password`` must be the password
+    of the session that owns ``doc`` (``PDFModel.password_for_handle``), not the
+    active tab's.  ``needs_pass`` is read once, on the fresh copy only (R9 M9-1).
+    Raises ``RuntimeError`` when an encrypted copy cannot be unlocked.  Closed on
+    exit; anything grafted from it is already copied into the destination.
+    """
+    data = serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    copy = fitz.open("pdf", data)
+    try:
+        if copy.needs_pass and (password is None or copy.authenticate(password) == 0):
+            raise RuntimeError("isolated copy: the session password does not unlock the document")
+        yield copy
+    finally:
+        copy.close()
 
 
 def serialize_via_file(

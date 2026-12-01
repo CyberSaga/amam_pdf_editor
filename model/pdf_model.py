@@ -1358,6 +1358,18 @@ class PDFModel:
         else:
             self._legacy_password = value
 
+    def password_for_handle(self, doc: fitz.Document) -> str | None:
+        """The password of the session that owns ``doc`` (``doc_bytes.isolated_copy``).
+
+        Found by identity, so an inactive tab's handle gets its own session's
+        password, never the active tab's (``self.password``).  A handle no session
+        owns falls back to the legacy single-document password.
+        """
+        for session in getattr(self, "_sessions_by_id", {}).values():
+            if session.doc is doc:
+                return session.password
+        return getattr(self, "_legacy_password", None)
+
     def get_tiered_commit_engine(self) -> TieredCommitEngine:
         """Return the engine owned by the active document session.
 
@@ -2851,10 +2863,13 @@ class PDFModel:
                 else:
                     logger.warning(f"匯出PDF時略過無效頁碼: {page_num}")
             # F16-NAV-3: the exported pages keep their bookmarks, labels, named
-            # destinations and the links insert_pdf alone drops.
-            graft = NavigationGraft(new_doc)
-            graft.copy_pages(doc, exported)
-            graft.finish()
+            # destinations and the links insert_pdf alone drops.  The graft reads a
+            # private copy: a full insert_pdf strips the SOURCE's widget /P and
+            # dirties it (D15); the whole graft, finish() included, runs inside it.
+            with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as source:
+                graft = NavigationGraft(new_doc)
+                graft.copy_pages(source, exported)
+                graft.finish()
             # The exported pages carry the session's pending watermark like Save does
             # (F17-COH-4); its page list is renumbered for the exported order.
             self._prepare_derived_document(new_doc, [page_idx + 1 for page_idx in exported])
@@ -5300,7 +5315,12 @@ class PDFModel:
         if doc is None:
             raise RuntimeError("沒有開啟的 PDF 文件")
         if garbage < 2:
-            self._save_doc(doc, str(dest), garbage=garbage)
+            # Not ``_save_doc``: a save of the LIVE handle without ``no_new_id``
+            # rewrites the live trailer's /ID (plans/b7-drafts.md P5); a print input
+            # needs no new id.  Same KEEP invariant as ``_save_doc``.
+            doc.save(
+                str(dest), garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP
+            )
             return
         clone = self._open_numbering_clone(doc)
         try:

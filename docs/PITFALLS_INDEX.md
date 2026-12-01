@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 797 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 798 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -802,3 +802,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6676 | MuPDF drops a stroke's joins outside a tiny render clip | Vector ink probe (`model/vector_paths/probe.py`, `PageInk.region` and `Region.row_meets_ink`). |
 | 6688 | MuPDF culls round dots and off-page lone paths from clipped renders | Vector click (`model/vector_paths/probe.py`, D8). |
 | 6700 | MuPDF hairlines render differently in every clip | Vector click oracle and gate (`model/vector_paths/probe.py`, `test_scripts/test_vector_real_ink.py`). |
+| 6712 | `insert_pdf` mutates its SOURCE (strips widget `/P`, dirties it); a serialization without `no_new_id` rewrites the source's trailer `/ID` |  |
