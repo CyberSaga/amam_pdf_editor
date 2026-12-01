@@ -42,6 +42,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -197,14 +198,70 @@ def isolated_copy(doc: fitz.Document, password: str | None) -> Iterator[fitz.Doc
     Raises ``RuntimeError`` when an encrypted copy cannot be unlocked.  Closed on
     exit; anything grafted from it is already copied into the destination.
     """
+    copy = open_isolated_copy(doc, password)
+    try:
+        yield copy
+    finally:
+        copy.close()
+
+
+def open_isolated_copy(doc: fitz.Document, password: str | None) -> fitz.Document:
+    """The copy :func:`isolated_copy` yields, for a caller that owns and closes it."""
     data = serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
     copy = fitz.open("pdf", data)
     try:
         if copy.needs_pass and (password is None or copy.authenticate(password) == 0):
             raise RuntimeError("isolated copy: the session password does not unlock the document")
-        yield copy
-    finally:
+    except BaseException:
         copy.close()
+        raise
+    return copy
+
+
+class IsolatedCopyCache:
+    """One :func:`open_isolated_copy` kept for as long as its key holds (B7 drafts 1b).
+
+    The owner passes a key that changes whenever the source's content may have
+    changed (``PDFModel.cached_isolated_copy``: handle identity and generation,
+    content revision, write-gate admissions); a borrow under another key closes
+    the old copy and serializes a new one.  One slot: a borrow for another handle
+    evicts.  The copy lives in memory only and is closed by :meth:`clear`.
+
+    A borrower may graft from the copy (``insert_pdf`` strips the SOURCE's widget
+    ``/P`` and dirties it, P3); that changes nothing a later graft or render
+    reads.  The lock is held for the whole borrow, so a copy is never used from
+    two threads at once nor closed under a borrower.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._key: tuple[object, ...] | None = None
+        self._copy: fitz.Document | None = None
+
+    @property
+    def key(self) -> tuple[object, ...] | None:
+        return self._key
+
+    @property
+    def copy(self) -> fitz.Document | None:
+        return self._copy
+
+    @contextmanager
+    def borrow(
+        self, doc: fitz.Document, password: str | None, key: tuple[object, ...]
+    ) -> Iterator[fitz.Document]:
+        with self._lock:
+            if self._copy is None or self._key != key or self._copy.is_closed:
+                self.clear()
+                self._copy = open_isolated_copy(doc, password)
+                self._key = key
+            yield self._copy
+
+    def clear(self) -> None:
+        with self._lock:
+            copy, self._copy, self._key = self._copy, None, None
+            if copy is not None and not copy.is_closed:
+                copy.close()
 
 
 def serialize_via_file(

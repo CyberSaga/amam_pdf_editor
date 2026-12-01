@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 798 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 799 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -803,3 +803,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6688 | MuPDF culls round dots and off-page lone paths from clipped renders | Vector click (`model/vector_paths/probe.py`, D8). |
 | 6700 | MuPDF hairlines render differently in every clip | Vector click oracle and gate (`model/vector_paths/probe.py`, `test_scripts/test_vector_real_ink.py`). |
 | 6712 | `insert_pdf` mutates its SOURCE (strips widget `/P`, dirties it); a serialization without `no_new_id` rewrites the source's trailer `/ID` |  |
+| 6719 | A decrypting read (`encryption=NONE`) of an authenticated encrypted live handle rewrites its `/ID` and breaks its next KEEP save (B7 drafts 1b) |  |

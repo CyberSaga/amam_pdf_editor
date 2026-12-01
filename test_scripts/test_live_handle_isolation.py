@@ -116,28 +116,47 @@ def _open_copy(path: Path) -> fitz.Document:
     return doc
 
 
+def _open_model(kind: str, tmp_path: Path) -> PDFModel:
+    path = tmp_path / f"{kind}.pdf"
+    path.write_bytes(_source_bytes(kind))
+    pdf_model = PDFModel()
+    pdf_model.open_pdf(str(path), password=USER_PW if kind != "plain" else None)
+    live = pdf_model.doc
+    assert live is not None
+    # The fixture must be able to fail: the live handle carries what the test checks.
+    if kind == "aes_repaired":
+        assert live.is_repaired, "fixture: the AES handle must be repaired"
+        assert live.is_encrypted is False and (live.metadata or {}).get("encryption")
+        # MuPDF's repair rebuilds the trailer without unknown keys (measured
+        # 1.27.1), so the custom key goes on the live trailer itself.
+        live.xref_set_key(-1, TRAILER_KEY, f"({TRAILER_VALUE})")
+    assert _widget_parent(live)[0] == "xref", "fixture: widget /P missing on the live handle"
+    assert live.xref_get_key(-1, TRAILER_KEY) == ("string", TRAILER_VALUE)
+    pdf_model.tools.watermark.add_watermark(pages=[1], text="B7 DRAFT")
+    return pdf_model
+
+
 @pytest.fixture(params=["plain", "aes_repaired"])
 def model(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[PDFModel]:
-    path = tmp_path / f"{request.param}.pdf"
-    path.write_bytes(_source_bytes(request.param))
-    pdf_model = PDFModel()
+    pdf_model = _open_model(request.param, tmp_path)
     try:
-        pdf_model.open_pdf(str(path), password=USER_PW if request.param != "plain" else None)
-        live = pdf_model.doc
-        assert live is not None
-        # The fixture must be able to fail: the live handle carries what the test checks.
-        if request.param == "aes_repaired":
-            assert live.is_repaired, "fixture: the AES handle must be repaired"
-            assert live.is_encrypted is False and (live.metadata or {}).get("encryption")
-            # MuPDF's repair rebuilds the trailer without unknown keys (measured
-            # 1.27.1), so the custom key goes on the live trailer itself.
-            live.xref_set_key(-1, TRAILER_KEY, f"({TRAILER_VALUE})")
-        assert _widget_parent(live)[0] == "xref", "fixture: widget /P missing on the live handle"
-        assert live.xref_get_key(-1, TRAILER_KEY) == ("string", TRAILER_VALUE)
-        pdf_model.tools.watermark.add_watermark(pages=[1], text="B7 DRAFT")
         yield pdf_model
     finally:
         pdf_model.close()
+
+
+def _assert_keep_save_still_reads(doc: fitz.Document, tmp_path: Path) -> None:
+    """The live handle's crypt state survived: a KEEP save of it still decrypts.
+
+    ``encryption=NONE`` on an authenticated encrypted live handle (even with
+    ``no_new_id=1``) changes its trailer and breaks its crypt state: the next KEEP
+    save writes streams that no longer decrypt (blank pages; measured 1.27.1 on the
+    aes_repaired fixture, 1b probe).
+    """
+    out = tmp_path / "keep_after_reader.pdf"
+    doc.save(str(out), garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    with _open_copy(out) as saved:
+        assert "page one" in saved[0].get_text(), "a KEEP save after the reader lost the page text"
 
 
 class _PrintOverlay(ToolExtension):
@@ -223,6 +242,233 @@ def test_inactive_tab_password_comes_from_its_own_session(tmp_path: Path) -> Non
         pdf_model.close()
 
 
+# --------------------------------------------------------------------------- 1b. readers
+
+
+def _merge_current(model: PDFModel, tmp_path: Path) -> None:
+    model.compose_merged_document([{"source_kind": "current"}]).close()
+
+
+def _audit(model: PDFModel, tmp_path: Path) -> None:
+    # The bytes branch: no cached report, no clean file to read the size from.
+    model._audit_report_cache_key = None
+    model._audit_report_cache_value = None
+    assert model._resolve_file_backed_optimize_source(model.get_active_session_id()) is None
+    assert model.build_pdf_audit_report().total_bytes > 0
+
+
+def _capture_optimize_source(model: PDFModel, tmp_path: Path) -> None:
+    snapshot = model.capture_optimize_source(model.get_active_session_id())
+    assert snapshot.source_bytes is not None, "the snapshot must come from the live bytes"
+
+
+def _save_optimized_copy(model: PDFModel, tmp_path: Path) -> None:
+    model.save_optimized_copy(str(tmp_path / "optimized.pdf"), session_id=model.get_active_session_id())
+    assert (tmp_path / "optimized.pdf").stat().st_size > 0
+
+
+def _optimize_size(model: PDFModel, tmp_path: Path) -> None:
+    from model import pdf_optimizer  # noqa: PLC0415
+
+    sid = model.get_active_session_id()
+    assert model._resolve_file_backed_optimize_source(sid) is None
+    assert pdf_optimizer.current_document_size_bytes(model, sid) > 0
+
+
+def _optimize_working_doc(model: PDFModel, tmp_path: Path) -> None:
+    from model import pdf_optimizer  # noqa: PLC0415
+
+    working = pdf_optimizer.build_working_doc_for_optimized_copy(model, model.get_active_session_id())
+    try:
+        assert "page one" in working[0].get_text()
+    finally:
+        working.close()
+
+
+def _worker_snapshot(model: PDFModel, tmp_path: Path) -> None:
+    assert model.capture_worker_snapshot_bytes()
+
+
+def _session_transfer(model: PDFModel, tmp_path: Path) -> None:
+    assert model.capture_session_transfer_bytes()
+
+
+def _print_snapshot_bytes(model: PDFModel, tmp_path: Path) -> None:
+    assert model.capture_print_snapshot_bytes()
+
+
+def _page_state(model: PDFModel, tmp_path: Path) -> None:
+    model.capture_page_state()
+
+
+def _hit_test(model: PDFModel, tmp_path: Path) -> None:
+    model.get_object_info_at_point(1, fitz.Point(100, 100))
+
+
+def _refresh_indexes(model: PDFModel, tmp_path: Path) -> None:
+    model.refresh_structural_indexes([1])
+
+
+def _pruned_copy(model: PDFModel, tmp_path: Path) -> None:
+    # garbage >= 2 (the secure-session print prune) runs on a clone; garbage 0 is the 1a print test.
+    dest = tmp_path / "pruned.pdf"
+    model.write_pruned_live_copy(dest, garbage=3)
+    assert dest.stat().st_size > 0
+
+
+# Every whole-document reader of the live handle: write_gate.NOT_A_WRITE_ENTRY's readers
+# (export / print / render are the 1a tests above) and the capture_* readers.  Not here:
+# save_external_document (a caller-owned document), build_preview_insert_css (no document),
+# save_optimized_copy_from_snapshot (reads a snapshot; save_optimized_copy covers its capture),
+# commit_vector_plan / write_transaction / OCR (writers under their own lease).
+READERS = {
+    "merge_current": _merge_current,
+    "audit_report": _audit,
+    "capture_optimize_source": _capture_optimize_source,
+    "save_optimized_copy": _save_optimized_copy,
+    "optimize_size": _optimize_size,
+    "optimize_working_doc": _optimize_working_doc,
+    "worker_snapshot": _worker_snapshot,
+    "session_transfer": _session_transfer,
+    "print_snapshot_bytes": _print_snapshot_bytes,
+    "page_state": _page_state,
+    "hit_test": _hit_test,
+    "refresh_indexes": _refresh_indexes,
+    "pruned_copy": _pruned_copy,
+}
+
+
+@pytest.mark.parametrize("reader", sorted(READERS))
+def test_reader_leaves_the_live_handle_unchanged(model: PDFModel, tmp_path: Path, reader: str) -> None:
+    live = model.doc
+    before = _live_state(live)
+    READERS[reader](model, tmp_path)
+    assert model.doc is live
+    assert _live_state(live) == before
+    _assert_keep_save_still_reads(live, tmp_path)
+
+
+# --------------------------------------------------------------------------- 1b. render copy cache
+
+
+@pytest.fixture
+def serialize_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Counts whole-document in-memory serializations (every isolated copy is one)."""
+    from model import doc_bytes  # noqa: PLC0415
+
+    calls: list[int] = []
+    original = doc_bytes.serialize_in_memory
+
+    def counting(*args: object, **kwargs: object) -> bytes:
+        calls.append(1)
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(doc_bytes, "serialize_in_memory", counting)
+    return calls
+
+
+def _red_pixels(pix: fitz.Pixmap) -> int:
+    samples, n = pix.samples, pix.n
+    return sum(
+        1
+        for i in range(0, len(samples), n)
+        if samples[i] > 200 and samples[i + 1] < 60 and samples[i + 2] < 60
+    )
+
+
+def test_overlay_renders_of_an_unchanged_document_serialize_once(
+    model: PDFModel, serialize_calls: list[int]
+) -> None:
+    model.tools.watermark.add_watermark(pages=[2], text="B7 DRAFT 2")
+    sid = model.get_active_session_id()
+    assert model.tools.watermark.needs_page_overlay(sid, 2, "view")
+    model.get_page_pixmap(1, scale=0.5)
+    model.get_page_pixmap(2, scale=0.5)
+    model.get_page_pixmap(1, scale=0.5)
+    assert len(serialize_calls) == 1
+
+
+def test_overlay_print_reuses_the_render_copy(
+    model: PDFModel, tmp_path: Path, serialize_calls: list[int]
+) -> None:
+    model.get_page_pixmap(1, scale=0.5)
+    model.tools._extensions.append(_PrintOverlay())
+    dest = tmp_path / "print_overlay.pdf"
+    model.tools.build_print_snapshot(dest)
+    assert len(serialize_calls) == 1
+    with _open_copy(dest) as printed:
+        assert "printed overlay" in printed[0].get_text()
+
+
+def test_cached_copy_renders_like_a_fresh_copy(model: PDFModel) -> None:
+    """A graft from the cached copy changes the copy (widget /P, P3); the next render must not."""
+    first = model.get_page_pixmap(1, scale=0.5)
+    second = model.get_page_pixmap(1, scale=0.5)
+    assert first.samples == second.samples
+
+
+def test_a_tool_write_between_renders_reaches_the_next_render(
+    model: PDFModel, serialize_calls: list[int]
+) -> None:
+    """``add_rect`` bumps neither ``edit_count`` nor the command revision (the controller
+    records afterwards); the gated write alone must retire the cached copy."""
+    revision = model.content_revision
+    before = model.get_page_pixmap(1, scale=0.5)
+    model.tools.annotation.add_rect(
+        1, fitz.Rect(300, 300, 500, 500), stroke_color=(1, 0, 0, 1), fill_color=(1, 0, 0, 1), border_width=1.0
+    )
+    assert model.content_revision == revision, "the test needs a write that skips content_revision"
+    after = model.get_page_pixmap(1, scale=0.5)
+    assert _red_pixels(before) == 0
+    assert _red_pixels(after) > 1000
+    assert len(serialize_calls) == 2
+
+
+def test_a_recorded_edit_between_renders_reaches_the_next_render(
+    model: PDFModel, serialize_calls: list[int]
+) -> None:
+    model.tools.watermark.add_watermark(pages=[2], text="B7 DRAFT 2")
+    model.get_page_pixmap(2, scale=0.5)  # caches a copy of the unedited document
+    model.tools.annotation.add_rect(
+        1, fitz.Rect(300, 300, 500, 500), stroke_color=(1, 0, 0, 1), fill_color=(1, 0, 0, 1), border_width=1.0
+    )
+    model.edit_count += 1
+    assert _red_pixels(model.get_page_pixmap(1, scale=0.5)) > 1000
+    assert len(serialize_calls) == 2
+
+
+def test_cached_copy_is_closed_with_its_session(model: PDFModel) -> None:
+    model.get_page_pixmap(1, scale=0.5)
+    copy = model._reader_copy_cache.copy
+    assert copy is not None and not copy.is_closed
+    model.close_session(model.get_active_session_id())
+    assert copy.is_closed
+    assert model._reader_copy_cache.copy is None
+
+
+def test_cached_copy_is_closed_when_the_handle_is_replaced(tmp_path: Path) -> None:
+    pdf_model = _open_model("plain", tmp_path)
+    try:
+        pdf_model.get_page_pixmap(1, scale=0.5)
+        copy = pdf_model._reader_copy_cache.copy
+        assert copy is not None and not copy.is_closed
+        old = pdf_model.doc
+        pdf_model.doc = fitz.open("pdf", old.tobytes(no_new_id=1))
+        old.close()
+        assert copy.is_closed
+        assert pdf_model._reader_copy_cache.copy is None
+    finally:
+        pdf_model.close()
+
+
+def test_cached_copy_is_closed_with_the_model(model: PDFModel) -> None:
+    model.get_page_pixmap(1, scale=0.5)
+    copy = model._reader_copy_cache.copy
+    assert copy is not None
+    model.close()
+    assert copy.is_closed
+
+
 # --------------------------------------------------------------------------- 2. static guard
 
 SCAN_ROOTS = ("model", "controller", "view", "utils")
@@ -231,7 +477,28 @@ SERIALIZER_ROOTS = ("model/tools", "controller")
 
 # Graft sinks: method name -> (positional index, keyword) of the SOURCE document.
 SINKS = {"insert_pdf": (0, "docsrc"), "insert_file": (0, "infile"), "copy_pages": (0, "src")}
-SERIALIZERS = {"tobytes", "save", "serialize_in_memory", "serialize_doc", "serialize_document_bytes"}
+SERIALIZERS = {
+    "tobytes",
+    "save",
+    "serialize_in_memory",
+    "serialize_doc",
+    "serialize_document_bytes",
+    "_document_bytes",
+}
+# Readers whose serializers may decrypt (encryption NONE): an authenticated encrypted
+# live handle serialized with NONE keeps its trailer and objects but loses its crypt
+# state, so its next KEEP save writes undecryptable streams (1b probe, 1.27.1).
+DECRYPT_ROOTS = ("model/pdf_optimizer.py", "model/tools", "controller")
+# Serializer name -> positional index of the document argument (None: the receiver).
+DECRYPT_DOC_ARG: dict[str, int | None] = {
+    "tobytes": None,
+    "save": None,
+    "serialize_in_memory": 0,
+    "serialize_doc": 0,
+    "serialize_document_bytes": 0,
+    "_document_bytes": 1,  # always NONE (pdf_optimizer)
+}
+ALWAYS_DECRYPTING = {"_document_bytes"}
 
 # (file, function qualname, source expression) -> why a non-isolated source is safe.
 EXEMPT_GRAFTS: dict[tuple[str, str, str], str] = {
@@ -246,9 +513,6 @@ EXEMPT_GRAFTS: dict[tuple[str, str, str], str] = {
     ),
     ("model/pdf_model.py", "PDFModel.insert_pages_from_file", "source_doc"): (
         "foreign file opened here by _guard_foreign_doc and closed after the graft"
-    ),
-    ("model/pdf_model.py", "PDFModel.compose_merged_document_with_origins", "current_doc"): (
-        "private clone (_open_numbering_clone or fitz.open of a snapshot), closed after"
     ),
     ("model/pdf_model.py", "PDFModel.compose_merged_document_with_origins", "file_doc"): (
         "foreign file opened here by _guard_foreign_doc and closed after the graft"
@@ -338,6 +602,11 @@ def _source_arg(call: ast.Call, index: int, keyword: str) -> ast.expr | None:
     return _kw(call, keyword)
 
 
+# The isolated-copy chokepoints: ``doc_bytes.isolated_copy`` (a fresh copy) and
+# ``PDFModel.cached_isolated_copy`` (the active handle's copy for its current revision).
+ISOLATED_COPY_CALLS = {"isolated_copy", "cached_isolated_copy"}
+
+
 def _bound_by_isolated_copy(scan: _Scan, call: ast.Call, name: str) -> bool:
     """``call`` sits in the body of a ``with isolated_copy(...) as name`` of its own function."""
     node: ast.AST = call
@@ -350,7 +619,7 @@ def _bound_by_isolated_copy(scan: _Scan, call: ast.Call, name: str) -> bool:
                 expr = item.context_expr
                 if (
                     isinstance(expr, ast.Call)
-                    and _call_name(expr) == "isolated_copy"
+                    and _call_name(expr) in ISOLATED_COPY_CALLS
                     and isinstance(item.optional_vars, ast.Name)
                     and item.optional_vars.id == name
                 ):
@@ -403,10 +672,15 @@ def test_every_full_graft_reads_an_isolated_copy() -> None:
     assert not stale, f"EXEMPT_GRAFTS entries that match no site: {stale}"
 
 
+def _root_files(root: str) -> list[Path]:
+    path = REPO_ROOT / root
+    return [path] if path.is_file() else sorted(path.rglob("*.py"))
+
+
 def _serializer_sites() -> list[tuple[str, str, str, int]]:
     sites = []
     for root in SERIALIZER_ROOTS:
-        for path in sorted((REPO_ROOT / root).rglob("*.py")):
+        for path in _root_files(root):
             scan = _scan(path)
             for qualname, call in scan.calls:
                 name = _call_name(call)
@@ -431,3 +705,70 @@ def test_no_serializer_in_tools_or_controller_rewrites_the_trailer_id() -> None:
     stale = sorted(set(EXEMPT_SERIALIZERS) - {(f, q, t) for f, q, t, _l in sites})
     assert not offenders, "serializers without a truthy no_new_id:\n" + "\n".join(offenders)
     assert not stale, f"EXEMPT_SERIALIZERS entries that match no site: {stale}"
+
+
+# (file, function qualname, document expression) -> why a decrypting serialization is safe.
+EXEMPT_DECRYPTING: dict[tuple[str, str, str], str] = {
+    ("model/pdf_optimizer.py", "_document_bytes", "doc"): (
+        "forwarding sink: every _document_bytes call site is checked by this guard instead"
+    ),
+    ("model/pdf_optimizer.py", "apply_optimize_options", "working_doc"): (
+        "working_doc is the optimizer's private working document (_open_optimize_snapshot), never a live handle"
+    ),
+    ("model/pdf_optimizer.py", "capture_optimize_source", "captured_doc"): (
+        "captured_doc is the prepared private clone (or the clone itself) built from the isolated bytes"
+    ),
+}
+
+
+def _decrypting_sites() -> list[tuple[str, str, str, int, bool]]:
+    """``(file, qualname, document text, line, isolated)`` of every decrypting serialization."""
+    sites = []
+    for root in DECRYPT_ROOTS:
+        for path in _root_files(root):
+            scan = _scan(path)
+            for qualname, call in scan.calls:
+                name = _call_name(call) or ""
+                if name not in DECRYPT_DOC_ARG:
+                    continue
+                encryption = _kw(call, "encryption")
+                decrypts = name in ALWAYS_DECRYPTING or (
+                    isinstance(encryption, ast.Attribute) and encryption.attr == "PDF_ENCRYPT_NONE"
+                )
+                if not decrypts:
+                    continue
+                index = DECRYPT_DOC_ARG[name]
+                if index is None:
+                    if not isinstance(call.func, ast.Attribute):
+                        continue
+                    target: ast.expr | None = call.func.value
+                else:
+                    target = call.args[index] if len(call.args) > index else None
+                if target is None:
+                    continue
+                text = ast.unparse(target)
+                isolated = isinstance(target, ast.Name) and _bound_by_isolated_copy(scan, call, target.id)
+                sites.append((_rel(path), qualname, text, call.lineno, isolated))
+    return sites
+
+
+def test_guard_sees_the_decrypting_readers() -> None:
+    """Not vacuous: the optimizer's decrypting serializations are found (isolated or not)."""
+    found = {q for f, q, _t, _l, _i in _decrypting_sites() if f == "model/pdf_optimizer.py"}
+    assert {"_document_bytes", "capture_optimize_source"} <= found, found
+
+
+def test_no_decrypting_serializer_reads_a_live_handle() -> None:
+    offenders = []
+    seen_exempt = set()
+    for file, qualname, text, line, isolated in _decrypting_sites():
+        if isolated:
+            continue
+        key = (file, qualname, text)
+        if key in EXEMPT_DECRYPTING:
+            seen_exempt.add(key)
+            continue
+        offenders.append(f"{file}:{line} {qualname}: decrypts {text!r}, not a with isolated_copy(...) handle")
+    stale = sorted(set(EXEMPT_DECRYPTING) - seen_exempt)
+    assert not offenders, "decrypting serializations of a non-isolated document:\n" + "\n".join(offenders)
+    assert not stale, f"EXEMPT_DECRYPTING entries that match no site: {stale}"

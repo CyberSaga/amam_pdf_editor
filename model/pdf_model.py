@@ -934,7 +934,9 @@ class PDFModel:
         """Drop the per-handle answer stores once no handle is live (D1, D12): the table cache and
         failures, and the scan failures (the scan cache itself is bounded by its record cap)."""
         table_objects.retire_dead_handles(self)
-        content_scan.retire_failed_sets(self.live_handle_generations())
+        live = self.live_handle_generations()
+        content_scan.retire_failed_sets(live)
+        self._retire_reader_copy(live)
 
     def live_handle_generations(self) -> frozenset[int]:
         """Generations of every handle this model still holds (all tabs); others are retired."""
@@ -1369,6 +1371,41 @@ class PDFModel:
             if session.doc is doc:
                 return session.password
         return getattr(self, "_legacy_password", None)
+
+    def _reader_copies(self) -> doc_bytes.IsolatedCopyCache:
+        cache = getattr(self, "_reader_copy_cache", None)
+        if cache is None:
+            cache = self._reader_copy_cache = doc_bytes.IsolatedCopyCache()
+        return cache
+
+    @contextmanager
+    def cached_isolated_copy(self) -> Iterator[fitz.Document]:
+        """``doc_bytes.isolated_copy`` of the ACTIVE handle, reused while it reads the same (B7 drafts 1b).
+
+        For readers that run once per page (the overlay render, the overlay print):
+        one whole-document serialization per document revision instead of one per
+        page.  The key is the handle (identity and ``handle_generation``), its
+        ``content_revision`` and the write gate's admission count, which moves on
+        every gated write, including the ones that bump no revision (annotation
+        tools; the controller records their command afterwards).  The copy is
+        closed when the key changes, when its handle is retired
+        (``_retire_dead_handle_results``) and on :meth:`close`; it never touches disk.
+        """
+        doc = self.doc
+        if doc is None:
+            raise RuntimeError("沒有開啟的 PDF 文件")
+        gate = getattr(self, "write_gate", None)
+        key = (id(doc), self.handle_generation, self.content_revision, getattr(gate, "admissions", 0))
+        with self._reader_copies().borrow(doc, self.password_for_handle(doc), key) as copy:
+            yield copy
+
+    def _retire_reader_copy(self, live_generations: frozenset[int] | None = None) -> None:
+        """Close the cached reader copy when its handle is gone (``None``: unconditionally)."""
+        cache = getattr(self, "_reader_copy_cache", None)
+        if cache is None or cache.key is None:
+            return
+        if live_generations is None or cache.key[1] not in live_generations:
+            cache.clear()
 
     def get_tiered_commit_engine(self) -> TieredCommitEngine:
         """Return the engine owned by the active document session.
@@ -2416,6 +2453,7 @@ class PDFModel:
     def close(self):
         logger.debug("關閉PDF並清理臨時目錄")
         self.close_all_sessions()
+        self._retire_reader_copy()
         self._legacy_doc = None
         self._legacy_tiered_commit_engine = None
         self._legacy_original_path = None
@@ -3116,8 +3154,9 @@ class PDFModel:
         in as the live (unbaked) document and moves the watermark list with
         ``replace_active_document_from_snapshot(page_origins=...)`` instead.
 
-        S17-ENC-MERGE: an ENCRYPTED current document is read through an authenticated
-        numbering clone (its ``encryption=KEEP`` snapshot reopens LOCKED, and
+        S17-ENC-MERGE: the current document (any) is read through
+        ``doc_bytes.isolated_copy``, an authenticated numbering clone (an encrypted
+        document's ``encryption=KEEP`` snapshot reopens LOCKED, and
         ``insert_pdf`` from a locked handle raises "document closed or encrypted").
         The output container is a fresh plaintext document, unless ``keep_encryption``
         asks for the current document's encryption: the container is then an emptied
@@ -3131,9 +3170,6 @@ class PDFModel:
         encrypted = self._doc_is_encrypted(self.doc)
         keep = bool(keep_encryption) and encrypted
         merged = self._open_emptied_encrypted_container() if keep else fitz.open()
-        # A plain current document is reopened from its snapshot as before; an
-        # encrypted one is cloned (authenticated) at its entry below.
-        current_snapshot = None if encrypted else self._capture_doc_snapshot()
         # F16-NAV-3: insert_pdf alone drops every source's outline, page labels,
         # named destinations and its LINK_NAMED links; the graft carries them.
         graft = NavigationGraft(merged)
@@ -3142,14 +3178,12 @@ class PDFModel:
             for source in ordered_sources or []:
                 source_kind = (source or {}).get("source_kind")
                 if source_kind == "current":
-                    if current_snapshot is None:
-                        current_doc = self._open_numbering_clone(self.doc)
-                    else:
-                        current_doc = fitz.open("pdf", current_snapshot)
-                    try:
+                    # A private, authenticated copy (D15): the graft strips its
+                    # source's widget /P, and the undo snapshot this used to read
+                    # (``_capture_doc_snapshot``) rewrote the live trailer /ID.
+                    live = self.doc
+                    with doc_bytes.isolated_copy(live, self.password_for_handle(live)) as current_doc:
                         targets = graft.copy_pages(current_doc)
-                    finally:
-                        current_doc.close()
                     origins.extend(range(1, len(targets) + 1))
                     continue
 

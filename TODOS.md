@@ -1220,15 +1220,19 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   overlay print input have widgets with no `/P` (the live document is no longer affected). Pinned as absent in
   `test_live_handle_isolation.py::_assert_grafted_widget`; restoring it (set each grafted annotation's `/P` to its
   new page) changes exported file content, so it waits for the owner.
-- [ ] **Readers still rewrite the live trailer `/ID` (B7 drafts 1b, found by review r1 of 1a, 2026-12-01).** Measured:
+- [x] **Readers still rewrite the live trailer `/ID` (B7 drafts 1b, found by review r1 of 1a, 2026-12-01).** Measured:
   `compose_merged_document` with a "current" source (`_capture_doc_snapshot`, plain), `build_pdf_audit_report` (plain +
   AES), `capture_optimize_source` and `save_optimized_copy` (AES) change the second `/ID` string of the live handle
-  (objects and dirty flag unchanged). Fix as a class: extend `test_live_handle_isolation.py`'s purity matrix to every
-  reader in `write_gate.NOT_A_WRITE_ENTRY` and the `capture_*` readers, then pass `no_new_id=1`.
-- [ ] **Watermarked pages pay a full-document serialization per overlay render / thumbnail (B7 drafts 1a cost, owner U).**
+  (objects and dirty flag unchanged). **Fixed 2026-12-02 (B7 drafts 1b, flag off):** merge "current" grafts from
+  `doc_bytes.isolated_copy`; the optimizer's size / working-doc / audit / capture reads decrypt a private copy
+  (`pdf_optimizer._isolated_plain_bytes`), never the live handle. Purity matrix READERS (13 readers x plain + repaired
+  AES) and an AST guard on decrypting serializers in `test_live_handle_isolation.py`; red 18 on 6c21e7e8, green 55.
+- [x] **Watermarked pages pay a full-document serialization per overlay render / thumbnail (B7 drafts 1a cost, owner U).**
   `isolated_copy` runs per page: review r1 measured 0.8 -> 43.6 ms per page on a 36 MB / 300-page file (thumbnail fill
-  ~0.2 s -> ~13 s on the GUI thread), ~90 ms per page on the 46 MB fixture. Fix: cache the copy per published revision
-  (B7 step 3, D15 "owned frozen revision bytes"), or the owner accepts the cost.
+  ~0.2 s -> ~13 s on the GUI thread), ~90 ms per page on the 46 MB fixture. **Fixed 2026-12-02 (B7 drafts 1b):**
+  `PDFModel.cached_isolated_copy` keeps one in-memory copy per (handle id, handle generation, content_revision,
+  write-gate admissions), shared by overlay renders and the overlay print; closed on key change, handle retirement and
+  `close`. 5 watermarked renders on the 46 MB fixture: 546 ms / 5 serializations -> 195 ms / 1.
 
 ## 2026-10-06 True-text UI part 5 round 4 -- found, not fixed
 

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import fitz
 
-from model.doc_bytes import isolated_copy
 from model.text_commit.inspect import StreamStorage, restore_stream_storage
 from model.write_gate import install_tools as _install_write_gate_on_tools
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
@@ -273,12 +272,12 @@ class ToolManager:
                 return page.get_pixmap(matrix=matrix, annots=annots)
             return page.get_pixmap(matrix=matrix, annots=annots, colorspace=colorspace)
 
-        live = self._model.doc
         tmp_doc = fitz.open()
         try:
             # A full insert_pdf strips the SOURCE's widget /P and dirties it (D15):
-            # graft from a private copy, never from the live handle.
-            with isolated_copy(live, self._model.password_for_handle(live)) as source:
+            # graft from a private copy, never from the live handle.  The copy is
+            # shared by every page render of this document revision (1b).
+            with self._model.cached_isolated_copy() as source:
                 tmp_doc.insert_pdf(source, from_page=page_num - 1, to_page=page_num - 1)
             tmp_page = tmp_doc[0]
             for ext in self._extensions:
@@ -312,10 +311,9 @@ class ToolManager:
             self._model.write_pruned_live_copy(dest, garbage=garbage)
             return
 
-        live = self._model.doc
         tmp_doc = fitz.open()
         try:
-            with isolated_copy(live, self._model.password_for_handle(live)) as source:
+            with self._model.cached_isolated_copy() as source:
                 tmp_doc.insert_pdf(source)  # never the live handle (D15)
             for page_idx in range(page_count):
                 page_num = page_idx + 1

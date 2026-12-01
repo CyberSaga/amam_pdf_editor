@@ -57,6 +57,9 @@ class DocumentWriteGate:
         # PDFModel method calling its pdf_object_ops free function, open_pdf calling the watermark open hook) is
         # admitted with the enclosing call's lease, so the holder's own nested writes pass and nobody else's do.
         self._admitted: list[Lease | None] = []
+        # Bumped when a gated write starts and when it ends: a cache of what the document reads like (the
+        # render copy, PDFModel.cached_isolated_copy) keys on it, so a write that moves no revision still retires it.
+        self.admissions = 0
 
     @property
     def active(self) -> bool:
@@ -205,9 +208,11 @@ def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -
     if lease is not None and lease.pinned and name in SESSION_CHANGING:
         raise WriteGateBusy(f"a {lease.kind} transaction is pinned to its session")
     gate._admitted.append(lease)
+    gate.admissions += 1
     try:
         return call()
     finally:
+        gate.admissions += 1
         gate._admitted.pop()
 
 
