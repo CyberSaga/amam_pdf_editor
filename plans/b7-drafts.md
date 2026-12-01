@@ -27,6 +27,7 @@
   - P1 (fixed probe): pdf_load_object keeps indirect refs unresolved (page 2 /Contents -> 9 0 R, an array holding 8); a hex-escaped /Obj#53tm container parses like /ObjStm. Parsed-graph counting sees aliases and compressed objects.
   - P2: a repaired AES-256 handle serialises twice with encryption KEEP, garbage 0, no_new_id, and the result still authenticates.
   - P3 (fixed probe, /P set on the widget): default insert_pdf from a live handle strips widget /P and dirties the source; annots/links/widgets=False leaves every xref and the trailer unchanged and the source clean. So content-only grafts may read the live handle; full grafts must go through the chokepoint.
+  - P5 (12-01): tobytes(garbage 0, encryption KEEP) leaves the live handle's objects and trailer unchanged when no_new_id=1, on plain and AES-256, clean and repaired handles; with no_new_id=0 the trailer /ID changes. The clone keeps widget /P and authenticates. So the chokepoint is one pure in-memory copy (no_new_id=1) for every handle kind.
   - P4: pdf_write_snapshot on a path-opened draft starts with the base file (784 -> 1040 bytes): standalone.
 
 ## Running log
