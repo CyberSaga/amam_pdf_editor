@@ -13,7 +13,8 @@ Every full graft from a live handle therefore reads ``doc_bytes.isolated_copy``.
 2. Static guard: every full ``insert_pdf`` (and ``NavigationGraft.copy_pages``,
    which forwards its source to one) reads a ``with isolated_copy(...) as SRC``
    handle or is listed in :data:`EXEMPT_GRAFTS`; no serializer in
-   ``model/tools/`` or ``controller/`` omits ``no_new_id``.
+   ``model/tools/``, ``controller/`` or ``model/pdf_model.py`` omits ``no_new_id``
+   and no decrypting one reads a live handle (reviewed exemptions aside).
 
 Pure model tests (no Qt).  ``isolated_copy`` is deliberately not imported at
 module level: on a tree without it these tests fail on the outcome, not on import.
@@ -34,6 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from model.edit_commands import EditCommand  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
 from model.tools.base import ToolExtension  # noqa: E402
 
@@ -316,36 +318,110 @@ def _pruned_copy(model: PDFModel, tmp_path: Path) -> None:
     assert dest.stat().st_size > 0
 
 
-# Every whole-document reader of the live handle: write_gate.NOT_A_WRITE_ENTRY's readers
-# (export / print / render are the 1a tests above) and the capture_* readers.  Not here:
-# save_external_document (a caller-owned document), build_preview_insert_css (no document),
-# save_optimized_copy_from_snapshot (reads a snapshot; save_optimized_copy covers its capture),
-# commit_vector_plan / write_transaction / OCR (writers under their own lease).
+# Reader entry points, keyed by their PDFModel name: the inventory (write_gate.NOT_A_WRITE_ENTRY
+# and every PDFModel.capture_* method) is READERS | EXEMPT_READERS exactly
+# (test_reader_matrix_covers_the_reader_inventory).
 READERS = {
-    "merge_current": _merge_current,
-    "audit_report": _audit,
+    "compose_merged_document": _merge_current,
+    "build_pdf_audit_report": _audit,
     "capture_optimize_source": _capture_optimize_source,
     "save_optimized_copy": _save_optimized_copy,
-    "optimize_size": _optimize_size,
-    "optimize_working_doc": _optimize_working_doc,
-    "worker_snapshot": _worker_snapshot,
-    "session_transfer": _session_transfer,
-    "print_snapshot_bytes": _print_snapshot_bytes,
-    "page_state": _page_state,
-    "hit_test": _hit_test,
-    "refresh_indexes": _refresh_indexes,
-    "pruned_copy": _pruned_copy,
+    "capture_worker_snapshot_bytes": _worker_snapshot,
+    "capture_session_transfer_bytes": _session_transfer,
+    "capture_print_snapshot_bytes": _print_snapshot_bytes,
+    "capture_page_state": _page_state,
+    "get_object_info_at_point": _hit_test,
+    "refresh_structural_indexes": _refresh_indexes,
+    "write_pruned_live_copy": _pruned_copy,
+}
+# Live-handle reads below the entry points, driven too (keyed by their pdf_optimizer name).
+HELPER_READERS = {
+    "current_document_size_bytes": _optimize_size,
+    "build_working_doc_for_optimized_copy": _optimize_working_doc,
 }
 
 
-@pytest.mark.parametrize("reader", sorted(READERS))
+# Inventory entries the purity matrix does not drive here, with the reason.
+EXEMPT_READERS: dict[str, str] = {
+    "export_pages": "1a: test_export_pages_leaves_the_live_handle_unchanged",
+    "compose_merged_document_with_origins": "compose_merged_document delegates to it (READERS)",
+    "save_external_document": "saves a document the caller owns, not the live handle",
+    "build_preview_insert_css": "pure string builder, reads no document",
+    "save_optimized_copy_from_snapshot": "reads a snapshot; save_optimized_copy (READERS) covers its capture",
+    "commit_vector_plan": "a writer under its own lease (write_transaction)",
+    "write_transaction": "a writer: takes its own lease",
+    "submit_ocr_page": "queues an OCR result; the write is drain_pending_ocr's",
+    "drain_pending_ocr": "a writer: takes its own lease for each OCR write",
+    "doc": "the live-handle accessor property, not a reader entry point",
+}
+
+
+def _reader_inventory() -> set[str]:
+    """``write_gate.NOT_A_WRITE_ENTRY`` and every ``PDFModel.capture_*`` method (D15 readers)."""
+    from model import write_gate  # noqa: PLC0415
+
+    captures = {name for name in dir(PDFModel) if name.startswith("capture_")}
+    return set(write_gate.NOT_A_WRITE_ENTRY) | captures
+
+
+def test_reader_matrix_covers_the_reader_inventory() -> None:
+    """D15 class check: every reader entry point is in READERS or EXEMPT_READERS, and
+    neither lists a name the inventory no longer has (stale entries fail)."""
+    inventory = _reader_inventory()
+    listed = set(READERS) | set(EXEMPT_READERS)
+    assert not set(READERS) & set(EXEMPT_READERS), "a reader is both driven and exempt"
+    assert not inventory - listed, f"reader entry points with no purity test or exemption: {sorted(inventory - listed)}"
+    assert not listed - inventory, f"READERS/EXEMPT_READERS entries not in the inventory: {sorted(listed - inventory)}"
+    from model import pdf_optimizer  # noqa: PLC0415
+
+    stale = sorted(name for name in HELPER_READERS if not callable(getattr(pdf_optimizer, name, None)))
+    assert not stale, f"HELPER_READERS entries that are no pdf_optimizer function: {stale}"
+
+
+@pytest.mark.parametrize("reader", sorted(READERS | HELPER_READERS))
 def test_reader_leaves_the_live_handle_unchanged(model: PDFModel, tmp_path: Path, reader: str) -> None:
     live = model.doc
     before = _live_state(live)
-    READERS[reader](model, tmp_path)
+    (READERS | HELPER_READERS)[reader](model, tmp_path)
     assert model.doc is live
     assert _live_state(live) == before
     _assert_keep_save_still_reads(live, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("capture", "secure"),
+    [
+        ("capture_worker_snapshot_bytes", False),
+        ("capture_print_snapshot_bytes", False),
+        ("capture_print_snapshot_bytes", True),
+    ],
+)
+def test_decrypted_snapshot_serializes_the_live_handle_only_as_a_copy(
+    model: PDFModel, monkeypatch: pytest.MonkeyPatch, capture: str, secure: bool
+) -> None:
+    """Review r1 S3: the worker / print bytes decrypt an isolated copy, on every branch
+    (the plain ``garbage < 2`` branch serialized the live handle with ``encryption=NONE``)."""
+    from model import doc_bytes  # noqa: PLC0415
+
+    live = model.doc
+    seen: list[dict[str, object]] = []
+    for name in ("serialize_doc", "serialize_in_memory"):
+        original = getattr(doc_bytes, name)
+
+        def recording(doc: fitz.Document, *args: object, _original=original, **kwargs: object) -> bytes:
+            if doc is live:
+                seen.append(dict(kwargs))
+            return _original(doc, *args, **kwargs)
+
+        monkeypatch.setattr(doc_bytes, name, recording)
+    model.secure_save_required = secure
+    data = getattr(model, capture)()
+    assert seen, "the capture must read the live handle once (through its copy)"
+    for kwargs in seen:
+        assert kwargs.get("encryption") == fitz.PDF_ENCRYPT_KEEP, kwargs
+        assert kwargs.get("no_new_id") and kwargs.get("garbage") == 0, kwargs
+    with fitz.open("pdf", data) as plain:
+        assert not plain.needs_pass and "page one" in plain[0].get_text()
 
 
 # --------------------------------------------------------------------------- 1b. render copy cache
@@ -424,17 +500,80 @@ def test_a_tool_write_between_renders_reaches_the_next_render(
     assert len(serialize_calls) == 2
 
 
-def test_a_recorded_edit_between_renders_reaches_the_next_render(
+def test_a_tool_write_after_another_pages_render_reaches_that_page(
     model: PDFModel, serialize_calls: list[int]
 ) -> None:
+    """The copy cached by a page-2 render is retired by a gated write to page 1 (admissions leg)."""
     model.tools.watermark.add_watermark(pages=[2], text="B7 DRAFT 2")
     model.get_page_pixmap(2, scale=0.5)  # caches a copy of the unedited document
+    revision = model.content_revision
     model.tools.annotation.add_rect(
         1, fitz.Rect(300, 300, 500, 500), stroke_color=(1, 0, 0, 1), fill_color=(1, 0, 0, 1), border_width=1.0
     )
-    model.edit_count += 1
+    assert model.content_revision == revision, "the test needs a write that skips content_revision"
     assert _red_pixels(model.get_page_pixmap(1, scale=0.5)) > 1000
     assert len(serialize_calls) == 2
+
+
+class _DirectDraw(EditCommand):
+    """Draws on page 1 of the live handle directly, outside the write gate, like a
+    command's own execute / undo restore does; only ``content_revision`` moves."""
+
+    def __init__(self, model: PDFModel) -> None:
+        self.model = model
+        page = model.doc[0]
+        self.page_xref = page.xref
+        self.contents = model.doc.xref_get_key(page.xref, "Contents")[1]
+
+    @property
+    def description(self) -> str:
+        return "direct draw (test)"
+
+    def draw(self) -> None:
+        self.model.doc[0].draw_rect(fitz.Rect(300, 300, 500, 500), color=(1, 0, 0), fill=(1, 0, 0))
+
+    def execute(self) -> None:
+        self.draw()
+
+    def undo(self) -> None:
+        self.model.doc.xref_set_key(self.page_xref, "Contents", self.contents)
+
+
+def _overlay_red(model: PDFModel) -> int:
+    return _red_pixels(model.get_page_pixmap(1, scale=0.5))
+
+
+@pytest.mark.parametrize("step", ["execute", "undo", "redo"])
+def test_command_step_reaches_the_next_overlay_render(model: PDFModel, step: str) -> None:
+    """The ``content_revision`` leg of the cache key: CommandManager moves only it.
+
+    Each step is checked on its own: the steps before it run with the cache
+    dropped, then one render caches the pre-step document."""
+    manager = model.command_manager
+    if step in ("undo", "redo"):
+        manager.execute(_DirectDraw(model))
+    if step == "redo":
+        assert manager.undo()
+    model._retire_reader_copy()
+    expect_red = step != "undo"
+    assert (_overlay_red(model) > 1000) is not expect_red  # caches the pre-step copy
+    admissions = model.write_gate.admissions
+    if step == "execute":
+        manager.execute(_DirectDraw(model))
+    else:
+        assert getattr(manager, step)()
+    assert model.write_gate.admissions == admissions, "the test needs a write the gate does not see"
+    assert (_overlay_red(model) > 1000) is expect_red, f"{step}: the render read a stale cached copy"
+
+
+def test_command_record_reaches_the_next_overlay_render(model: PDFModel) -> None:
+    assert _overlay_red(model) == 0
+    admissions = model.write_gate.admissions
+    command = _DirectDraw(model)
+    command.draw()  # already applied, as the controller's SnapshotCommand flow does
+    model.command_manager.record(command)
+    assert model.write_gate.admissions == admissions, "the test needs a write the gate does not see"
+    assert _overlay_red(model) > 1000, "record: the render read a stale cached copy"
 
 
 def test_cached_copy_is_closed_with_its_session(model: PDFModel) -> None:
@@ -473,7 +612,8 @@ def test_cached_copy_is_closed_with_the_model(model: PDFModel) -> None:
 
 SCAN_ROOTS = ("model", "controller", "view", "utils")
 SCAN_FILES = ("main.py",)
-SERIALIZER_ROOTS = ("model/tools", "controller")
+# model/pdf_model.py since review r1 S3 of 1b: its snapshot readers serialize the live handle too.
+SERIALIZER_ROOTS = ("model/tools", "controller", "model/pdf_model.py")
 
 # Graft sinks: method name -> (positional index, keyword) of the SOURCE document.
 SINKS = {"insert_pdf": (0, "docsrc"), "insert_file": (0, "infile"), "copy_pages": (0, "src")}
@@ -488,7 +628,7 @@ SERIALIZERS = {
 # Readers whose serializers may decrypt (encryption NONE): an authenticated encrypted
 # live handle serialized with NONE keeps its trailer and objects but loses its crypt
 # state, so its next KEEP save writes undecryptable streams (1b probe, 1.27.1).
-DECRYPT_ROOTS = ("model/pdf_optimizer.py", "model/tools", "controller")
+DECRYPT_ROOTS = ("model/pdf_optimizer.py", "model/tools", "controller", "model/pdf_model.py")
 # Serializer name -> positional index of the document argument (None: the receiver).
 DECRYPT_DOC_ARG: dict[str, int | None] = {
     "tobytes": None,
@@ -531,6 +671,49 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
         "PDFController.merge_ordered_sources_into_current",
         "self.model.serialize_document_bytes(merged_doc, in_memory=True)",
     ): "merged_doc is a new document composed by compose_merged_document_with_origins, closed after",
+    # model/pdf_model.py (review r1 S3).  Not images, not copies:
+    ("model/pdf_model.py", "PDFModel.export_pages._write_image", "pix.save(stage, output=output)"): (
+        "a fitz.Pixmap image write, not a document serialization"
+    ),
+    ("model/pdf_model.py", "PDFModel.straighten_page", "straightened.save(buf, format='PNG')"): (
+        "a PIL image write, not a document serialization"
+    ),
+    # Private documents built here:
+    (
+        "model/pdf_model.py",
+        "PDFModel._prune_encrypted_container",
+        "self.serialize_document_bytes(container, garbage=4, encryption=fitz.PDF_ENCRYPT_KEEP)",
+    ): "container is the merge's private emptied copy (doc_bytes.open_isolated_copy), closed here",
+    (
+        "model/pdf_model.py",
+        "PDFModel._save_doc_packed",
+        "packed.save(str(target), garbage=0, encryption=fitz.PDF_ENCRYPT_KEEP, use_objstms=1)",
+    ): "packed is the reopened private copy of _save_doc's first write, closed here",
+    ("model/pdf_model.py", "PDFModel._repair_doc_xref_in_memory", "doc.tobytes(garbage=1)"): (
+        "open-time repair of an unencrypted handle that is not yet a session's live handle; the repaired copy replaces it"
+    ),
+    # Forwarding and writers (a new /ID is part of the write):
+    (
+        "model/pdf_model.py",
+        "PDFModel.serialize_document_bytes",
+        "doc_bytes.serialize_doc(doc, garbage=garbage, no_new_id=no_new_id, deflate=deflate, "
+        "encryption=encryption, scratch_dir=None if temp_dir is None else temp_dir.name, "
+        "in_memory=in_memory or bool(self.secure_save_required))",
+    ): "forwarding sink: no_new_id is the caller's; every serialize_document_bytes call site is checked",
+    (
+        "model/pdf_model.py",
+        "PDFModel._save_doc",
+        "doc.save(target, garbage=garbage, incremental=incremental, encryption=fitz.PDF_ENCRYPT_KEEP)",
+    ): "the save chokepoint: a write, its new /ID is the saved file's",
+    (
+        "model/pdf_model.py",
+        "PDFModel._roundtrip_live_doc",
+        "self.serialize_document_bytes(doc, garbage=garbage, deflate=int(deflate), encryption=fitz.PDF_ENCRYPT_KEEP)",
+    ): "a writer: the serialized bytes replace the live handle (in-memory GC / repair)",
+    ("model/pdf_model.py", "PDFModel._capture_doc_snapshot", "self.serialize_document_bytes(self.doc)"): (
+        "the SnapshotCommand before/after capture around a write (no reader calls it since 1b); "
+        "its /ID rewrite of the live handle is a residual, TODOS B7 drafts 1b review r1"
+    ),
 }
 
 

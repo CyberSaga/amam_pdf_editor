@@ -1385,9 +1385,13 @@ class PDFModel:
         For readers that run once per page (the overlay render, the overlay print):
         one whole-document serialization per document revision instead of one per
         page.  The key is the handle (identity and ``handle_generation``), its
-        ``content_revision`` and the write gate's admission count, which moves on
-        every gated write, including the ones that bump no revision (annotation
-        tools; the controller records their command afterwards).  The copy is
+        ``content_revision`` (the command manager's execute / record / undo / redo
+        move it) and the write gate's admission count, which moves when a
+        ``@gated`` / ``@gated_free`` call is admitted and when it returns
+        (``write_gate._admit``; not on ``DocumentWriteGate.begin``), including calls
+        that bump no revision (annotation tools; the controller records their
+        command afterwards).  A direct write to the handle outside both is not
+        seen.  The copy is
         closed when the key changes, when its handle is retired
         (``_retire_dead_handle_results``) and on :meth:`close`; it never touches disk.
         """
@@ -3225,7 +3229,8 @@ class PDFModel:
         matches the plaintext container of an unencrypted merge; the orphaned
         objects are pruned by ``_prune_encrypted_container``.
         """
-        clone = self._open_numbering_clone(self.doc)
+        live = self.doc
+        clone = doc_bytes.open_isolated_copy(live, self.password_for_handle(live))
         try:
             if len(clone):
                 clone.delete_pages(0, len(clone) - 1)
@@ -3255,7 +3260,10 @@ class PDFModel:
         """
         data = self.serialize_document_bytes(container, garbage=4, encryption=fitz.PDF_ENCRYPT_KEEP)
         container.close()
-        return self._open_authenticated(data, "合併後的加密文件重新驗證密碼失敗")
+        live = self.doc
+        return self._open_authenticated(
+            data, self.password_for_handle(live), "合併後的加密文件重新驗證密碼失敗"
+        )
 
     def open_merge_source(self, path: str, password: str | None = None) -> dict:
         src_path = Path(path).resolve()
@@ -5278,58 +5286,42 @@ class PDFModel:
         the save itself reports success and needs_pass/is_encrypted look
         normal. Since worker/print snapshots are captured on every render --
         long before any save -- this would silently poison the *next* save.
-        Route the decrypt through a throwaway clone opened from an
-        ``encryption=KEEP`` snapshot instead, so rendering/printing can never
-        touch the live handle's crypt state. Skipped for unencrypted docs with
-        ``garbage < 2``: cloning there is pure overhead.
+        The decrypt therefore runs on ``doc_bytes.isolated_copy`` (D15: an in-memory
+        ``garbage=0`` / ``no_new_id=1`` / ``encryption=KEEP`` copy, same xref numbering,
+        authenticated with the owning session's password), on EVERY branch: a plain
+        document too (B7 drafts 1b review r1 S3; the secure print's ``garbage`` prune
+        used to run on the plain live handle), so the live handle only ever sees that
+        pure serialization.  ``garbage >= 2`` renumbers, which on the live handle would
+        strand every page-snapshot undo/redo and every listed xref (DS-1).
 
-        ``garbage >= 2`` (the secure-session print prune) ALWAYS runs on the
-        clone: serializing the LIVE handle with it renumbers the document in
-        place, which strands every page-snapshot undo/redo and every xref the
-        UI listed (DS-1).  The live handle only ever sees ``garbage=0``.
-
-        The decrypted bytes of an encrypted clone never touch disk: ``model.doc_bytes``
-        writes them into an in-memory MuPDF buffer (H10-2 Part B).
+        The decrypted bytes of an encrypted document never touch disk: ``model.doc_bytes``
+        writes them into an in-memory MuPDF buffer (H10-2 Part B).  Output: the same bytes as before (the
+        copy keeps the numbering and the ``/ID``); cost: one extra in-memory
+        serialization per capture on a plain document (the controller caches the
+        worker bytes per render revision).
         """
         doc: fitz.Document = self.doc
-        if garbage < 2 and not self._doc_is_encrypted(doc):
-            return self.serialize_document_bytes(
-                doc, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
-            )
-        clone = self._open_numbering_clone(doc)
-        try:
+        with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             return self.serialize_document_bytes(
                 clone, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
             )
-        finally:
-            clone.close()
 
-    def _open_numbering_clone(self, doc: fitz.Document) -> fitz.Document:
-        """Throwaway, authenticated clone of ``doc`` with IDENTICAL xref numbering.
-
-        The clone is built from a ``garbage=0`` / ``encryption=KEEP`` serialization of
-        the live handle (numbering-preserving, crypt-state safe), so any
-        renumbering or pruning serialization can run on the clone instead of the
-        live document.  The caller closes it.
-        """
-        return self._open_authenticated(
-            self._encryption_keeping_bytes(doc), "worker/print 快照重新驗證密碼失敗"
-        )
-
-    def _open_authenticated(self, data: bytes, failure_message: str) -> fitz.Document:
+    def _open_authenticated(
+        self, data: bytes, password: str | None, failure_message: str
+    ) -> fitz.Document:
         """Open ``data`` (an ``encryption=KEEP`` serialization) and unlock it with the session password.
 
         ``needs_pass`` is read exactly once, on the handle ``fitz.open`` just
         returned and before ``authenticate`` (R9 M9-1: on an authenticated handle
         the read clobbers its crypt key).  An unencrypted ``data``, and an
         owner-password-only one that opens without a prompt, need no password.
-        Raises ``RuntimeError(failure_message)`` and closes the handle when the
-        session has no password or it is rejected.
+        Raises ``RuntimeError(failure_message)`` and closes the handle when
+        ``password`` is None or rejected.  Not a live-handle copy (that is
+        ``doc_bytes.isolated_copy``): the merge container's own re-open.
         """
         fresh = fitz.open("pdf", data)
         try:
             if fresh.needs_pass:
-                password = self.password
                 if password is None or fresh.authenticate(password) == 0:
                     raise RuntimeError(failure_message)
         except BaseException:
@@ -5356,11 +5348,8 @@ class PDFModel:
                 str(dest), garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP
             )
             return
-        clone = self._open_numbering_clone(doc)
-        try:
+        with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             self._save_doc(clone, str(dest), garbage=garbage)
-        finally:
-            clone.close()
 
     @staticmethod
     def preset_optimize_options(preset: str) -> PdfOptimizeOptions:

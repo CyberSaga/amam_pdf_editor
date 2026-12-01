@@ -1232,7 +1232,24 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   ~0.2 s -> ~13 s on the GUI thread), ~90 ms per page on the 46 MB fixture. **Fixed 2026-12-02 (B7 drafts 1b):**
   `PDFModel.cached_isolated_copy` keeps one in-memory copy per (handle id, handle generation, content_revision,
   write-gate admissions), shared by overlay renders and the overlay print; closed on key change, handle retirement and
-  `close`. 5 watermarked renders on the 46 MB fixture: 546 ms / 5 serializations -> 195 ms / 1.
+  `close`. 5 watermarked renders on the 46 MB fixture through the synchronous `render_page_pixmap` route
+  (`PDFModel.get_page_pixmap`): 546 ms / 5 serializations -> 195 ms / 1. The main view's watermarked pages do NOT take
+  that route: they render in the render process from `capture_worker_snapshot_bytes` -> `_decrypted_snapshot_bytes`
+  (the controller caches those bytes per render revision). Since 1b review r1 (S3) that capture decrypts an
+  `isolated_copy` on every branch: 59 -> ~128 ms per capture on the 46 MB plain fixture, once per render revision
+  (`tmp/b7_1b_r1_worker_timing.py`, untracked; output identical but for free-entry generation numbers).
+- [ ] **Write-path snapshots still rewrite the live trailer `/ID` (B7 drafts 1b review r1, 2026-12-02).**
+  `_capture_doc_snapshot` (SnapshotCommand before/after around a write) and `_roundtrip_live_doc` serialize the live
+  handle without `no_new_id`; reviewed exemptions in `test_live_handle_isolation.py::EXEMPT_SERIALIZERS`. A "before"
+  capture of a write that is then refused leaves the live `/ID` changed with nothing written. Switching to
+  `no_new_id=1` changes the undo snapshot bytes (dedup, size accounting): a design item for step 3 (owned frozen
+  revision bytes), not done in 1b.
+- [ ] **The decrypting-serializer guard misses an implicit `encryption=NONE` (B7 drafts 1b review r1, 2026-12-02).**
+  `tobytes` / `save` default to `encryption=NONE`; `test_live_handle_isolation.py::_decrypting_sites` only counts an
+  explicit `PDF_ENCRYPT_NONE` keyword, so `self.doc.tobytes(garbage=0, no_new_id=1)` would pass both guards and
+  decrypt the live handle. Measured 12-02: no live-handle offender in the decrypt roots today (10 implicit sites, all
+  images, pikepdf, private working copies or the unencrypted open-time repair). Fix: count a missing `encryption`
+  keyword on `.tobytes` / `.save` as decrypting, with the image and pikepdf saves as reviewed exemptions.
 
 ## 2026-10-06 True-text UI part 5 round 4 -- found, not fixed
 

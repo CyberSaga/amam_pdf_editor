@@ -1665,7 +1665,6 @@ def test_needs_pass_is_only_read_where_the_handle_is_known_unauthenticated() -> 
         ("model/pdf_model.py", "open_pdf"),
         # F11-OPEN-1: read once on the fresh ``fitz.open(stream=...)`` handle, before authenticate.
         ("model/pdf_model.py", "import_session_transfer"),
-        ("model/pdf_model.py", "_open_numbering_clone"),
         # S17-ENC-MERGE: the one place a KEEP serialization is reopened and unlocked (fresh handle, read before authenticate).
         ("model/pdf_model.py", "_open_authenticated"),
         # B7 drafts 1a (D15): read once on the fresh in-memory copy, before authenticate
