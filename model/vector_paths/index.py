@@ -218,7 +218,8 @@ def select_counting_skipped(
     """(mask, skipped): one geometry pass over all rows, split by EDITABLE.
 
     skipped = countable rows the geometry reaches (a click: 1 when nothing editable is hit but a countable row is);
-    see _countable.  The mask equals select(...) exactly."""
+    see _countable.  The mask equals select(...) except for a click that a countable row stops (D9 deadline, D11
+    unresolved clipped dot): the walk here reaches countable rows, select() never does, so here it picks nothing."""
     mask, skipped, _reason = select_with_reason(index, rect, tolerance, mode, ink=ink)
     return mask, skipped
 

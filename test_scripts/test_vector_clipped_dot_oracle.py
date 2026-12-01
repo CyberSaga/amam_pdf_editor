@@ -15,7 +15,7 @@ import pytest
 
 from model.pdf_content_ops import page_user_space_matrix
 from model.vector_paths import probe
-from model.vector_paths.index import select, select_counting_skipped
+from model.vector_paths.index import select, select_counting_skipped, select_with_reason
 from model.vector_paths.scan import scan_page
 
 ZOOM = 4
@@ -92,3 +92,41 @@ def test_a_click_on_a_clipped_dot_never_picks_what_the_page_does_not_show(clip, 
     # a lone `m h` is never stored as a dot (MuPDF draws it nowhere), so the row beneath wins
     unresolved = clip != "none" and other != "lone"
     assert picked == ([] if unresolved or not visible else [max(visible)])
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
+def test_a_non_editable_clipped_dot_stops_the_production_click_but_not_select(fast):
+    """Slice review r1 should-fix 2 (pinned, D11): the production walk reaches countable rows, select() does not.
+
+    A hidden-layer (IN_OC) clipped dot above an editable fill makes the production click unresolved (nothing picked,
+    the selection kept), while select(), which walks editable rows only, picks the fill.  Neither picks ink the page
+    does not show; the difference is documented on select_counting_skipped."""
+    body = b"0.8 g 0 0 100 100 re f q 0 0 10 10 re W n /OC /x BDC 0 G 8 w 1 J 20 80 m 30 80 l 50 50 m h S EMC Q"
+    _doc, page, streams = _page(body)
+    index = scan_page(streams, page_user_space_matrix(page), accelerated=fast)
+    ink = probe.PageInk(page, streams)
+    mask, skipped, reason = select_with_reason(index, (50, 50, 50, 50), 3.0, "click", ink=ink)
+    assert (np.flatnonzero(mask).tolist(), skipped, reason) == ([], 0, "unresolved")
+    assert np.flatnonzero(select(index, (50, 50, 50, 50), 3.0, "click", ink=ink)).tolist() == [0]
+
+
+REVIEW_R1_MF1 = {  # slice review r1 MF1 inputs (refuted): the clip holds the dot and a far segment
+    "covered-unclipped-dot": [("1 0 0 RG 8 w 1 J 10 10 m 20 10 l 50 50 m h ", "S"), ("q 0 0 90 90 re ", "W n"),
+                              (" 0 G 12 w 1 J 10 20 m 20 20 l 50 50 m h ", "S")],
+    "clipped-dot-on-paper": [("q 0 0 90 90 re ", "W n"), (" 0 G 8 w 1 J 10 20 m 20 20 l 50 50 m h ", "S")],
+}
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["G", "F"])
+@pytest.mark.parametrize("case", sorted(REVIEW_R1_MF1))
+def test_a_clipped_dot_whose_segment_is_far_from_the_click_follows_the_page(case, fast):
+    """The PITFALLS rule (clip holds dot and rest of path) is necessary, not sufficient: here MuPDF draws neither
+    clipped dot, so the unclipped red dot is the visible row in the first case and nothing is in the second."""
+    rows = REVIEW_R1_MF1[case]
+    _doc, page, streams = _page(_body(rows, None))
+    index = scan_page(streams, page_user_space_matrix(page), accelerated=fast)
+    ink = probe.PageInk(page, streams)
+    visible = _visible_rows(rows, 50.0, 50.0, 3.0)
+    mask, _skipped, reason = select_with_reason(index, (50, 50, 50, 50), 3.0, "click", ink=ink)
+    expected = [0] if case == "covered-unclipped-dot" else []
+    assert (visible, np.flatnonzero(mask).tolist(), reason) == (expected, expected, None)
