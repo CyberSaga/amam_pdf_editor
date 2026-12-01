@@ -17,4 +17,4 @@ Approved by the owner: not yet（草稿 11-30，12-01 送出）
 - **點空白處：** 頁面上沒有墨跡的地方點不到東西。證據：測試。
 - **失敗：** 刪除被拒或中途失敗時檔案不變，並顯示看得懂的訊息。證據：故障注入測試。
 
-Verification review (writing slices, §3.4): not yet
+Verification review (writing slices, §3.4): done 12-01 for the click slice (plans/vector-delete-ui-verification-r1.md, 8 of 8 injected defects caught); the flag-on slice gets its own.
