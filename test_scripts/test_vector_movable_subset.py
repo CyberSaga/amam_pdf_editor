@@ -105,7 +105,7 @@ def test_the_presentation_is_none_without_a_selection_and_after_a_stale_index(tm
     model = _model(tmp_path)
     assert model.vector_selection_presentation() is None
     _all(model)
-    model.__dict__["_vector_indexes"].clear()
+    model._vector_index_cache().clear()  # the active session's cache (B7 drafts 3)
     assert model.vector_selection_presentation() is None
 
 

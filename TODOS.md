@@ -1244,6 +1244,18 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   capture of a write that is then refused leaves the live `/ID` changed with nothing written. Switching to
   `no_new_id=1` changes the undo snapshot bytes (dedup, size accounting): a design item for step 3 (owned frozen
   revision bytes), not done in 1b.
+  12-03 (B7 drafts 3): vector commits no longer capture from the live handle (private draft, `no_new_id=1`, one
+  swap); every other SnapshotCommand writer still does. Open for those writers.
+- [x] **B7 drafts 3 (D23-D26): vector commits write a private RAM draft published by one swap (2026-12-03, flag off, WSL PyMuPDF 1.27.1).**
+  `commit_delete` writes on `open_isolated_copy_with_bytes`, restores indirect `/Length` and trailer keys on the draft,
+  checks every untouched object against the published handle, prepares history privately, then
+  `PDFModel._publish_vector_draft` swaps; history carries its session owner (`HistoryOwnerMismatch`); vector index cache
+  per session under one budget. `test_vector_owner_draft.py`.
+- [ ] **Residuals of B7 drafts 3 (2026-12-03).** (a) Undo/redo snapshot bytes of a vector delete carry direct
+  `/Length` (the full writer normalises them; trailer keys are kept) - undo fidelity is step 6a. (b) After a vector
+  delete the session's handle is opened from bytes (stream-backed); save goes through the secure latch to a full
+  rewrite, as on HEAD. (c) The controller does not verify the document after undo/redo of a vector delete
+  (`verify_vector_digest` exists; wiring belongs to 6a).
 - [x] **B7 drafts 2 (D16): in-place vector stream writes admitted on the parsed object graph only. Written 2026-12-02, committed 2026-12-03, flag off; tested under WSL with PyMuPDF 1.27.1 because Smart App Control blocks the venv's `_mupdf.pyd` since 12-02 23:26; the 2 child-process test files and the clean suite are owed on Windows (plans/b7-drafts.md).**
   `commit_state.reference_counts` (byte regex over the `garbage=0` snapshot) and the dead `b"/ObjStm" in before` guard
   are removed; `digest_table(..., graph=True)` + `sole_page_streams` admit, `other_pages_reach` verifies after the write;

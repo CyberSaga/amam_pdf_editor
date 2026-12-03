@@ -620,6 +620,13 @@ class DocumentSession:
     # another user file, that one.  Kept in step by ``_sync_session_file_locks``,
     # released by ``close_session``; the app's own writes suspend them.
     file_locks: list[file_share_lock.FileShareLock] = field(default_factory=list)
+    # Scanned vector indexes of this session's pages: {page_num: (handle_generation, content_revision, index)}
+    # (``PDFModel.install_vector_index``; B7 drafts 3: one cache per session, one byte budget for the model).
+    vector_indexes: dict[int, tuple[int, tuple[int, int], Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
+        self.command_manager.owner_id = self.session_id
 
 
 class PDFModel:
@@ -1480,12 +1487,16 @@ class PDFModel:
         session = self._active_session()
         manager = session.command_manager if session else self._legacy_command_manager
         manager.write_gate = self.write_gate
+        if session is not None:
+            manager.owner_id = session.session_id
+            manager.active_owner = self.get_active_session_id
         return manager
 
     @command_manager.setter
     def command_manager(self, value: CommandManager) -> None:
         session = self._active_session()
         if session:
+            value.owner_id = session.session_id
             session.command_manager = value
         else:
             self._legacy_command_manager = value
@@ -4431,22 +4442,117 @@ class PDFModel:
         return state[3], mask, streams
 
     def commit_vector_plan(
-        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None
+        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None,
+        record: bool = False,
     ) -> Any:
-        """Apply a delete plan to the live document (GUI thread); ``None`` after a refusal recorded in
-        ``last_object_op_refusal``.  See ``model.vector_paths.commit``.
+        """Apply a delete plan (GUI thread): a private RAM draft of the published document is edited and verified,
+        then one swap publishes it (B7 drafts 3, ``model.vector_paths.commit``).  ``None`` after a refusal recorded
+        in ``last_object_op_refusal``; the published document, history and index are then exactly as they were.
 
-        Holds the write gate for the whole transaction (B7): pass the caller's own ``lease`` to keep it held
-        until the history record is published; without one the lease is taken and released here.  Raises
+        Without ``record`` the publication is history-free (owner option A's low-level operation); with it the
+        history record is prepared privately and published in the same swap (``record_vector_delete``).  Holds the
+        write gate for the whole run: pass the caller's own ``lease``, or one is taken and released here.  Raises
         ``WriteGateBusy`` before anything is read when another transaction holds the document."""
         from model.vector_paths.commit import commit_delete
 
         if lease is not None:
             if not self.write_gate.holds(lease):
                 raise WriteGateBusy("the lease is not the live one")
-            return commit_delete(self, plan, token, on_yield, lease)
-        with self.write_gate.begin("vector_delete", self.get_active_session_id()):
-            return commit_delete(self, plan, token, on_yield)
+            return commit_delete(self, plan, token, on_yield, lease, record=record)
+        with self.write_gate.begin("vector_delete", self.get_active_session_id()) as own:
+            return commit_delete(self, plan, token, on_yield, own, record=record)
+
+    def record_vector_delete(
+        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None,
+        on_published: Callable[[Any], None] | None = None,
+    ) -> Any:
+        """The controller's vector delete: document, history record and index publish in one swap (B7 drafts 3).
+        Returns the recorded ``SnapshotCommand``, or ``None`` after a refusal (nothing published).
+        ``on_published(command)`` runs after publication while queued OCR still waits (``write_transaction``)."""
+        command: list[Any] = []
+
+        def notify() -> None:
+            if on_published is not None and command:
+                on_published(command[0])
+
+        with self.write_transaction("vector_delete", on_published=notify) as lease:
+            result = self.commit_vector_plan(plan, token, on_yield=on_yield, lease=lease, record=True)
+            if result is not None and result.command is not None:
+                command.append(result.command)
+        return command[0] if command else None
+
+    def _publish_vector_draft(self, prepared: Any, lease: Any) -> None:
+        """The one publish swap of a vector draft (``model.vector_paths.commit.PreparedDraft``).
+
+        Admission first, with nothing assigned: the lease is live, the active session and handle are the ones the
+        draft was made from, the content revision and the history did not move, the selection is still the one the
+        plan was made for (raises ``VectorDraftStale``).  Then only plain assignments (handle, generation, history
+        stacks, edit count, index cache), so the swap cannot stop half-way.  Afterwards, outside the swap, the
+        replaced handle is closed and the per-handle stores retired; a failure there is logged (the successor is
+        complete and published)."""
+        from model.vector_paths.commit import VectorDraftStale
+
+        session = self._active_session()
+        if (
+            not self.write_gate.holds(lease)
+            or self.get_active_session_id() != prepared.session_id
+            or self.doc is not prepared.source
+            or self.handle_generation != prepared.generation
+            or self.content_revision != prepared.revision
+        ):
+            raise VectorDraftStale("the published document changed while the draft was prepared")
+        if self.vector_selection_page(prepared.token) != prepared.page_num:
+            raise VectorDraftStale("the selection changed while the draft was prepared")
+        history = self.command_manager
+        if prepared.history is not None:
+            try:
+                history.check_prepared(prepared.history)
+            except RuntimeError as exc:
+                raise VectorDraftStale(str(exc)) from exc
+        generation = _next_handle_generation()
+        edit_revision = next_revision()
+        history_revision = prepared.history.revision if prepared.history is not None else history.revision
+        entry = (generation, (edit_revision, history_revision), prepared.index)
+        # ---- the swap: plain assignments only
+        if session is not None:
+            session.doc = prepared.draft
+            session.handle_generation = generation
+            session.tiered_commit_engine = None
+            session.persisted_xref_length = None
+            session.edit_count = session.edit_count + 1
+            session.edit_revision = edit_revision
+            session.secure_save_required = True
+            session.vector_indexes = {prepared.page_num: entry}
+        else:
+            self._legacy_doc = prepared.draft
+            self._legacy_handle_generation = generation
+            self._legacy_tiered_commit_engine = None
+            self._legacy_persisted_xref_length = None
+            self._legacy_edit_count = self._legacy_edit_count + 1
+            self._legacy_edit_revision = edit_revision
+            self._legacy_secure_save_required = True
+            self.__dict__["_legacy_vector_indexes"] = {prepared.page_num: entry}
+        if prepared.history is not None:
+            history.install_prepared(prepared.history)
+        self.__dict__["_vector_selection"] = None
+        lease.published = True
+        # ---- after the swap: retire what read the replaced handle
+        try:
+            self.block_manager.mark_page_stale(prepared.page_num - 1)
+            resolver = getattr(self, "_source_run_resolver", None)
+            if resolver is not None and hasattr(resolver, "invalidate"):
+                resolver.invalidate(prepared.page_num - 1)
+            self._retire_replaced_handle(prepared.source, prepared.draft)
+            self._retire_dead_handle_results()
+            self._trim_vector_cache()
+        except Exception:  # noqa: BLE001 - published and complete; a stale cache entry is keyed off by generation
+            logger.exception("vector revision published; retiring the replaced handle's caches failed")
+        replaced: fitz.Document = prepared.source
+        try:
+            replaced.close()
+            self._sweep_retired_live_copies(collect=True)
+        except Exception:  # noqa: BLE001
+            logger.exception("vector revision published; closing the replaced handle failed")
 
     @contextmanager
     def write_transaction(self, kind: str, *, on_published: Callable[[], None] | None = None) -> Iterator[Any]:
@@ -4659,38 +4765,55 @@ class PDFModel:
 
     def install_vector_index(self, page_num: int, index: Any) -> None:
         """Keep the scanned index of ``page_num`` (1-based) for queries.  LRU by ``index.nbytes`` (256 MB).
-        Valid only for the handle and content revision it was installed under (H3)."""
-        cache = self.__dict__.setdefault("_vector_indexes", {})
+        Valid only for the handle and content revision it was installed under (H3).  The cache is the active
+        session's (B7 drafts 3); the byte budget spans every session (``_trim_vector_cache``)."""
         from model.vector_paths import index as vector_queries
 
+        cache = self._vector_index_cache()
         cache.pop(page_num, None)
         if hasattr(index, "paths"):
             vector_queries.warm(index)  # the first click pays no array build (50 ms gate)
         cache[page_num] = (self.handle_generation, self.content_revision, index)
         self._trim_vector_cache()
 
+    def _vector_index_cache(self) -> dict[int, tuple[int, tuple[int, int], Any]]:
+        """The active session's vector index cache (the model's own dict without a session)."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_indexes
+        return self.__dict__.setdefault("_legacy_vector_indexes", {})
+
     def _trim_vector_cache(self) -> None:
-        """Evict the oldest indexes (with their query caches and page ink) beyond the byte budget; keeps the newest."""
+        """Evict indexes (with their query caches and page ink) beyond the one byte budget of the model: other
+        sessions' first, then the active session's oldest; the active session's newest is always kept."""
         from model.vector_paths import index as vector_queries
 
-        cache = self.__dict__.setdefault("_vector_indexes", {})
+        active = self._vector_index_cache()
+        sessions = getattr(self, "_sessions_by_id", {}).values()
+        caches = [s.vector_indexes for s in sessions if s.vector_indexes is not active]
+        legacy = self.__dict__.get("_legacy_vector_indexes")
+        if legacy is not None and legacy is not active:
+            caches.append(legacy)
+        caches.append(active)
 
         def cost(entry: Any) -> int:
             return int(getattr(entry[2], "nbytes", 0)) + (vector_queries.resident_bytes(entry[2]) if hasattr(entry[2], "paths") else 0)
 
-        total = sum(cost(entry) for entry in cache.values())
-        for key in list(cache):
-            if total <= self._VECTOR_CACHE_BYTES or len(cache) <= 1:
-                break
-            total -= cost(cache[key])
-            del cache[key]
+        total = sum(cost(entry) for cache in caches for entry in cache.values())
+        for cache in caches:
+            for key in list(cache):
+                if total <= self._VECTOR_CACHE_BYTES or (cache is active and len(cache) <= 1):
+                    break
+                total -= cost(cache[key])
+                del cache[key]
 
     def vector_index(self, page_num: int) -> Any | None:
-        entry = self.__dict__.get("_vector_indexes", {}).get(page_num)
+        cache = self._vector_index_cache()
+        entry = cache.get(page_num)
         if entry is None:
             return None
         if entry[0] != self.handle_generation or entry[1] != self.content_revision:
-            self.__dict__["_vector_indexes"].pop(page_num, None)
+            cache.pop(page_num, None)
             return None
         return entry[2]
 
@@ -4740,7 +4863,7 @@ class PDFModel:
         if not probe.matches(index, ink):
             return None
         vector_queries.attach_ink(index, ink)
-        cache = self.__dict__.setdefault("_vector_indexes", {})
+        cache = self._vector_index_cache()
         if page_num in cache:
             cache[page_num] = cache.pop(page_num)  # most recently used: the trim below never evicts the page in hand
         self._trim_vector_cache()  # the display list now counts against the cache budget

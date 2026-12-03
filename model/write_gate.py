@@ -157,6 +157,7 @@ NOT_A_WRITE_ENTRY: dict[str, str] = {
     "save_optimized_copy": "writes a copy file from a snapshot",
     "save_optimized_copy_from_snapshot": "writes a copy file from a snapshot",
     "commit_vector_plan": "takes its own lease (see write_transaction)",
+    "record_vector_delete": "takes its own lease through write_transaction; writes a private draft, one publish swap",
     "write_transaction": "takes its own lease and invokes the guarded OCR drain after release",
     "submit_ocr_page": "queues the result and delegates writes to drain_pending_ocr",
     "drain_pending_ocr": "waits for an idle gate, then takes its own lease for each OCR write",

@@ -63,6 +63,7 @@ class _Counter:
         self.n = 0
         self.fail_at = fail_at
         self.fired = False
+        self.swap_at: int | None = None
         self.names: list[str] = []
 
     def install(self, mp: pytest.MonkeyPatch) -> None:
@@ -96,6 +97,13 @@ def _commit(model: PDFModel, counter: _Counter, mp: pytest.MonkeyPatch):
     plan = plan_delete(*inputs)
     gc.collect()
     gc.disable()  # finalisers (Document.close, _reset_page_refs) would move the call numbers between runs
+    real_publish = model._publish_vector_draft
+
+    def publish(*a, **k):  # B7 drafts 3: calls counted after this point run after the one publish swap
+        counter.swap_at = counter.n
+        return real_publish(*a, **k)
+
+    mp.setattr(model, "_publish_vector_draft", publish)
     counter.install(mp)
     try:
         return model.commit_vector_plan(plan, info.token)
@@ -122,6 +130,7 @@ def test_every_nth_call_failure_leaves_the_document_as_it_was(tmp_path, shared):
         assert _commit(model, counter, mp) is not None
     total = counter.n
     assert total >= 3, counter.names
+    assert counter.swap_at is not None and counter.swap_at < total  # the swap ran, and something counted came after
     seen_mutators = set(counter.names)
     assert any(n.endswith("update_stream") for n in seen_mutators)
     if shared:
@@ -136,6 +145,11 @@ def test_every_nth_call_failure_leaves_the_document_as_it_was(tmp_path, shared):
         with pytest.MonkeyPatch.context() as mp:
             result = _commit(victim, c, mp)
         label = c.names[n - 1] if len(c.names) >= n else "?"
+        if c.swap_at is not None and n > c.swap_at:
+            # after the swap (retiring the replaced handle): the successor is published and complete, not refused
+            if result is None or not victim.verify_vector_digest(result.digest_after) or victim.edit_count != 1:
+                failures.append((n, label, "a fault after the swap left an incomplete successor"))
+            continue
         if result is not None:
             # the injected call was not on the commit's path in this run (e.g. only a rollback read)
             failures.append((n, label, "commit succeeded despite the fault")) if c.fired else None

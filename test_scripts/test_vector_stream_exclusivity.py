@@ -226,6 +226,7 @@ def _assert_copied_and_other_page_unchanged(model: PDFModel) -> None:
     other_bytes, other_pixels = _decoded(doc, 1), _render(doc, 1)
     result = _delete_rect(model)
     assert result is not None, model.last_object_op_refusal
+    doc = model.doc  # the swap published a new handle (B7 drafts 3)
     after = doc[0].get_contents()
     assert after != before and not set(after) & set(before)  # the edited stream went to a new xref
     assert RECT not in _decoded(doc, 0)

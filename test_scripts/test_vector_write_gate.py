@@ -458,27 +458,40 @@ def _history(model):
     return (list(cm._undo_stack), list(cm._redo_stack), cm._saved_marker)
 
 
-def test_after_capture_failure_restores_the_document_and_history(tmp_path):
+def test_after_capture_failure_restores_the_document_and_history(tmp_path, monkeypatch):
+    """B7 drafts 3: the after-image is the draft's, taken before the swap; its failure publishes nothing."""
+    from model import doc_bytes
+
     model = _model(tmp_path)
     token, plan = _select_second(model)
     before, history = _bytes(model), _history(model)
-    holder = []
-    with pytest.raises(RuntimeError, match="after-capture"):
-        with model.write_transaction("vector_delete") as lease:
-            holder.append(lease)
-            assert model.commit_vector_plan(plan, token, lease=lease) is not None
+    real, calls = doc_bytes.serialize_in_memory, []
+
+    def after_image_fails(doc, **kw):  # the first serialization is the draft's base, the second its after-image
+        calls.append(doc)
+        if len(calls) == 2:
             raise RuntimeError("after-capture failed")
+        return real(doc, **kw)
+
+    monkeypatch.setattr(doc_bytes, "serialize_in_memory", after_image_fails)
+    published: list = []
+    assert model.record_vector_delete(plan, token, on_published=published.append) is None
+    monkeypatch.undo()
+    assert len(calls) == 2
     assert _bytes(model) == before and _history(model) == history
-    assert not model.write_gate.active and not holder[0].published and model.vector_editing_blocked is None
+    assert not model.write_gate.active and not published and model.vector_editing_blocked is None
 
 
-def test_a_successful_commit_that_is_never_recorded_is_rolled_back(tmp_path):
+def test_a_history_free_commit_in_a_transaction_publishes_and_leaves_the_history_alone(tmp_path):
+    """B7 drafts 3 (owner option A): a history-free commit inside a transaction publishes at the swap and leaves the
+    history alone; there is no written-but-unpublished state left to roll back."""
     model = _model(tmp_path)
     token, plan = _select_second(model)
-    before = _bytes(model)
+    before, history = _bytes(model), _history(model)
     with model.write_transaction("vector_delete") as lease:
         assert model.commit_vector_plan(plan, token, lease=lease) is not None
-    assert _bytes(model) == before and not model.write_gate.active  # written, not published: put back, never half-done
+        assert lease.published
+    assert _bytes(model) != before and _history(model) == history and not model.write_gate.active
 
 
 @pytest.mark.parametrize("where", ["_dedup_top_snapshot_pair", "_trim_undo_stack_if_needed", "_discard_redo_stack"])
@@ -489,20 +502,18 @@ def test_record_failure_leaves_document_and_history_as_before(tmp_path, monkeypa
     model.command_manager._redo_stack.append(SnapshotCommand(model, "old", [1], snap, snap, "old"))  # so the discard really runs
     before, history = _bytes(model), _history(model)
     cm = model.command_manager
+    fired: list = []
 
     def boom(*_a, **_k):
+        fired.append(where)
         raise RuntimeError("record failed")
 
     monkeypatch.setattr(cm, where, boom)
-    holder = []
-    with pytest.raises(RuntimeError, match="record failed"):
-        with model.write_transaction("vector_delete") as lease:
-            holder.append(lease)
-            assert model.commit_vector_plan(plan, token, lease=lease) is not None
-            after = model._capture_doc_snapshot()
-            cm.record(SnapshotCommand(model, "vector_delete", [1], snap, after, "x"), lease=lease)
+    published: list = []
+    assert model.record_vector_delete(plan, token, on_published=published.append) is None  # prepared privately: a refusal
     monkeypatch.undo()
-    assert _bytes(model) == before and _history(model) == history and not holder[0].published
+    assert fired == [where]
+    assert _bytes(model) == before and _history(model) == history and not published
     assert not model.write_gate.active
 
 
@@ -522,11 +533,7 @@ def test_published_is_set_only_after_the_redo_stack_was_discarded(tmp_path, monk
 def test_derived_index_is_bound_to_the_recorded_revision(tmp_path):
     model = _model(tmp_path)
     token, plan = _select_second(model)
-    snap = model._capture_doc_snapshot()
-    with model.write_transaction("vector_delete") as lease:
-        assert model.commit_vector_plan(plan, token, lease=lease) is not None
-        after = model._capture_doc_snapshot()
-        model.command_manager.record(SnapshotCommand(model, "vector_delete", [1], snap, after, "x"), lease=lease)
+    assert model.record_vector_delete(plan, token) is not None
     assert model.pending_ocr_count == 0 and model.vector_index(1) is plan.derived  # the record moved the revision; the index follows
 
 
@@ -727,59 +734,50 @@ def _two_sessions(model, tmp_path):
     return first, second
 
 
-def _record_then(model, plan, token, snap, lease):
-    assert model.commit_vector_plan(plan, token, lease=lease) is not None
-    after = model._capture_doc_snapshot()
-    model.command_manager.record(SnapshotCommand(model, "vector_delete", [1], snap, after, "x"), lease=lease)
-
-
-def test_failure_after_the_record_takes_the_history_back_with_the_document(tmp_path):
+def test_a_failure_after_the_swap_keeps_document_and_history_together(tmp_path):
+    """B7 drafts 3: after the one swap the successor is complete; a later failure (the notification) cannot leave a
+    deleted document with no command, or the reverse: both carry the delete."""
     model = _model(tmp_path)
     token, plan = _select_second(model)
-    snap = model._capture_doc_snapshot()
     before, history = _bytes(model), _history(model)
+
+    def notify_fails(_command):
+        raise RuntimeError("after the record")
+
     with pytest.raises(RuntimeError, match="after the record"):
-        with model.write_transaction("vector_delete") as lease:
-            _record_then(model, plan, token, snap, lease)
-            assert lease.published
-            raise RuntimeError("after the record")
-    assert _bytes(model) == before and _history(model) == history  # no deleted document with a kept command, or the reverse
+        model.record_vector_delete(plan, token, on_published=notify_fails)
+    assert _bytes(model) != before and model.command_manager.undo_count == len(history[0]) + 1
+    assert b"150 160 40 40 re f" not in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())
     assert not model.write_gate.active
 
 
-def test_index_rebind_failure_rolls_everything_back_and_releases_the_lease(tmp_path, monkeypatch):
+def test_index_prepare_failure_publishes_nothing_and_releases_the_lease(tmp_path, monkeypatch):
+    """B7 drafts 3: the index is prepared (warmed) before the swap; its failure publishes nothing."""
+    from model.vector_paths import index as vector_queries
+
     model = _model(tmp_path)
     token, plan = _select_second(model)
-    snap = model._capture_doc_snapshot()
     before, history = _bytes(model), _history(model)
-    real = model.install_vector_index
-    holder = []
 
-    def flaky(page_num, derived):
-        if holder and holder[0].published:  # the rebind after the record; the commit's own install passes
-            raise RuntimeError("rebind failed")
-        return real(page_num, derived)
+    def warm_fails(_index):
+        raise RuntimeError("rebind failed")
 
-    monkeypatch.setattr(model, "install_vector_index", flaky)
-    with pytest.raises(RuntimeError, match="rebind failed"):
-        with model.write_transaction("vector_delete") as lease:
-            holder.append(lease)
-            _record_then(model, plan, token, snap, lease)
+    monkeypatch.setattr(vector_queries, "warm", warm_fails)
+    assert model.record_vector_delete(plan, token) is None
     monkeypatch.undo()
     assert not model.write_gate.active, "a failed rebind must not leave the document locked"
     assert _bytes(model) == before and _history(model) == history
 
 
 def test_a_failed_recovery_is_reported_to_the_caller_not_only_logged(tmp_path):
+    """The generic write_transaction recovery (no vector commit uses it since B7 drafts 3)."""
     model = _model(tmp_path)
-    token, plan = _select_second(model)
 
     def broken():
         raise RuntimeError("restore failed")
 
     with pytest.raises(Exception, match="recovery") as info:
         with model.write_transaction("vector_delete") as lease:
-            assert model.commit_vector_plan(plan, token, lease=lease) is not None
             lease.undo_write = broken  # never recorded -> the transaction must put the document back and cannot
     assert not model.write_gate.active
     assert type(info.value).__name__ == "TransactionRecoveryFailed"
@@ -793,19 +791,18 @@ def test_a_vector_transaction_cannot_switch_the_session_even_with_its_own_lease(
     before = _bytes(model)
     with pytest.raises(WriteGateBusy):
         with model.write_transaction("vector_delete") as lease:
-            assert model.commit_vector_plan(plan, token, lease=lease) is not None
             model.activate_session(second, write_lease=lease)
+            model.commit_vector_plan(plan, token, lease=lease)
     assert model.get_active_session_id() == first and _bytes(model) == before and not model.write_gate.active
 
 
 def test_recovery_never_restores_into_another_session(tmp_path):
+    """The generic write_transaction recovery (no vector commit uses it since B7 drafts 3)."""
     model = _model(tmp_path)
     first, second = _two_sessions(model, tmp_path)
-    token, plan = _select_second(model)
     ran = []
     with pytest.raises(Exception) as info:
         with model.write_transaction("vector_delete") as lease:
-            assert model.commit_vector_plan(plan, token, lease=lease) is not None
             lease.undo_write = lambda: ran.append("restored into whatever is active")
             model._active_session_id = second  # something switched the active session behind the lease
     model._active_session_id = first

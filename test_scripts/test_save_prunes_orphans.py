@@ -1668,8 +1668,9 @@ def test_needs_pass_is_only_read_where_the_handle_is_known_unauthenticated() -> 
         # S17-ENC-MERGE: the one place a KEEP serialization is reopened and unlocked (fresh handle, read before authenticate).
         ("model/pdf_model.py", "_open_authenticated"),
         # B7 drafts 1a (D15): read once on the fresh in-memory copy, before authenticate
-        # (1b moved the read from isolated_copy into open_isolated_copy, which it wraps).
-        ("model/doc_bytes.py", "open_isolated_copy"),
+        # (1b moved the read from isolated_copy into open_isolated_copy; B7 drafts 3 moved it into
+        # open_isolated_copy_with_bytes, which open_isolated_copy wraps).
+        ("model/doc_bytes.py", "open_isolated_copy_with_bytes"),
         ("model/pdf_model.py", "_atomic_full_save"),
         ("model/pdf_model.py", "_reauthenticate_if_needed"),
         ("model/tools/watermark_tool.py", "prepare_doc_for_save"),

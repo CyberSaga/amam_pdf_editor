@@ -5356,9 +5356,8 @@ class PDFController:
 
     def _on_vector_delete(self, token: int) -> None:
         """Delete the selection that was displayed when the intent was made (Del, or the menu entry opened then)."""
-        from model.edit_commands import SnapshotCommand
         from model.vector_paths.edit import plan_delete
-        from model.write_gate import TransactionRecoveryFailed, WriteGateBusy
+        from model.write_gate import WriteGateBusy
         from utils.feature_flags import vector_edit_enabled
 
         if not vector_edit_enabled():
@@ -5379,35 +5378,25 @@ class PDFController:
             logger.exception("planning a vector delete failed")
             self._vector_toast("無法刪除這個選取")
             return
-        cmd = None
-
-        def notify_published() -> None:
+        def notify_published(command) -> None:
             self.view.clear_vector_selection()
             self._invalidate_active_render_state()
-            self._refresh_after_command(cmd)
+            self._refresh_after_command(command)
             self._update_undo_redo_tooltips()
 
         try:
-            with model.write_transaction("vector_delete", on_published=notify_published) as lease:
-                result = model.commit_vector_plan(plan, token, on_yield=self._vector_pump, lease=lease)
-                if result is not None:
-                    after = model._capture_doc_snapshot()
-                    cmd = SnapshotCommand(model, "vector_delete", [page_num], result.before_bytes, after, "刪除向量物件")
-                    cmd.vector_digest_before = result.digest_before
-                    cmd.vector_digest_after = result.digest_after
-                    model.command_manager.record(cmd, lease=lease)
+            # B7 drafts 3: the model edits a private draft and publishes document, history and index in one swap
+            cmd = model.record_vector_delete(plan, token, on_yield=self._vector_pump, on_published=notify_published)
         except WriteGateBusy:
             self._refuse_busy("vector_delete")
-            return
-        except TransactionRecoveryFailed as exc:
-            logger.error("vector delete recovery failed: %s", exc)
-            show_error(self.view, f"向量刪除失敗且無法完全還原，請儲存副本後重新開啟：{exc}")
-            self.view.clear_vector_selection()
             return
         if cmd is not None:
             model.prepare_vector_ink(page_num)  # after publication: the next click pays no list build (D8)
         if cmd is None:
-            self.view.clear_vector_selection()
+            # The view mirrors the model: a STALE refusal at the swap keeps the user's newer selection there
+            # (B7 drafts 3), and a hidden model selection would be extended by the next Shift-click.
+            if model.vector_selection_presentation() is None:
+                self.view.clear_vector_selection()
             refusal = getattr(model, "last_object_op_refusal", None)
             self._vector_toast("無法刪除這個選取" + (f"（{refusal.reason.value}）" if refusal is not None else ""))
 

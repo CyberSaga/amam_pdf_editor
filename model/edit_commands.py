@@ -122,6 +122,11 @@ class EditCommand(ABC):
     不需要知道具體操作的實作細節。
     """
 
+    # The session whose history recorded this command (``CommandManager.owner_id`` at record / execute;
+    # None = unowned, e.g. a standalone manager).  Undo and redo refuse a command another history owns
+    # (B7 drafts 3: a command restores whole-document bytes into whatever session is active).
+    history_owner: Any = None
+
     @abstractmethod
     def execute(self) -> None:
         """執行操作（首次或 redo）。"""
@@ -1343,6 +1348,30 @@ _SAVED_UNREACHABLE = object()
 """Saved-marker value for a saved state that undo/redo can no longer return to."""
 
 
+class HistoryOwnerMismatch(RuntimeError):
+    """A history step was asked of a manager whose session is not the active one, or for a command another
+    session's history recorded.  Raised before anything is read or written (B7 drafts 3)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class PreparedHistory:
+    """A record applied to private copies of a manager's stacks (``CommandManager.prepare_record``); installed
+    by ``CommandManager.install_prepared`` only while the manager is still at ``base_revision``."""
+
+    base_revision: int
+    undo: list
+    redo: list
+    saved_marker: object | None
+    revision: int
+
+
+def _snapshot_metadata(snapshot: object) -> tuple:
+    """What a :class:`DocSnapshot` carries beside its bytes, comparable by value."""
+    book = getattr(snapshot, "book", None)
+    book_key = None if book is None else (book.entries, book.protected, book.pages)
+    return (book_key, getattr(snapshot, "xref_epoch", None), getattr(snapshot, "page_state", None))
+
+
 _REVISIONS = itertools.count(1)
 
 
@@ -1405,10 +1434,28 @@ class CommandManager:
     # ──────────────────────────────────────────────────────────────────────────
 
     write_gate: Any = None  # set by PDFModel.command_manager; None for a standalone manager
+    # The session this history belongs to (bound when its DocumentSession is made) and the model's
+    # "which session is active" (bound by PDFModel.command_manager).  None: a standalone / legacy
+    # manager, no owner check (B7 drafts 3).
+    owner_id: Any = None
+    active_owner: Callable[[], Any] | None = None
 
     def _check_gate(self, lease: Any = None) -> None:
         if self.write_gate is not None:
             self.write_gate.check(lease)
+
+    def _check_owner(self, cmd: EditCommand | None = None) -> None:
+        """Refuse a step through the history of a session that is not active, or of a command another
+        history recorded.  Before anything is read or written."""
+        owner = self.owner_id
+        if owner is None:
+            return
+        active = self.active_owner
+        if active is not None and active() != owner:
+            raise HistoryOwnerMismatch("this history belongs to a session that is not the active one")
+        recorded = getattr(cmd, "history_owner", None) if cmd is not None else None
+        if recorded is not None and recorded != owner:
+            raise HistoryOwnerMismatch("the command belongs to another session's history")
 
     def execute(self, cmd: EditCommand, lease: Any = None) -> None:
         """
@@ -1419,6 +1466,8 @@ class CommandManager:
         注意：若指令已在外部執行完（如 SnapshotCommand），請改用 record()。
         """
         self._check_gate(lease)
+        self._check_owner(cmd)
+        self._stamp_owner(cmd)
         try:
             executed = cmd.execute()
         finally:
@@ -1460,8 +1509,12 @@ class CommandManager:
             cmd: 已執行完的 EditCommand 物件（SnapshotCommand 等）。
         """
         self._check_gate(lease)
+        self._check_owner(cmd)
+        self._stamp_owner(cmd)
         # All-or-nothing: a failure in dedup, trim or the redo discard puts the history back as it was, and the
-        # publish flag is the last thing set, so a lease that is published always has a complete record behind it.
+        # publish flag is the last thing set, so a lease that THIS method publishes always has a complete record
+        # behind it.  (A history-free vector commit also publishes its lease, at the draft swap, with no record:
+        # owner option A, B7 drafts 3 D25.)
         undo0, redo0, marker0 = list(self._undo_stack), list(self._redo_stack), self._saved_marker
         try:
             self.revision = next_revision()
@@ -1493,6 +1546,46 @@ class CommandManager:
             f"undo 堆疊大小={len(self._undo_stack)}"
         )
 
+    def _stamp_owner(self, cmd: EditCommand) -> None:
+        if self.owner_id is not None and getattr(cmd, "history_owner", None) is None:
+            cmd.history_owner = self.owner_id
+
+    def prepare_record(self, cmd: EditCommand, lease: Any = None) -> PreparedHistory:
+        """``record(cmd)`` applied to private copies of the stacks (dedup, trim and the redo discard included):
+        the live history is not touched until :meth:`install_prepared` (B7 drafts 3).  The commands themselves
+        are shared, so nothing here may change an existing command: dedup only re-points ``cmd``'s own
+        before-image."""
+        self._check_gate(lease)
+        self._check_owner(cmd)
+        draft = CommandManager()
+        draft._undo_stack = list(self._undo_stack)
+        draft._redo_stack = list(self._redo_stack)
+        draft._saved_marker = self._saved_marker
+        draft._rewound_since_saved = self._rewound_since_saved
+        draft.owner_id = self.owner_id
+        draft.MAX_UNDO_STACK_SIZE = self.MAX_UNDO_STACK_SIZE
+        draft.MAX_UNDO_STACK_BYTES = self.MAX_UNDO_STACK_BYTES
+        # the class's methods, so a test or a subclass that replaces one on this manager is honoured
+        for name in ("_dedup_top_snapshot_pair", "_trim_undo_stack_if_needed", "_discard_redo_stack"):
+            if name in self.__dict__:
+                setattr(draft, name, self.__dict__[name])
+        draft.record(cmd)
+        return PreparedHistory(self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, draft.revision)
+
+    def check_prepared(self, prepared: PreparedHistory) -> None:
+        """Raise before anything is assigned when :meth:`install_prepared` may not run: another session is active
+        (``HistoryOwnerMismatch``) or the history moved since :meth:`prepare_record` (``RuntimeError``)."""
+        self._check_owner()
+        if self.revision != prepared.base_revision:
+            raise RuntimeError("the history moved while the record was prepared")
+
+    def install_prepared(self, prepared: PreparedHistory) -> None:
+        """The publication of a :meth:`prepare_record` result, after :meth:`check_prepared`: plain assignments only."""
+        self._undo_stack = prepared.undo
+        self._redo_stack = prepared.redo
+        self._saved_marker = prepared.saved_marker
+        self.revision = prepared.revision
+
     def undo(self, lease: Any = None) -> bool:
         """
         撤銷最近一次操作。
@@ -1507,6 +1600,7 @@ class CommandManager:
             return False
 
         cmd = self._undo_stack[-1]
+        self._check_owner(cmd)
         try:
             undone = cmd.undo()
         finally:
@@ -1541,6 +1635,7 @@ class CommandManager:
             return False
 
         cmd = self._redo_stack[-1]
+        self._check_owner(cmd)
         try:
             executed = cmd.execute()
         finally:
@@ -1632,7 +1727,12 @@ class CommandManager:
             return
         if prev._after_bytes is curr._before_bytes:
             return
-        if prev._after_bytes == curr._before_bytes:
+        # Equal bytes are not an equal boundary when the bookkeeping riding on them differs (a book or the
+        # tools' page state changed between two captures of the same document, B7 drafts 3): sharing would
+        # make undo of ``curr`` restore ``prev``'s bookkeeping.
+        if prev._after_bytes == curr._before_bytes and _snapshot_metadata(prev._after_bytes) == _snapshot_metadata(
+            curr._before_bytes
+        ):
             curr._before_bytes = prev._after_bytes
             logger.debug(
                 "CommandManager: deduplicated adjacent snapshot boundary (%s bytes shared)",

@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 802 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 804 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -807,3 +807,5 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6726 | `xref_object` / `xref_get_key` raise on a slot a sparse xref table does not list; the serializer raises on an unloadable object (B7 drafts 2) |  |
 | 6733 | A byte regex over a re-serialized snapshot is the wrong exclusivity test for an in-place stream write (B7 drafts 2, D16) |  |
 | 6740 | `/Resources null` inherits in MuPDF: a page-tree walk that tests key presence stops too early (B7 drafts 2 review r2) |  |
+| 6747 | A full `garbage=0` copy is not object-identical: indirect `/Length` becomes direct and unknown trailer keys vanish (B7 drafts 3) |  |
+| 6754 | Snapshot dedup that shares equal bytes loses a boundary's bookkeeping once bytes are frozen (`no_new_id=1`) (B7 drafts 3) |  |

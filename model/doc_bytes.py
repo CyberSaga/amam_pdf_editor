@@ -207,6 +207,14 @@ def isolated_copy(doc: fitz.Document, password: str | None) -> Iterator[fitz.Doc
 
 def open_isolated_copy(doc: fitz.Document, password: str | None) -> fitz.Document:
     """The copy :func:`isolated_copy` yields, for a caller that owns and closes it."""
+    return open_isolated_copy_with_bytes(doc, password)[0]
+
+
+def open_isolated_copy_with_bytes(doc: fitz.Document, password: str | None) -> tuple[fitz.Document, bytes]:
+    """:func:`open_isolated_copy` and the bytes it was opened from (the vector draft keeps them as its
+    undo before-image, B7 drafts 3).  The bytes are MuPDF's full ``garbage=0`` write: every stream gets a
+    direct ``/Length`` and unknown trailer keys are not written (measured 1.27.1); the caller that needs
+    those restores them on the private copy (``model.vector_paths.commit``)."""
     data = serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
     copy = fitz.open("pdf", data)
     try:
@@ -215,7 +223,7 @@ def open_isolated_copy(doc: fitz.Document, password: str | None) -> fitz.Documen
     except BaseException:
         copy.close()
         raise
-    return copy
+    return copy, data
 
 
 class IsolatedCopyCache:

@@ -349,6 +349,7 @@ EXEMPT_READERS: dict[str, str] = {
     "build_preview_insert_css": "pure string builder, reads no document",
     "save_optimized_copy_from_snapshot": "reads a snapshot; save_optimized_copy (READERS) covers its capture",
     "commit_vector_plan": "a writer under its own lease (write_transaction)",
+    "record_vector_delete": "a writer: commit_vector_plan + history record in one swap (test_vector_owner_draft)",
     "write_transaction": "a writer: takes its own lease",
     "submit_ocr_page": "queues an OCR result; the write is drain_pending_ocr's",
     "drain_pending_ocr": "a writer: takes its own lease for each OCR write",
