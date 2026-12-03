@@ -635,8 +635,12 @@ def _page_roots(native: _Native, page_xref: int) -> list[int]:
         key = mu.pdf_to_name(mu.pdf_dict_get_key(page, i))
         if key == "Parent":
             continue
-        has_resources = has_resources or key == "Resources"
-        roots.extend(native.refs(mu.pdf_dict_get_val(page, i)))
+        value = mu.pdf_dict_get_val(page, i)
+        # MuPDF 1.27 reads a direct null as absent and inherits (r2 S1, measured).  A reference resolving to null
+        # does not inherit there (measured), but pdf_is_null resolves it and the walk climbs anyway: a larger reach
+        # only makes the outcome check stricter.
+        has_resources = has_resources or (key == "Resources" and not mu.pdf_is_null(value))
+        roots.extend(native.refs(value))
     node = mu.pdf_dict_gets(page, "Parent")
     for _ in range(_MAX_TREE_DEPTH):
         if has_resources or not mu.pdf_is_indirect(node):

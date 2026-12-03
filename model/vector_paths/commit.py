@@ -53,6 +53,11 @@ def _fail(model: PDFModel, reason: ObjectOpRefusal) -> None:
     return None
 
 
+def _repaired(doc: fitz.Document) -> bool:
+    """``doc.is_repaired``, read once before the undo snapshot and once after T1 (r2 U1)."""
+    return cs._is_repaired(doc)
+
+
 def _items(doc: fitz.Document, xref: int) -> list[tuple[str, str]]:
     text = xref_object_exact(doc, xref)
     items = cs.exact_dict_items(text)
@@ -121,6 +126,7 @@ def _run(
         _fail(model, ObjectOpRefusal.VECTOR_NOTHING_EDITABLE)
         return None
     slow = model.vector_last_pass_ms > _SLOW_PASS_MS
+    repaired_at_start = _repaired(doc)  # a repair anywhere from the snapshot to T1 makes every read suspect (U1)
     before = model._capture_doc_snapshot()
     saved_pending = list(model.pending_edits)
     saved_edits = model.edit_count
@@ -215,7 +221,7 @@ def _run(
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
         t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
         model.vector_last_pass_ms = t1.elapsed_ms
-        if t1.repaired or t1.load_errors != t0.load_errors:
+        if t1.repaired or t1.load_errors != t0.load_errors or _repaired(doc) != repaired_at_start:
             raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
         if copies:  # each copy is referenced by the edited page alone (the inline /Contents array written above)
             index = cs.referrers(t1)

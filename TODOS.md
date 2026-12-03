@@ -1248,6 +1248,16 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   `commit_state.reference_counts` (byte regex over the `garbage=0` snapshot) and the dead `b"/ObjStm" in before` guard
   are removed; `digest_table(..., graph=True)` + `sole_page_streams` admit, `other_pages_reach` verifies after the write;
   the digest table reads sparse xref tables and records load errors. `test_vector_stream_exclusivity.py`.
+- [x] **B7 drafts 2 review r2 (2026-12-03, plans/b7-drafts-review-r2.md, flag off).** S1: a page with `/Resources null`
+  was not walked up to its `/Pages` holder although MuPDF inherits there; `_page_roots` now reads a null value as absent.
+  S2: the T0/T1 `repaired`, T1 load-error and copy-referrer branches are pinned (each killed by a mutant); U1: one
+  `is_repaired` check from before the undo snapshot to the end of T1. Class check: the admit-everything outcome test
+  over 7 sharing builders x plain/objstm.
+- [ ] **U (owner-visible cost): the D16 graph pass adds up to +22 % to the pre-delete digest (B7 drafts 2, measured
+  2026-12-03).** `digest_table(graph=True)` vs plain, min of 2: 5.6 s -> 6.9 s on the 21,648-object slow sample, and it
+  runs twice per commit (T0, T1), so about +2.5 s per vector delete there; per delete (two passes) +0.12-0.43 s on the
+  other samples (hvac-dwg 1608 -> 1825 ms per pass, 20260129 1530 -> 1716, test-large-file 1818 -> 1880).
+  Owner call whether this needs work (for example one graph pass reused for T1's unchanged objects) before the flag.
 - [ ] **Text-commit in-place writes test exclusivity on other pages' `/Contents` only (found 2026-12-02, B7 drafts 2 inventory).**
   `text_commit/inspect.py::find_pages_sharing_content_stream` parses each other page's `/Contents` (no regex), but a
   stream that another page paints as a Form XObject or an annotation appearance, or that an orphan names, is not
