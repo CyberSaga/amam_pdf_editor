@@ -1244,6 +1244,20 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   capture of a write that is then refused leaves the live `/ID` changed with nothing written. Switching to
   `no_new_id=1` changes the undo snapshot bytes (dedup, size accounting): a design item for step 3 (owned frozen
   revision bytes), not done in 1b.
+- [x] **B7 drafts 2 (D16): in-place vector stream writes admitted on the parsed object graph only. Written 2026-12-02, committed 2026-12-03, flag off; tested under WSL with PyMuPDF 1.27.1 because Smart App Control blocks the venv's `_mupdf.pyd` since 12-02 23:26; the 2 child-process test files and the clean suite are owed on Windows (plans/b7-drafts.md).**
+  `commit_state.reference_counts` (byte regex over the `garbage=0` snapshot) and the dead `b"/ObjStm" in before` guard
+  are removed; `digest_table(..., graph=True)` + `sole_page_streams` admit, `other_pages_reach` verifies after the write;
+  the digest table reads sparse xref tables and records load errors. `test_vector_stream_exclusivity.py`.
+- [ ] **Text-commit in-place writes test exclusivity on other pages' `/Contents` only (found 2026-12-02, B7 drafts 2 inventory).**
+  `text_commit/inspect.py::find_pages_sharing_content_stream` parses each other page's `/Contents` (no regex), but a
+  stream that another page paints as a Form XObject or an annotation appearance, or that an orphan names, is not
+  seen. Not measured whether the text engine can reach such a stream; candidate fix: reuse `digest_table(graph=True)`
+  + `sole_page_streams` (cost ~0.2 s per 10k xrefs, measured on hvac-dwg.pdf). Other byte/text ref regexes in model/
+  (save_compaction, page_snapshot, signed_append_save, annotation_tool, tools/manager, table_objects, navigation_graft)
+  serve orphan detection, renumbering or copies, not in-place write admission.
+- [ ] **A file with one unloadable object refuses vector delete as `OPERATION_FAILED` (B7 drafts 2, 2026-12-02).** The
+  whole-document undo snapshot cannot be serialized (MuPDF raises on the object), so nothing is written; the refusal
+  sentence is the generic one. Owner (U) if a specific sentence is wanted.
 - [ ] **The decrypting-serializer guard misses an implicit `encryption=NONE` (B7 drafts 1b review r1, 2026-12-02).**
   `tobytes` / `save` default to `encryption=NONE`; `test_live_handle_isolation.py::_decrypting_sites` only counts an
   explicit `PDF_ENCRYPT_NONE` keyword, so `self.doc.tobytes(garbage=0, no_new_id=1)` would pass both guards and

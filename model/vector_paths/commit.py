@@ -128,17 +128,19 @@ def _run(
     mutated = False
     try:
         prior = cs.vector_page_prestate(doc, page)
-        t0 = cs.digest_table(doc, on_yield=on_yield if slow else None)
+        t0 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
         model.vector_last_pass_ms = t0.elapsed_ms
+        if t0.repaired:  # MuPDF rebuilt the xref table during the read: nothing read before it is authoritative
+            raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
 
-        # ---- declare
-        objstm = b"/ObjStm" in before
+        # ---- declare (D16: in place only for a stream the page owns alone on the parsed object graph)
         array_xref = None
         if prior.contents is not None:
             m = _ONE_REF.match(prior.contents)
             if m and xref_object_exact(doc, int(m.group(1))).strip().startswith("["):
                 array_xref = int(m.group(1))
-        counts = cs.reference_counts(before, [*xrefs, *([array_xref] if array_xref is not None else [])])
+        exclusive = cs.sole_page_streams(t0, page.xref, [xrefs[i] for i in edited], array_xref)
+        reach0 = cs.other_pages_reach(doc, t0, page.xref)
         in_place: dict[int, bool] = {}
         retained: dict[int, list[tuple[str, str]]] = {}
         for i in edited:
@@ -147,7 +149,7 @@ def _run(
             has_ref = any(_REF.search(v) for k, v in items if k != "/Length") or any(
                 k == "/Length" and _REF.search(v) for k, v in items
             )
-            in_place[i] = not objstm and counts[x] == 1 and (array_xref is None or counts[array_xref] == 1) and not has_ref
+            in_place[i] = x in exclusive and not has_ref
             keep = []
             for k, v in items:
                 if k in _DROPPED:
@@ -211,16 +213,23 @@ def _run(
                     raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
             elif new != old:
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        if copies:
-            serialized = model.serialize_document_bytes(doc)
-            seen = cs.reference_counts(bytes(serialized), predicted.values())
-            if any(c != 1 for c in seen.values()):
-                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        t1 = cs.digest_table(doc, on_yield=on_yield if slow else None)
+        t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
         model.vector_last_pass_ms = t1.elapsed_ms
+        if t1.repaired or t1.load_errors != t0.load_errors:
+            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+        if copies:  # each copy is referenced by the edited page alone (the inline /Contents array written above)
+            index = cs.referrers(t1)
+            if any(index.get(x) != [page.xref] for x in predicted.values()):
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
         bad = cs.undeclared(t0, t1, write_set)
         if bad:
             logger.warning("vector commit rejected: undeclared change in xrefs %s", bad[:20])
+            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+        # D16 outcome check: what every other page reaches is the same set, holds no written xref, and is unchanged
+        reach1 = cs.other_pages_reach(doc, t1, page.xref)
+        written = write_set.stream_xrefs | write_set.new_xrefs
+        if reach1 != reach0 or reach1 & written or any(t0.entries.get(x) != t1.entries.get(x) for x in reach1):
+            logger.warning("vector commit rejected: another page's content or resources changed")
             raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
 
         # ---- publish
