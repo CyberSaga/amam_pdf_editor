@@ -203,7 +203,9 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             real = getattr(model, name)
 
             def wrapper(*a, **k):
-                if firing[0]:
+                # B7 drafts 4a (D17, D27): a reader inside the pump may read, but only the published handle (the
+                # draft is private until its one swap); step 1's "no read at all" rule went with the reader guards.
+                if firing[0] and model.doc is not doc_a:
                     import traceback
 
                     reads.append(name + " <- " + " < ".join(f.name for f in traceback.extract_stack()[-7:-1]))
@@ -229,7 +231,7 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             if side_effects:
                 failures.append(f"the window was torn down before it could be closed: {side_effects}")
             if reads:
-                failures.append(f"the unpublished document was read inside the transaction: {sorted(set(reads))}")
+                failures.append(f"a handle other than the published one was read inside the transaction: {sorted(set(reads))}")
             if model.get_active_session_id() != sid_a:
                 failures.append("the active session changed inside the transaction")
             if model.doc is not doc_a:

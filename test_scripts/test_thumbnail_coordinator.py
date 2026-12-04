@@ -495,10 +495,9 @@ def test_merge_export_joins_readers_before_writing_the_output(qapp) -> None:
     merged.close.assert_called_once_with()
 
 
-def test_live_thumbnail_waits_while_the_live_document_is_not_readable(qapp) -> None:
-    """B7: a live render reads the document, so while a write transaction holds it (live_allowed is False) the
-    coordinator keeps the request and tries again later; nothing is rendered, painted or dropped meanwhile."""
-    allowed = [False]
+def test_live_thumbnail_renders_without_a_transaction_check(qapp) -> None:
+    """B7 drafts 4a (D17), inverted from the step-1 wait: a live render reads the published document, which a write
+    transaction leaves untouched until its one swap, so the coordinator renders at once (no ``live_allowed``)."""
     rendered: list[int] = []
     painted: list[int] = []
     coordinator = ThumbnailCoordinator(
@@ -506,12 +505,7 @@ def test_live_thumbnail_waits_while_the_live_document_is_not_readable(qapp) -> N
         live_renderer=lambda page, _profile: rendered.append(page) or _image(),
         batch_consumer=lambda start, _images: painted.append(start),
         identity_matches=lambda *_args: True,
-        live_allowed=lambda: allowed[0],
     )
     coordinator.request("sid-a", 1, 0, 2, "srgb")
-    _pump_until(lambda: False, 300)
-    assert rendered == [] and painted == []
-    assert coordinator.has_active_job  # kept, not dropped
-    allowed[0] = True
     _pump_until(lambda: painted == [0, 1], 3000)
     assert rendered == [0, 1] and painted == [0, 1]

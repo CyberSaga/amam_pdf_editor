@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # ENTRIES case above) or only reads published state, and say so in the commit.
 PINNED_DEFERRED_SITES = frozenset(
     {
-    ("main.py", "run._release_window"),  # the retry itself; guarded by _write_busy, nothing is torn down while held
+    ("main.py", "run._release_window"),  # the retry itself; guarded by _transaction_holds_document, nothing is torn down while held
     ("controller/pdf_controller.py", "PDFController._refuse_busy"),
     ("controller/pdf_controller.py", "PDFController._release_thumbnail_pause"),
     ("controller/pdf_controller.py", "PDFController._start_open_background_loading"),
@@ -25,6 +25,8 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/pdf_controller.py", "PDFController._on_page_render_failed"),
     ("controller/pdf_controller.py", "PDFController._schedule_visible_render"),
     ("controller/pdf_controller.py", "PDFController._process_visible_render_batch"),
+    # D29: continues the render batch after a stale source; a reader of the published revision, writes nothing
+    ("controller/pdf_controller.py", "PDFController._on_page_render_source_stale"),
     ("controller/pdf_controller.py", "PDFController._schedule_deferred_sidebar_scans"),
     ("controller/pdf_controller.py", "PDFController.exit_fullscreen"),
     ("controller/pdf_controller.py", "PDFController._render_active_session"),

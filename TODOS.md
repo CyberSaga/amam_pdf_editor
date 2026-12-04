@@ -1251,6 +1251,15 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   checks every untouched object against the published handle, prepares history privately, then
   `PDFModel._publish_vector_draft` swaps; history carries its session owner (`HistoryOwnerMismatch`); vector index cache
   per session under one budget. `test_vector_owner_draft.py`.
+- [x] **B7 drafts 4a (D17, D27, D28): readers read one published revision (2026-12-05, flag off, WSL PyMuPDF 1.27.1).**
+  `PDFModel.published_revision()` / `capture_published_snapshot()`; worker snapshot cache, render-process `DocSource`
+  (page render, PROCESS thumbnail, continuous search jump) and search worker take bytes and stamp from one read; a
+  source made before a later publication is stale. Reader guards `live_allowed` / `_write_busy` removed; the helper
+  is `_transaction_holds_document` (lifecycle/writer only). A request whose source alone went stale (OCR text, a
+  save) is dispatched again, not dropped (D29). `test_published_reads.py`.
+- [ ] **U (owner): search results after a publish (B7 drafts 4a, 2026-12-05).** A search started before a vector
+  delete keeps its hits listed after the swap (as on HEAD); `SearchCoordinator.search_revision` records the revision
+  the hits came from, but nothing drops or reruns them. Dropping or rerunning is a visible change: owner call.
 - [ ] **Residuals of B7 drafts 3 (2026-12-03).** (a) Undo/redo snapshot bytes of a vector delete carry direct
   `/Length` (the full writer normalises them; trailer keys are kept) - undo fidelity is step 6a. (b) After a vector
   delete the session's handle is opened from bytes (stream-backed); save goes through the secure latch to a full

@@ -439,6 +439,14 @@ def _install_rawdict_text_compat() -> None:
 _install_rawdict_text_compat()
 
 
+@dataclass(frozen=True)
+class PublishedSnapshot:
+    """The bytes of one published revision and its stamp (``PDFModel.capture_published_snapshot``, D17)."""
+
+    revision: tuple | None
+    data: bytes = field(repr=False)
+
+
 @dataclass
 class TextHit:
     target_span_id: str
@@ -5365,6 +5373,24 @@ class PDFModel:
         if not self.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
         return self._decrypted_snapshot_bytes(garbage=0)
+
+    def published_revision(self) -> tuple | None:
+        """Stamp of the published revision of the active document (D17): ``(session id, handle generation,
+        content revision)``; ``None`` without a document.  It moves on every publication: a handle swap (vector
+        draft, snapshot restore, reopen) changes the generation, every other write the content revision."""
+        if not self.doc:
+            return None
+        return (self.get_active_session_id(), self.handle_generation, self.content_revision)
+
+    def capture_published_snapshot(self) -> PublishedSnapshot:
+        """One published-revision read (D17): the worker snapshot bytes and the stamp of the revision they hold.
+        The serialization never yields to the event loop, so stamp and bytes cannot straddle a publication; the
+        stamp is checked again afterwards and a mismatch raises instead of pairing bytes with the wrong stamp."""
+        revision = self.published_revision()
+        data = self.capture_worker_snapshot_bytes()
+        if self.published_revision() != revision:
+            raise RuntimeError("the published revision moved during the snapshot")
+        return PublishedSnapshot(revision, data)
 
     def capture_session_transfer_bytes(self) -> bytes:
         """Capture the live doc for a tab detached into another window (F11-OPEN-1).

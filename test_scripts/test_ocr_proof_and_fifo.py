@@ -144,7 +144,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
     controller = SimpleNamespace(
         model=scan,
         view=SimpleNamespace(clear_vector_selection=lambda: None),
-        _write_busy=lambda: False,
+        _transaction_holds_document=lambda: False,
         _vector_pump=lambda *_: None,
         _invalidate_active_render_state=lambda: None,
         _refresh_after_command=refreshed,

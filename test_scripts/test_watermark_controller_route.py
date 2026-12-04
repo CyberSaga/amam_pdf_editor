@@ -10,6 +10,7 @@ import pytest
 from controller.pdf_controller import PDFController
 from controller.page_render_coordinator import PageRenderCoordinator
 from model.page_raster import rasterize_page
+from model.pdf_model import PublishedSnapshot
 from src.render_worker.process_client import DocSource, JobOutcome
 from test_scripts.test_page_render_process import Backend, snapshot
 from test_scripts.test_watermark_worker_route import recipe
@@ -22,10 +23,12 @@ def controller_for(doc):
     controller.model = SimpleNamespace(doc=doc, password='', get_active_session_id=lambda: 's',
         session_has_unsaved_changes=lambda sid: False,
         get_session_meta=lambda sid: {'path': __file__},
-        get_print_watermarks=lambda: overlay)
+        get_print_watermarks=lambda: overlay,
+        published_revision=lambda: ('s', 1, (1, 1)))  # D17 stamp: fixed, so only the render revision moves here
     controller.get_watermarks = lambda: overlay
     data = snapshot()
     controller.capture_worker_snapshot_bytes = lambda: data
+    controller.capture_worker_snapshot = lambda: PublishedSnapshot(('s', 1, (1, 1)), data)
     controller._render_revision_by_session = {'s': 1}
     controller._render_client = object()
     return controller

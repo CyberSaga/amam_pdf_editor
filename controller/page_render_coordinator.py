@@ -105,12 +105,18 @@ class PageRenderCoordinator(QObject):
         backend=None,
         owner: str | None = None,
         refusal_consumer: Callable[[PageRenderIdentity], None] | None = None,
+        stale_consumer: Callable[[PageRenderIdentity], None] | None = None,
     ) -> None:
         super().__init__(parent)
         # Called when a request ends WITHOUT a result because shutdown refused it (a refused thread
         # start from any dispatch path, or the pool answering ``owner_released``): the batch owner
         # must release whatever it holds for that request, no completion will ever arrive.
         self._refusal_consumer = refusal_consumer
+        # D29: called when a request the controller still wants ends because its document source went stale (the
+        # model published a revision the controller's render identity does not track, e.g. OCR text or a save):
+        # the owner dispatches it again against a fresh source instead of waiting for a reply that never comes.
+        self._stale_consumer = stale_consumer
+        self._answered: set[str] = set()  # tokens whose result or failure reached its consumer
         self._result_consumer = result_consumer
         self._failure_consumer = failure_consumer
         self._identity_matches = identity_matches
@@ -229,7 +235,7 @@ class PageRenderCoordinator(QObject):
         if request.snapshot_bytes is None:
             try:
                 data = request.document.snapshot_provider() if request.document else None
-                if data is None:
+                if data is None:  # the source went stale before its bytes were read (stale consumer, D29)
                     self._active = request
                     self._thread_finished(identity.token)
                     return True
@@ -279,6 +285,10 @@ class PageRenderCoordinator(QObject):
         if self._refusal_consumer is not None:
             self._refusal_consumer(identity)
 
+    def _notify_stale(self, identity: PageRenderIdentity) -> None:
+        if self._stale_consumer is not None:
+            self._stale_consumer(identity)
+
     @Slot(str, object)
     def _on_job_done(self, token, outcome):
         if token not in self._process_tokens:
@@ -298,9 +308,10 @@ class PageRenderCoordinator(QObject):
         identity = request.identity
         if outcome.status == 'owner_released':
             self._pending = None
-            if self._is_current(identity):
-                # The pool was shut down (or admission closed at its launch): no image will come.
-                self._thread_finished(token)
+            if self._is_wanted(identity):
+                # The pool was shut down (or admission closed at its launch): no image will come, also not from a
+                # fresh source, so this is a refusal even when the source went stale meanwhile.
+                self._thread_finished(token, answered=True)
                 self._notify_refused(identity)
                 return
         if self._is_current(identity):
@@ -317,7 +328,11 @@ class PageRenderCoordinator(QObject):
             elif outcome.status in {'transport_lost', 'timeout'}:
                 exc = RenderTransportLost() if outcome.status == 'transport_lost' else RenderTimedOut()
                 self._accept_failure(identity, exc)
-        self._thread_finished(token)
+            elif outcome.status == 'stale':  # the pool saw a stale source that reads current again here
+                self._thread_finished(token, answered=True)
+                self._notify_stale(identity)
+                return
+        self._thread_finished(token)  # a wanted request whose source alone went stale goes to the stale consumer
 
     def _retry_capacity(self, request):
         token = request.identity.token
@@ -331,22 +346,28 @@ class PageRenderCoordinator(QObject):
 
     def _is_current(self, identity: PageRenderIdentity) -> bool:
         active = self._active
+        return bool(self._is_wanted(identity) and (active.document is None or active.document.is_current()))
+
+    def _is_wanted(self, identity: PageRenderIdentity) -> bool:
+        """The controller still wants this request; its document source may have gone stale (D29)."""
+        active = self._active
         return bool(
             active is not None
             and active.identity == identity
             and identity.token not in self._cancelled_tokens
-            and (active.document is None or active.document.is_current())
             and self._identity_matches(identity)
         )
 
     @Slot(object, object)
     def _accept_result(self, identity: PageRenderIdentity, image: QImage) -> None:
         if self._is_current(identity):
+            self._answered.add(identity.token)
             self._result_consumer(identity, image)
 
     @Slot(object, object)
     def _accept_failure(self, identity: PageRenderIdentity, exc: Exception) -> None:
         if self._is_current(identity):
+            self._answered.add(identity.token)
             self._failure_consumer(identity, exc)
 
     @Slot()
@@ -356,9 +377,22 @@ class PageRenderCoordinator(QObject):
         if isinstance(token, str):
             self._thread_finished(token)
 
-    def _thread_finished(self, token: str) -> None:
+    def _thread_finished(self, token: str, *, answered: bool = False) -> None:
         # No wait here: the thread is registry-owned (``dispose=True``), which joins it with
         # ``wait(0)`` on the GUI thread and deletes it afterwards.
+        # D29 chokepoint: the active request ends here on every path (process reply, capacity retry, thread result or
+        # failure, unreadable snapshot).  If the controller still wants it, no consumer was called, and only its
+        # source went stale, it is handed to the stale consumer so the owner dispatches it again.
+        active = self._active
+        stale = (
+            not answered
+            and token not in self._answered
+            and active is not None
+            and active.identity.token == token
+            and self._is_wanted(active.identity)
+            and not self._is_current(active.identity)
+        )
+        self._answered.discard(token)
         self._threads.pop(token, None)
         self._cancelled_tokens.discard(token)
         if self._active is not None and self._active.identity.token == token:
@@ -367,3 +401,5 @@ class PageRenderCoordinator(QObject):
         self._pending = None
         if pending is not None:
             self._start_worker(pending)
+        elif stale and active is not None:
+            self._notify_stale(active.identity)

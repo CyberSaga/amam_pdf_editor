@@ -124,6 +124,8 @@ class SearchCoordinator:
         self._search_query = ""
         self._search_session_id: str | None = None
         self._search_finished = True
+        # the published revision the current search reads (D17); its results are hits of that revision
+        self.search_revision: tuple | None = None
 
     def connect_bridge(self) -> None:
         """Lazy-init the GUI-thread bridge and wire it to the handlers (from activate())."""
@@ -153,13 +155,15 @@ class SearchCoordinator:
             return
 
         gen = self._search_gen  # already bumped by cancel()
+        published = self._c.capture_worker_snapshot()  # D17: bytes and stamp from one published-revision read
+        self.search_revision = published.revision
         thread = QThread()
         worker = _SearchWorker(
             self._c.model.tools.search,
             query,
             len(self._c.model.doc),
             gen,
-            self._c.capture_worker_snapshot_bytes(),
+            published.data,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)

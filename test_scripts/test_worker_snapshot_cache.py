@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 from controller.ocr_coordinator import OcrCoordinator
 from controller.pdf_controller import PDFController
+from model.pdf_model import PublishedSnapshot
 from model.write_gate import Applied, Deferred
 
 
@@ -39,6 +40,11 @@ def _minimal_controller(sid: str | None = "sid-1") -> PDFController:
     model = MagicMock()
     model.get_active_session_id = MagicMock(return_value=sid)
     model.capture_worker_snapshot_bytes = MagicMock(side_effect=_counter_bytes())
+    # D17: the cache key is the model's published stamp (fixed here, so only the explicit drops below miss)
+    model.published_revision = MagicMock(return_value=(sid, 1, (1, 1)))
+    model.capture_published_snapshot = MagicMock(
+        side_effect=lambda: PublishedSnapshot(model.published_revision(), model.capture_worker_snapshot_bytes())
+    )
     controller.model = model
     # State the cache method + _bump_render_revision touch.
     controller._worker_snapshot_cache = None

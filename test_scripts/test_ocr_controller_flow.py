@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 from PySide6.QtCore import QCoreApplication, QEventLoop, QThread
 
 from controller.pdf_controller import _OcrBridge, _OcrWorker
+from model.pdf_model import PublishedSnapshot
 from model.tools.ocr_types import OcrAvailability, OcrRequest, OcrSpan
 
 
@@ -292,8 +293,13 @@ def _build_minimal_controller(monkeypatch, *, available: bool, per_page: dict | 
     model.doc.__len__ = lambda self=None: 10
     model.apply_ocr_spans = MagicMock(return_value=1)
     model.capture_worker_snapshot_bytes = MagicMock(return_value=b"snapshot-bytes")
+    # D17: the controller reads bytes and stamp together from the model's published read
+    model.published_revision = MagicMock(return_value=("sid", 1, (1, 1)))
+    model.capture_published_snapshot = MagicMock(
+        side_effect=lambda: PublishedSnapshot(model.published_revision(), model.capture_worker_snapshot_bytes())
+    )
 
-    tool = _FakeTool(per_page or {}, delay=delay)
+    tool =_FakeTool(per_page or {}, delay=delay)
 
     def _fake_availability():
         return OcrAvailability(available=True) if available else OcrAvailability(

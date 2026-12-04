@@ -291,6 +291,11 @@ def _worker_snapshot(model: PDFModel, tmp_path: Path) -> None:
     assert model.capture_worker_snapshot_bytes()
 
 
+def _published_snapshot(model: PDFModel, tmp_path: Path) -> None:
+    read = model.capture_published_snapshot()
+    assert read.data and read.revision == model.published_revision()
+
+
 def _session_transfer(model: PDFModel, tmp_path: Path) -> None:
     assert model.capture_session_transfer_bytes()
 
@@ -327,6 +332,7 @@ READERS = {
     "capture_optimize_source": _capture_optimize_source,
     "save_optimized_copy": _save_optimized_copy,
     "capture_worker_snapshot_bytes": _worker_snapshot,
+    "capture_published_snapshot": _published_snapshot,
     "capture_session_transfer_bytes": _session_transfer,
     "capture_print_snapshot_bytes": _print_snapshot_bytes,
     "capture_page_state": _page_state,

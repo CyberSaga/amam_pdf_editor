@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 804 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 806 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -787,25 +787,27 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6535 | A fault matrix over fitz methods counts garbage-collection calls and the gate must not raise |  |
 | 6542 | A digest table compared across a save must ignore dictionary key order, xref-stream trailer keys and container slots |  |
 | 6549 | A write that arrives while a vector pass pumps events lands inside its capture window (B7) |  |
-| 6556 | A vector transaction is one object: record, document, index and the OCR proof settle together (B7 r4) |  |
-| 6563 | A round-cap dot is only ink when the path also draws something (B7) |  |
-| 6570 | QTest.qWait holds the GIL, so a QThread worker in a driver or test runs about 300x slower |  |
-| 6577 | A fixed 130 ms wait for a 100 ms QTimer misses it on Windows about one run in ten |  |
-| 6584 | OCR proof must use rendered pixels and the queue must acknowledge completed writes (B7) |  |
-| 6591 | The write-gate writer inventory missed methods that write through the exact helpers | Write gate inventory (test_scripts/test_vector_write_gate.py::writer_candidates), 2026-11-29. |
-| 6602 | A printed ExtGState /LC 1 can be a PDF real | Vector stroke selection and ExtGState resolution. |
-| 6614 | A visibility gate can drop existing literal-cap vector dots | Vector dot emission in scanners G and F. |
-| 6626 | MuPDF draws a clipped round-cap dot only when the clip holds the dot and the rest of its path | Vector click (D8 ink gate), round-cap `m h` dots under a `W n` clip. |
-| 6638 | A parsed ExtGState dictionary can hide ambiguous names | Vector ExtGState resolution. |
-| 6650 | A stricter vector click test needs the same pen metadata on every index | Vector hit testing and index transport. |
-| 6664 | The vector ink probe draws on its own document, never the live handle | Vector click picking (`model/vector_paths/probe.py`, B7 D6). |
-| 6676 | MuPDF drops a stroke's joins outside a tiny render clip | Vector ink probe (`model/vector_paths/probe.py`, `PageInk.region` and `Region.row_meets_ink`). |
-| 6688 | MuPDF culls round dots and off-page lone paths from clipped renders | Vector click (`model/vector_paths/probe.py`, D8). |
-| 6700 | MuPDF hairlines render differently in every clip | Vector click oracle and gate (`model/vector_paths/probe.py`, `test_scripts/test_vector_real_ink.py`). |
-| 6712 | `insert_pdf` mutates its SOURCE (strips widget `/P`, dirties it); a serialization without `no_new_id` rewrites the source's trailer `/ID` |  |
-| 6719 | A decrypting read (`encryption=NONE`) of an authenticated encrypted live handle rewrites its `/ID` and breaks its next KEEP save (B7 drafts 1b) |  |
-| 6726 | `xref_object` / `xref_get_key` raise on a slot a sparse xref table does not list; the serializer raises on an unloadable object (B7 drafts 2) |  |
-| 6733 | A byte regex over a re-serialized snapshot is the wrong exclusivity test for an in-place stream write (B7 drafts 2, D16) |  |
-| 6740 | `/Resources null` inherits in MuPDF: a page-tree walk that tests key presence stops too early (B7 drafts 2 review r2) |  |
-| 6747 | A full `garbage=0` copy is not object-identical: indirect `/Length` becomes direct and unknown trailer keys vanish (B7 drafts 3) |  |
-| 6754 | Snapshot dedup that shares equal bytes loses a boundary's bookkeeping once bytes are frozen (`no_new_id=1`) (B7 drafts 3) |  |
+| 6557 | A vector transaction is one object: record, document, index and the OCR proof settle together (B7 r4) |  |
+| 6565 | A round-cap dot is only ink when the path also draws something (B7) |  |
+| 6572 | QTest.qWait holds the GIL, so a QThread worker in a driver or test runs about 300x slower |  |
+| 6579 | A fixed 130 ms wait for a 100 ms QTimer misses it on Windows about one run in ten |  |
+| 6586 | OCR proof must use rendered pixels and the queue must acknowledge completed writes (B7) |  |
+| 6593 | The write-gate writer inventory missed methods that write through the exact helpers | Write gate inventory (test_scripts/test_vector_write_gate.py::writer_candidates), 2026-11-29. |
+| 6604 | A printed ExtGState /LC 1 can be a PDF real | Vector stroke selection and ExtGState resolution. |
+| 6616 | A visibility gate can drop existing literal-cap vector dots | Vector dot emission in scanners G and F. |
+| 6628 | MuPDF draws a clipped round-cap dot only when the clip holds the dot and the rest of its path | Vector click (D8 ink gate), round-cap `m h` dots under a `W n` clip. |
+| 6640 | A parsed ExtGState dictionary can hide ambiguous names | Vector ExtGState resolution. |
+| 6652 | A stricter vector click test needs the same pen metadata on every index | Vector hit testing and index transport. |
+| 6666 | The vector ink probe draws on its own document, never the live handle | Vector click picking (`model/vector_paths/probe.py`, B7 D6). |
+| 6678 | MuPDF drops a stroke's joins outside a tiny render clip | Vector ink probe (`model/vector_paths/probe.py`, `PageInk.region` and `Region.row_meets_ink`). |
+| 6690 | MuPDF culls round dots and off-page lone paths from clipped renders | Vector click (`model/vector_paths/probe.py`, D8). |
+| 6702 | MuPDF hairlines render differently in every clip | Vector click oracle and gate (`model/vector_paths/probe.py`, `test_scripts/test_vector_real_ink.py`). |
+| 6714 | `insert_pdf` mutates its SOURCE (strips widget `/P`, dirties it); a serialization without `no_new_id` rewrites the source's trailer `/ID` |  |
+| 6721 | A decrypting read (`encryption=NONE`) of an authenticated encrypted live handle rewrites its `/ID` and breaks its next KEEP save (B7 drafts 1b) |  |
+| 6728 | `xref_object` / `xref_get_key` raise on a slot a sparse xref table does not list; the serializer raises on an unloadable object (B7 drafts 2) |  |
+| 6735 | A byte regex over a re-serialized snapshot is the wrong exclusivity test for an in-place stream write (B7 drafts 2, D16) |  |
+| 6742 | `/Resources null` inherits in MuPDF: a page-tree walk that tests key presence stops too early (B7 drafts 2 review r2) |  |
+| 6749 | A full `garbage=0` copy is not object-identical: indirect `/Length` becomes direct and unknown trailer keys vanish (B7 drafts 3) |  |
+| 6756 | Snapshot dedup that shares equal bytes loses a boundary's bookkeeping once bytes are frozen (`no_new_id=1`) (B7 drafts 3) |  |
+| 6763 | A render-process source keyed by the render revision serves a newer revision under the older key (B7 drafts 4a, D17) |  |
+| 6770 | A reply dropped because only its source went stale stalls the render batch and the thumbnail pass (B7 drafts 4a, D29) |  |

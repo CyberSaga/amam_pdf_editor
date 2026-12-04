@@ -175,7 +175,8 @@ def test_clean_document_lazy_source_and_revision_guard():
     with fitz.open(stream=snapshot(), filetype='pdf') as doc:
         controller.model = SimpleNamespace(doc=doc, password='secret',
             get_active_session_id=lambda: 's', session_has_unsaved_changes=lambda sid: False,
-            get_session_meta=lambda sid: {'path': str(Path(__file__))})
+            get_session_meta=lambda sid: {'path': str(Path(__file__))},
+            published_revision=lambda: ('s', 1, (1, 1)))  # D17 stamp: fixed, so only the render revision moves here
         controller._render_revision_by_session = {'s': 1}
         captures = []
         controller.capture_worker_snapshot_bytes = lambda: captures.append('capture') or snapshot()

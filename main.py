@@ -279,7 +279,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         if controller is not None:
             if getattr(controller, "_window_context_released", False):
                 return False
-            if controller._write_busy():  # a transaction holds the document: nothing is torn down until it ends
+            if controller._transaction_holds_document():  # a transaction holds the document: nothing is torn down until it ends
                 from PySide6.QtCore import QTimer
 
                 QTimer.singleShot(100, lambda: _release_window(controller, model))
