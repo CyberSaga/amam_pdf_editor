@@ -39,7 +39,9 @@ STRIP_RE = re.compile(
     r"|(?:不再|不|無|不用)需要你(?:來)?(?:決定|確認|批准)?"
     r"|不用你(?:來)?(?:決定|確認)"
     r"|你(?:之前|先前|已經|曾)?說過"
-    r"|沒有(?:要|需要)?等你決定"
+    r"|沒(?:有)?(?:要|需要|在|去|照[^，,。！？\n]{0,10})?等你(?:決定|確認|回覆)?"
+    r"|(?:沒(?:有)?|不|不會|並未)替你(?:選|決定|批准|核准|確認)"
+    r"|(?:原本|本來)(?:就)?由你(?:掌握|控制)"
 )
 STRIP_EN_RE = re.compile(r"\b(?:no|nothing)\b[^.?!\n]{0,40}\bneeds? your\b", re.I)
 
@@ -138,6 +140,9 @@ def decide(message: str, *, stop_hook_active: bool, allowed: set[str]) -> str | 
     return (
         f"OWNER-ASK GUARD ({HOOK}): this message asks the owner outside the decision queue "
         f"(plans/owner-load-reduction.md §3.2):\n{shown}{more}\n"
+        "This guard only checks your wording — do NOT use this retry to start unrequested "
+        "work, edits, or background tasks; if the owner only asked a question or status, "
+        "just rewrite the reply without the ask and stop. "
         "For each one: if it is internal (I: mechanism, data structure, threshold, which model) or "
         "process (P), decide it yourself and log it in plans/<feature>-decisions.md; do not ask. "
         "Lane commits and gated pushes under §3.8 are standing, not questions. If it changes what the "

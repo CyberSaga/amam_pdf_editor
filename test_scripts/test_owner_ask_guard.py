@@ -72,6 +72,11 @@ NOT_ASKS = [
     "I should note that the cache was cold.",
     "決定：照交接文件，用獨立模式。",
     "你已經選了 B，所以我照 B 做。",
+    "我沒有替你選，也沒有套用任何一項。",
+    "我不會替你決定這件事。",
+    "我沒有照這個意思等你。",
+    "沒有在等你回覆。",
+    "這代表啟動時機原本由你掌握。",
 ]
 
 
@@ -120,6 +125,26 @@ def test_ask_outside_the_brief_block_is_blocked(queue: Path) -> None:
     reason = guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue))
     assert reason and "要不要順便 push" in reason
     assert "owner_ask.py add" in reason and "decisions.md" in reason
+
+
+def test_block_reason_forbids_starting_unrequested_work(queue: Path) -> None:
+    msg = "要現在啟動 Opus 實作續跑，需要你把 session 切回 Opus（`/model`）。"
+    reason = guard.decide(msg, stop_hook_active=False, allowed=oa.brief_lines(queue))
+    assert reason is not None
+    assert "do NOT use this retry to start unrequested work" in reason
+    assert "rewrite the reply without the ask and stop" in reason
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我沒有頭緒，等你決定。",
+        "這件事由你決定。",
+        "要我替你選一個嗎？",
+    ],
+)
+def test_similar_real_asks_still_caught(text: str) -> None:
+    assert guard.ask_sentences(text), text
 
 
 def test_unknown_or_answered_id_does_not_exempt(queue: Path) -> None:
