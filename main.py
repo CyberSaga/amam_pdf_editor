@@ -460,7 +460,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         from PySide6.QtCore import QEvent, QObject, QTimer
 
         class _CloseWatcher(QObject):
-            def eventFilter(self, obj: Any, event: Any) -> bool:
+            def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802 - QObject virtual override
                 if event.type() == QEvent.Close:
                     QTimer.singleShot(0, _try_promote_secondary)
                 return False

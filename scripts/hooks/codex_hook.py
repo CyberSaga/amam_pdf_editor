@@ -46,10 +46,14 @@ import pre_paste_gate as paste  # noqa: E402
 import retry_cap_footer as footer  # noqa: E402
 import ruff_on_edit as roe  # noqa: E402
 import shell_edit_guard as edit_guard  # noqa: E402
+import shell_read_guard as read_guard  # noqa: E402
 import stop_latch as latch  # noqa: E402
 
 HOOK = "codex_hook"
 MTIME_SLACK = 1.0
+BIG_FILE_LINE_LIMIT = 1500
+_PS_WINDOW_FLAGS = {"-totalcount", "-first", "-head", "-tail", "-last"}
+_WHOLE_READERS = {"cat", "nl", "more", "less", "type", "get-content", "gc"}
 
 RUFF_FORMAT_RE = re.compile(
     r"""(?:^|[;&|(`]|\bthen\s|\bdo\s)\s*"""
@@ -87,6 +91,52 @@ def _ruff_format_snippets(command: str) -> list[str]:
     return out
 
 
+def _big_file_read_violations(command: str, cwd: str) -> list[str]:
+    """Deny plain unwindowed whole-file reads of git-tracked files > 1,500 lines."""
+    if not command or not cwd:
+        return []
+    out: list[str] = []
+    cds: tuple[str, ...] = ()
+    for orig, masked in read_guard._statements(command):
+        cd = edit_guard.CD_RE.match(masked)
+        if cd:
+            cds = (*cds, edit_guard._word_at(orig, cd.end()))
+            continue
+        if edit_guard.REDIR_RE.search(masked):
+            continue
+        stages = read_guard._stages(orig, masked)
+        if len(stages) != 1:
+            continue
+        reader = read_guard._reader_operands(stages[0])
+        if reader is None:
+            continue
+        kind, operands = reader
+        low_kind = kind.lower()
+        if low_kind not in _WHOLE_READERS or not operands:
+            continue
+        if low_kind in read_guard.PS_READERS and any(t.lower() in _PS_WINDOW_FLAGS for t in stages[0][1:]):
+            continue
+        base: Path | None = Path(cwd)
+        for c in cds:
+            base = edit_guard._resolve(c, base) if c and c != "-" else None
+        for op in operands:
+            p = edit_guard._resolve(op, base)
+            if p is None or p.suffix.lower() in read_guard.BINARY_SUFFIXES:
+                continue
+            if not edit_guard.git_tracked(p):
+                continue
+            try:
+                line_count = len(p.read_bytes().splitlines())
+            except OSError:
+                continue
+            if line_count > BIG_FILE_LINE_LIMIT:
+                out.append(
+                    f"whole-file read of {op} ({line_count} lines > {BIG_FILE_LINE_LIMIT}): "
+                    "use `Get-Content <file> | Select-Object -Skip <A-1> -First 300` (AGENTS.md Context loading)."
+                )
+    return out
+
+
 def shell_violations(command: str, cwd: str) -> list[str]:
     """Reason blocks for every rule a Codex shell command breaks (empty when clean)."""
     blocks: list[str] = []
@@ -112,6 +162,9 @@ def shell_violations(command: str, cwd: str) -> list[str]:
             "scratch files are not affected."
         )
         blocks.append("\n".join(lines))
+    big_reads = _big_file_read_violations(command, cwd)
+    if big_reads:
+        blocks.extend(big_reads)
     return blocks
 
 

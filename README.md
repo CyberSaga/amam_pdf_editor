@@ -52,7 +52,6 @@ development environment.
 - Traditional Chinese README: `docs/README.zh-TW.md`
 - Security policy: `SECURITY.md`
 - Contribution guide: `CONTRIBUTING.md`
-- Test script index: `test_scripts/TEST_SCRIPTS.md`
 
 ## Requirements
 
@@ -93,13 +92,13 @@ python main.py
 ## Test
 
 ```text
-.venv\Scripts\python -m pytest test_scripts/
+.venv\Scripts\python.exe scripts/run_suite.py
 ```
 
 For coverage:
 
 ```text
-.venv\Scripts\python -m pytest test_scripts/ --cov --cov-report=term-missing
+.venv\Scripts\python.exe scripts/run_suite.py --cov
 ```
 
 ## License

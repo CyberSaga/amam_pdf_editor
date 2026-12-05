@@ -312,7 +312,7 @@ class _MemoryStore:
     def value(self, key, default=None, type=None):  # noqa: A002 - QSettings signature
         return self._data.get(key, default)
 
-    def setValue(self, key, value) -> None:
+    def setValue(self, key, value) -> None:  # noqa: N802 - QSettings stub interface
         self._data[key] = value
 
     def remove(self, key) -> None:

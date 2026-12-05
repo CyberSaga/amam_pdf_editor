@@ -24,7 +24,7 @@ rules of the Claude hooks in `scripts/hooks/` (`.claude/settings.json`) in Codex
 
 | Event (matcher) | Rule | Answer |
 |---|---|---|
-| PreToolUse `Bash` | Denies bare `pytest`, and pytest on any interpreter other than `.venv`. Denies the whole suite in one pytest process (`pytest test_scripts/`, or pytest without a file); use `scripts/run_suite.py`. Denies `taskkill`, `pkill`, `Stop-Process` and `kill -9` in every thread: Codex sessions run unattended. Denies `ruff format` (`--check` and `--diff` pass). Denies in-place shell edits of git-tracked files (`sed -i`, `perl -i`, `>`, `tee`, `Set-Content`, `Out-File`, `[IO.File]::WriteAll*`); use apply_patch or a `newline=''` Python edit. | deny |
+| PreToolUse `Bash` | Denies bare `pytest`, and pytest on any interpreter other than `.venv`. Denies the whole suite in one pytest process (`pytest test_scripts/`, or pytest without a file); use `scripts/run_suite.py`. Denies `taskkill`, `pkill`, `Stop-Process` and `kill -9` in every thread: Codex sessions run unattended. Denies `ruff format` (`--check` and `--diff` pass). Denies `git ... --no-verify` and `git push --force` / `-f`. Denies in-place shell edits of git-tracked files (`sed -i`, `perl -i`, `>`, `tee`, `Set-Content`, `Out-File`, `[IO.File]::WriteAll*`); use apply_patch or a `newline=''` Python edit. Denies unwindowed whole-file reads of tracked files > 1,500 lines. | deny |
 | PreToolUse `collaborationspawn_agent` | Denies the spawn while the stop latch is armed. | deny |
 | PostToolUse `apply_patch` | Runs ruff on the `.py` files the patch added, updated or moved to. Paths may be absolute or relative to cwd; only files inside the project count. Deletions and failed patches are skipped. | block with the findings |
 | PostToolUse `Bash` | Runs ruff on every `.py` changed since the PreToolUse stamp of the same call (shell-run edit scripts). | block with the findings |
@@ -65,13 +65,13 @@ session_id, so the latch covers them too. Ruff stamps reuse `ruff_on_edit.py`'s
 - **Shell-read deny** (`shell_read_guard.py`, applied from `shell_edit_guard.main()`): Claude only.
   Codex reads through the shell by design (AGENTS.md Tools), and this dispatcher calls
   `shell_edit_guard.violations()`, which does not include it.
-- Not yet built (separate gap-map rows): the git-write deny, the whole-file-read deny for the big
-  files, the pytest concurrency lock, plan re-injection on compact, and read-only enforcement for
+- Not yet built (separate gap-map rows): general `git add|commit|push` owner-gate deny,
+  the pytest concurrency lock, plan re-injection on compact, and read-only enforcement for
   the reader and reviewer roles.
 
 ## Registration choices
 
-- PreToolUse matches `^(Bash|collaborationspawn_agent)$`. `apply_patch` is left out because no
+- PreToolUse matches `^(Bash|collaborationspawn_agent|spawn_agent)$`. `apply_patch` is left out because no
   rule acts before a patch, and leaving it out saves a process per edit. The anchored form is
   unverified in a live run.
 - SubagentStop is not registered: no ported rule targets it. The Stop gates are the main

@@ -39,10 +39,9 @@ repository。安全政策與漏洞回報範圍請見 `SECURITY.md`。
 
 - 功能行為：`docs/FEATURES.md`
 - 架構與邊界：`docs/ARCHITECTURE.md`
-- 問題歷程與修正：`docs/solutions.md`
+- 問題歷程與修正：`docs/history/solutions.md`
 - 安全政策：`SECURITY.md`
 - 貢獻指南：`CONTRIBUTING.md`
-- 測試腳本索引：`test_scripts/TEST_SCRIPTS.md`
 
 ## 環境需求
 
@@ -69,7 +68,7 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r optional-requirements.txt
 ```
 
-OCR 說明：OCR 功能使用 Surya，需安裝 `surya-ocr`（選用 `torch`）。請執行 `pip install surya-ocr torch` 或使用 `optional-requirements.txt`。GPU 會自動優先使用（CUDA → MPS → CPU），並可在 OCR 對話框中手動設定。
+OCR 說明：OCR 功能使用 Surya，需安裝 `surya-ocr`（選用 `torch`）。請執行 `.venv\Scripts\python -m pip install -r ocr-requirements.txt`。GPU 會自動優先使用（CUDA → MPS → CPU），並可在 OCR 對話框中手動設定。
 
 ## 執行
 
@@ -82,7 +81,7 @@ python main.py
 重新打包前，先刷新建置環境相依套件，確保輸出的執行檔符合 `requirements.txt`：
 
 ```text
-.venv\Scripts\python -m pip install -U "Pillow>=12.2.0" numpy
+.venv\Scripts\python -m pip install -U "Pillow>=13.0.0" numpy
 ```
 
 ```text

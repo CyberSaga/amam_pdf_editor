@@ -38,8 +38,8 @@ unless the user explicitly asks.
 ## What Counts as In-Scope
 
 - The specific change the user described.
-- Test(s) required by the red-light-first protocol (CLAUDE.md §5.1) for that change.
-- Doc updates required by the Definition of Done (CLAUDE.md §7) for that change.
+- Test(s) required by the red-light-first protocol (`CLAUDE.md` / `AGENTS.md` Workflow) for that change.
+- Doc updates required by the Definition of Done (`CLAUDE.md` / `AGENTS.md` Workflow) for that change.
 - Fixing lint/type errors you introduced in your own diff.
 
 ## What Counts as Out-of-Scope

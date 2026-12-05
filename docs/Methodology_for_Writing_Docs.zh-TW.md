@@ -12,9 +12,6 @@
 - `docs/README.zh-TW.md`
 - `docs/FEATURES.md`
 - `docs/ARCHITECTURE.md`
-- `docs/架構.txt`
-- `docs/solutions.md`
-- `test_scripts/TEST_SCRIPTS.md`
 
 此檔案為繁體中文版本。英文版請見：
 
@@ -59,7 +56,7 @@
 避免：
 
 - 深入實作細節 (放到 `docs/ARCHITECTURE.md`)
-- 大量疑難排解 (用 `docs/solutions.md`)
+- 大量疑難排解 (用 `docs/PITFALLS.md` / `docs/history/solutions.md`)
 
 ### 2.2 `docs/README.zh-TW.md`
 
@@ -98,42 +95,6 @@
 - 放在該章節旁邊，不要把所有圖集中在文件最上面
 - 在圖旁邊寫清楚關鍵不變條件 (例如「絕不修改 live document」)
 
-### 2.5 `docs/架構.txt`
-
-目的：給貢獻者快速掃描的「資料夾/檔案地圖」(純文字，易於瀏覽)。
-
-應包含：
-
-- 檔案/資料夾清單與「各自放什麼」
-- 指向 `docs/ARCHITECTURE.md` 的權威章節連結/提示
-
-避免：
-
-- 重複完整架構解釋
-- 重複功能語意 (改用連結)
-
-### 2.6 `docs/solutions.md`
-
-目的：營運/維運知識庫，回答「X 壞了怎麼辦」。
-
-應包含：
-
-- 症狀、根因、實際修復步驟
-- 已知環境/設定的坑
-
-避免：
-
-- 沒有可執行動作的設計理念
-
-### 2.7 `test_scripts/TEST_SCRIPTS.md`
-
-目的：測試/基準/驗證腳本的索引與執行方式。
-
-應包含：
-
-- 每個腳本驗證什麼 (workflow, integrity, benchmark)
-- headless 跑法 (Qt env vars)、預期時間、輸出位置
-
 ---
 
 ## 3. 功能文件放置規則
@@ -156,7 +117,6 @@
    - 從 `docs/FEATURES.md` 連結過去 (不要在 README 重複整份清單)
 
 4. 新增腳本 (benchmark, validator)
-   - 加到 `test_scripts/TEST_SCRIPTS.md`
    - 若腳本是功能契約的一部分，從 `docs/ARCHITECTURE.md` 連結過去
 
 ---
@@ -181,6 +141,4 @@
 
 - [ ] 使用者可見行為有變：更新 `docs/FEATURES.md`
 - [ ] 管線/執行緒/cache 有變：更新 `docs/ARCHITECTURE.md` (流程複雜就加圖)
-- [ ] 資料夾/入口點有變：更新 `docs/架構.txt`
-- [ ] 新增或變更腳本：更新 `test_scripts/TEST_SCRIPTS.md`
 - [ ] 文件可在 GitHub 正常顯示，且為 UTF-8

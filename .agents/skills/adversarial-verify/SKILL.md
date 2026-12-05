@@ -64,3 +64,4 @@ When verification changes your conclusion, include a brief note:
 
 When verification confirms your conclusion, no special output is needed — just
 present normally. The skill is invisible when it doesn't change anything.
+*(Codex / `AGENTS.md` override: final reports in Codex sessions always carry an explicit `Verified: <what you tried to refute> -> <result>` line.)*

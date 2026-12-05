@@ -12,9 +12,6 @@ Canonical docs (keep these accurate):
 - `docs/README.zh-TW.md`
 - `docs/FEATURES.md`
 - `docs/ARCHITECTURE.md`
-- `docs/架構.txt`
-- `docs/solutions.md`
-- `test_scripts/TEST_SCRIPTS.md`
 
 This file is the English version. For Traditional Chinese, see:
 
@@ -59,7 +56,7 @@ Include:
 Avoid:
 
 - deep implementation details (put those in `docs/ARCHITECTURE.md`)
-- long troubleshooting lists (use `docs/solutions.md`)
+- long troubleshooting lists (use `docs/PITFALLS.md` / `docs/history/solutions.md`)
 
 ### 2.2 `docs/README.zh-TW.md`
 
@@ -98,42 +95,6 @@ When adding a workflow graph:
 - keep it close to the relevant section (don't centralize all diagrams at the top)
 - call out key invariants near the graph (e.g., "never mutate the live document")
 
-### 2.5 `docs/架構.txt`
-
-Purpose: a terse, human-scannable map for contributors (especially when they prefer plain text).
-
-Include:
-
-- file/folder inventory and "what lives where"
-- pointers to the authoritative sections of `docs/ARCHITECTURE.md`
-
-Avoid:
-
-- duplicating full architecture explanations
-- duplicating feature semantics (link instead)
-
-### 2.6 `docs/solutions.md`
-
-Purpose: operational knowledge and "what to do when X breaks".
-
-Include:
-
-- failure symptoms, root causes, and the actual fix steps
-- known tricky environment/setup issues
-
-Avoid:
-
-- design rationales without an operational action
-
-### 2.7 `test_scripts/TEST_SCRIPTS.md`
-
-Purpose: index of test/benchmark scripts and how to run them.
-
-Include:
-
-- what each script validates (workflow, integrity, benchmark)
-- how to run headless (Qt env vars), expected runtime, and where outputs go
-
 ---
 
 ## 3. Feature-Specific Docs Placement
@@ -156,7 +117,6 @@ Use this routing so readers can find information quickly:
    - Link to it from `docs/FEATURES.md` (do not duplicate the list in README)
 
 4. New scripts (benchmarks, validators)
-   - Add them to `test_scripts/TEST_SCRIPTS.md`
    - If the script is a "contract" for a feature, link to it from `docs/ARCHITECTURE.md`
 
 ---
@@ -181,6 +141,4 @@ Use this routing so readers can find information quickly:
 
 - [ ] updated `docs/FEATURES.md` for user-visible behavior changes
 - [ ] updated `docs/ARCHITECTURE.md` for pipeline / threading / caching changes (with a graph if non-trivial)
-- [ ] updated `docs/架構.txt` if folders/entrypoints moved or a new major workflow was added
-- [ ] updated `test_scripts/TEST_SCRIPTS.md` if a new script was added or run steps changed
 - [ ] docs remain UTF-8 and render correctly on GitHub

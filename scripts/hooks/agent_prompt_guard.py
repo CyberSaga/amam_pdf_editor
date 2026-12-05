@@ -62,6 +62,16 @@ KILL_RE = re.compile(
     r"""(?P<cmd>taskkill\b|pkill\b|killall\b|Stop-Process\b|kill\s+-(?:9|KILL|TERM|\d+)\b)""",
     re.I | re.M,
 )
+GIT_NO_VERIFY_RE = re.compile(
+    r"""(?:^|[;&|(`]|\bthen\s|\bdo\s)\s*"""
+    r"""(?:git(?:\.exe)?)\b[^\n`;&|()]*?\s--no-verify(?=\s|$)""",
+    re.M,
+)
+GIT_FORCE_PUSH_RE = re.compile(
+    r"""(?:^|[;&|(`]|\bthen\s|\bdo\s)\s*"""
+    r"""(?:git(?:\.exe)?)\b[^\n`;&|()]*?\bpush\b[^\n`;&|()]*?\s(?:--force(?!-with-lease|-if-includes)|-f)(?=\s|$)""",
+    re.M,
+)
 NEGATION_RE = re.compile(
     r"\b(?:never|not|don'?t|dont|do\s+not|no|forbid(?:den)?|without|avoid|must\s+not)\b"
     r"|禁止|不要|不得|不可|不准|別",
@@ -85,6 +95,8 @@ RULES = {
     "system-python": "pytest must run on the repo venv: `.venv\\Scripts\\python.exe -m pytest <file>`",
     "whole-suite": "the whole suite runs only through `.venv\\Scripts\\python.exe scripts/run_suite.py` (never `pytest test_scripts/` or pytest without a file: a hang there cannot be ended from inside)",
     "process-kill": "no taskkill/pkill/Stop-Process in agent work: one pytest at a time, foreground, output to a file; run_suite.py owns the kills",
+    "git-no-verify": "never pass `--no-verify` to git commands (CLAUDE.md / AGENTS.md Workflow)",
+    "git-force-push": "never force-push (`git push --force` / `-f`); use `--force-with-lease` only if explicitly asked by the owner",
 }
 
 
@@ -253,6 +265,14 @@ def _prompt_text(tool_name: str, tool_input: dict) -> str:
     return "\n".join(parts)
 
 
+def _git_violations(text: str) -> list[Violation]:
+    out: list[Violation] = []
+    for kind, pattern in (("git-no-verify", GIT_NO_VERIFY_RE), ("git-force-push", GIT_FORCE_PUSH_RE)):
+        for m in pattern.finditer(text):
+            out.append(Violation(kind, m.group(0).strip()[:160]))
+    return out
+
+
 def violations(tool_name: str, tool_input: dict, in_subagent: bool = False) -> list[Violation]:
     """Every rule the tool call breaks (empty when clean)."""
     found: list[Violation] = []
@@ -261,6 +281,7 @@ def violations(tool_name: str, tool_input: dict, in_subagent: bool = False) -> l
         if command:
             pytest_text, kill_text = _shell_text(command)
             found = _pytest_violations(pytest_text, original=_strip_heredocs(command))
+            found += _git_violations(kill_text)
             if in_subagent:
                 found += _kill_violations(kill_text, negation_lifts=False)
     elif tool_name in PROMPT_TOOLS:

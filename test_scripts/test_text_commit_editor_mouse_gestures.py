@@ -1524,13 +1524,9 @@ def test_origin_patch_comments_describe_the_source_span_not_the_open_rect() -> N
 
 def test_rotated_move_docs_no_longer_list_the_fixed_limits_as_open() -> None:
     """Round 7 round 2 / DOC-2: ROT fixed the ``/Rotate`` clamp (``_proxy_visual_extent``) and the
-    ``editing_rect`` derivation (``_proxy_corner_offset``), but three docs kept listing both as open
-    known limitations (the round 6 bullet in the structure doc, the round 6 PITFALLS entry, and the
-    task 13 follow-ups (a)/(b) in TODOS).  This pins the docs to the fix."""
+    ``editing_rect`` derivation (``_proxy_corner_offset``), and docs were updated to match
+    (``docs/架構.txt`` has since been retired).  This pins PITFALLS and TODOS to the fix."""
     root = Path(__file__).resolve().parents[1]
-    arch = (root / "docs/架構.txt").read_bytes().decode("utf-8", errors="replace")
-    assert "已知限制：/Rotate" not in arch, "structure doc still lists the /Rotate limit as open"
-    assert "_proxy_corner_offset" in arch and "_proxy_visual_extent" in arch
 
     pitfalls = (root / "docs/PITFALLS.md").read_bytes().decode("utf-8", errors="replace")
     assert "**Known limits (not fixed):** on `/Rotate` pages the grip" not in pitfalls, (

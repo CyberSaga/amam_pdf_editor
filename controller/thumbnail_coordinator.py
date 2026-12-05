@@ -3,8 +3,8 @@ from __future__ import annotations
 import os
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import fitz
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot

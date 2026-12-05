@@ -582,3 +582,55 @@ def test_done_gate_is_silent_while_the_stop_latch_is_armed(repo: Path, env: dict
     # a fresh go-ahead lifts the latch and the gate speaks again
     assert _run("UserPromptSubmit", dict(prompt, prompt="ok, go ahead"), env) is None
     assert "DONE GATE" in _block_reason(_run("Stop", stop, env))
+
+
+@pytest.mark.parametrize(
+    ("command", "needle"),
+    [
+        ("git commit --no-verify -m x", "--no-verify"),
+        ("git push --no-verify", "--no-verify"),
+        ("git push --force origin main", "force"),
+        ("git push -f origin main", "force"),
+    ],
+)
+def test_pre_bash_denies_git_bypass_and_force_push(command: str, needle: str, env: dict[str, str]) -> None:
+    reason = _deny_reason(_run("PreToolUse", _bash_pre(command), env))
+    assert needle in reason.lower()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m 'ok'",
+        "git push origin main",
+        "git push --force-with-lease origin main",
+        'rg -n "--no-verify" docs',
+    ],
+)
+def test_pre_bash_allows_safe_git_commands(command: str, env: dict[str, str]) -> None:
+    assert _run("PreToolUse", _bash_pre(command), env) is None
+
+
+def test_pre_bash_denies_unwindowed_whole_read_of_huge_tracked_file(repo: Path, env: dict[str, str]) -> None:
+    big = repo / "huge.py"
+    big.write_text("x = 1\n" * 1600, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "huge.py"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "add huge"],
+        check=True,
+        capture_output=True,
+    )
+
+    for bad in ("cat huge.py", "Get-Content huge.py", "gc huge.py"):
+        reason = _deny_reason(_run("PreToolUse", _bash_pre(bad, cwd=repo), env))
+        assert "1,500" in reason or "1500" in reason, bad
+
+    for ok in (
+        "Get-Content huge.py | Select-Object -Skip 10 -First 50",
+        "Get-Content huge.py -TotalCount 50",
+        "Get-Content huge.py -Tail 40",
+        "sed -n '1,50p' huge.py",
+        "head -n 50 huge.py",
+        "cat huge.py | rg x",
+    ):
+        assert _run("PreToolUse", _bash_pre(ok, cwd=repo), env) is None, ok

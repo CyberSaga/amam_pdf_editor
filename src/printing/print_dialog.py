@@ -99,7 +99,7 @@ class UnifiedPrintDialog(QDialog):
     def result_data(self) -> UnifiedPrintDialogResult | None:
         return self._result
 
-    def eventFilter(self, watched, event):
+    def eventFilter(self, watched, event):  # noqa: N802 - QObject virtual override
         if watched is self.preview_label:
             if event.type() == QEvent.Resize:
                 self._safe_render_preview()

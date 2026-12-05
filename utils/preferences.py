@@ -3,8 +3,9 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, Protocol
+from typing import Protocol
 
 from utils.app_identity import APP as _APP, LEGACY_APP as _LEGACY_APP, LEGACY_ORG as _LEGACY_ORG, ORG as _ORG
 from utils.ocr_types import OcrDevice, OcrLanguage
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 class _SettingsLike(Protocol):
     def value(self, key: str, default=None, type=None): ...  # noqa: A002
-    def setValue(self, key: str, value) -> None: ...
+    def setValue(self, key: str, value) -> None: ...  # noqa: N802 - QSettings protocol
 
 
 _OCR_DEVICE_KEY = "ocr/device"

@@ -45,11 +45,10 @@ repository owner is authorized to administer and scan this repository. See
 
 - Feature behavior: `docs/FEATURES.md`
 - Architecture and boundaries: `docs/ARCHITECTURE.md`
-- Issue history and fixes: `docs/solutions.md`
+- Issue history and fixes: `docs/history/solutions.md`
 - Doc update methodology (contributors): `docs/Methodology_for_Writing_Docs.md`
 - Security policy: `SECURITY.md`
 - Contribution guide: `CONTRIBUTING.md`
-- Test script index: `test_scripts/TEST_SCRIPTS.md`
 
 ## 3. Requirements
 
@@ -76,7 +75,7 @@ Optional dependencies:
 .venv\Scripts\python -m pip install -r optional-requirements.txt
 ```
 
-OCR note: The OCR feature uses Surya and requires `surya-ocr` and (optionally) `torch`. Install via `pip install surya-ocr torch` or use `optional-requirements.txt`. GPU is automatically prioritized (CUDA → MPS → CPU) and is user-configurable in the OCR dialog.
+OCR note: The OCR feature uses Surya and requires `surya-ocr` and (optionally) `torch`. Install via `.venv\Scripts\python -m pip install -r ocr-requirements.txt`. GPU is automatically prioritized (CUDA → MPS → CPU) and is user-configurable in the OCR dialog.
 
 ## 5. Run
 
@@ -96,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File scripts\windows_file_association.ps1
 Before rebuilding the packaged app, refresh the build environment dependencies so the shipped artifact matches `requirements.txt`:
 
 ```text
-.venv\Scripts\python -m pip install -U "Pillow>=12.2.0" numpy
+.venv\Scripts\python -m pip install -U "Pillow>=13.0.0" numpy
 ```
 
 ```text

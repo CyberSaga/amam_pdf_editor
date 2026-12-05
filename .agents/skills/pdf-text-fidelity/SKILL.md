@@ -29,7 +29,7 @@ description: 修正、測試或規劃本 PDF Editor 的真文字編輯保真問�
 
 ## 按需讀取
 
-- 延續這批案例、定位已知線索或交接：讀 [evidence.md](references/evidence.md)，再開其相關原始紀錄；不要載入全部歷史。
+- 延續這批案例、定位已知線索或交接：讀 `test_scripts/fixtures/true_text_corpus/manifest.json` 與 `docs/experiments/`，不要載入全部歷史。
 - 寫測試、改引擎、做畫面驗收：讀 [acceptance.md](references/acceptance.md)。
 - 使用 TypeSafe 判斷交接宣告是否有證據支持：讀 [typesafe.md](references/typesafe.md)。送給 Jev 的指令、問題、criteria、候選標籤與證據摘要一律用英文；PDF 原文可保留為精確資料，但另提供英文 gloss。只做精確計算或像素檢查時不需要模型。
 

@@ -1,8 +1,10 @@
 # PDF Standards Compliance
 
 This document records which PDF standard(s) the editor's output targets and how
-that is verified. References for the standards themselves are in
-[`docs/pdf_standards.txt`](pdf_standards.txt) (pdfa.org, pdf-tools.com, Wikipedia).
+that is verified. Standards references:
+<https://pdfa.org/pdf-standards/>,
+<https://www.pdf-tools.com/docs/knowledge/pdf-standards/>,
+<https://en.wikipedia.org/wiki/PDF>.
 
 ## Target standard
 
@@ -72,7 +74,7 @@ exactly this, transparently on open (there is no manual action):
 ## How to verify
 
 ```
-pytest test_scripts/test_pdf_compliance.py
+.venv\Scripts\python.exe -m pytest test_scripts/test_pdf_compliance.py -q --tb=short
 ```
 
 The suite proves:

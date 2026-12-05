@@ -1,0 +1,177 @@
+"""Structural repository conventions converted from AGENTS.md/CLAUDE.md prose.
+
+Pure AST/filesystem checks: fast, no Qt/PyMuPDF required. Each check is paired
+with a synthetic negative test proving it catches violations rather than passing
+vacuously.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PROD_ROOTS = ("model", "controller", "view", "utils", "src")
+
+
+def _prod_py_files() -> list[Path]:
+    files = [REPO_ROOT / "main.py"]
+    for root_name in PROD_ROOTS:
+        root = REPO_ROOT / root_name
+        if root.is_dir():
+            files.extend(
+                sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+            )
+    return files
+
+
+def find_basicconfig_calls(path: Path, source: str | None = None) -> list[int]:
+    """Return 1-based line numbers of ``logging.basicConfig(...)`` calls in *path*."""
+    text = source if source is not None else path.read_text(encoding="utf-8-sig")
+    tree = ast.parse(text)
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "basicConfig"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "logging"
+            ):
+                lines.append(node.lineno)
+    return sorted(lines)
+
+
+def find_missing_init_dirs(repo_root: Path) -> list[str]:
+    """Return POSIX paths of subpackages containing ``.py`` files without ``__init__.py``."""
+    missing: list[str] = []
+    for root_name in PROD_ROOTS:
+        base = repo_root / root_name
+        if not base.is_dir():
+            continue
+        dirs = [base, *(d for d in sorted(base.rglob("*")) if d.is_dir())]
+        for d in dirs:
+            if "__pycache__" in d.parts:
+                continue
+            # `src` is an intentional PEP 420 namespace parent (pyproject.toml).
+            if d == repo_root / "src":
+                continue
+            if any(d.glob("*.py")) and not (d / "__init__.py").is_file():
+                missing.append(d.relative_to(repo_root).as_posix())
+    return missing
+
+
+def expected_pitfalls_index(pitfalls_text: str) -> str:
+    """Compute expected ``docs/PITFALLS_INDEX.md`` content from ``docs/PITFALLS.md``."""
+    lines = pitfalls_text.splitlines()
+    entries: list[tuple[int, str, str]] = []
+    for i, line in enumerate(lines, start=1):
+        if line.startswith("## "):
+            entries.append((i, line[3:].strip(), ""))
+        elif entries and not entries[-1][2]:
+            m = re.match(r"\*\*Area:\*\*\s*(.+)", line.strip())
+            if m:
+                entries[-1] = (entries[-1][0], entries[-1][1], m.group(1).strip())
+    out = [
+        "# PITFALLS index (generated — do not edit)",
+        "",
+        f"Regenerate: `python scripts/build_pitfalls_index.py` · {len(entries)} entries.",
+        "Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.",
+        "",
+        "| Line | Title | Area |",
+        "|---|---|---|",
+    ]
+    out += [f"| {n} | {title} | {area} |" for n, title, area in entries]
+    return "\n".join(out) + "\n"
+
+
+def tool_manager_registered_classes(source: str) -> set[str]:
+    """Return class names assigned to ``self.<attr> = <Tool>(...)`` in ``ToolManager.__init__``."""
+    tree = ast.parse(source)
+    found: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "ToolManager":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    for sub in ast.walk(item):
+                        if (
+                            isinstance(sub, ast.Assign)
+                            and isinstance(sub.value, ast.Call)
+                            and isinstance(sub.value.func, ast.Name)
+                        ):
+                            for tgt in sub.targets:
+                                if (
+                                    isinstance(tgt, ast.Attribute)
+                                    and isinstance(tgt.value, ast.Name)
+                                    and tgt.value.id == "self"
+                                ):
+                                    found.add(sub.value.func.id)
+    return found
+
+
+def controller_init_connect_lines(source: str) -> list[int]:
+    """Return line numbers of ``.connect(...)`` calls inside ``PDFController.__init__``."""
+    tree = ast.parse(source)
+    hits: list[int] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "PDFController":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    for sub in ast.walk(item):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "connect"
+                        ):
+                            hits.append(sub.lineno)
+    return sorted(hits)
+
+
+def test_logging_basicconfig_only_in_main() -> None:
+    offenders: list[str] = []
+    for path in _prod_py_files():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel == "main.py":
+            continue
+        lines = find_basicconfig_calls(path)
+        if lines:
+            offenders.extend(f"{rel}:{ln}" for ln in lines)
+    assert not offenders, f"logging.basicConfig outside main.py: {offenders}"
+    assert find_basicconfig_calls(Path("x.py"), "import logging\nlogging.basicConfig(level=logging.INFO)\n") == [2]
+
+
+def test_every_package_dir_has_init_py(tmp_path: Path) -> None:
+    missing = find_missing_init_dirs(REPO_ROOT)
+    assert not missing, f"Package dirs missing __init__.py: {missing}"
+
+    pkg = tmp_path / "model" / "new_subpkg"
+    pkg.mkdir(parents=True)
+    (pkg / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    assert find_missing_init_dirs(tmp_path) == ["model/new_subpkg"]
+
+
+def test_pitfalls_index_matches_pitfalls_md() -> None:
+    pitfalls = (REPO_ROOT / "docs" / "PITFALLS.md").read_text(encoding="utf-8")
+    index = (REPO_ROOT / "docs" / "PITFALLS_INDEX.md").read_text(encoding="utf-8")
+    expected = expected_pitfalls_index(pitfalls)
+    assert index == expected, "docs/PITFALLS_INDEX.md is stale; run scripts/build_pitfalls_index.py"
+    assert expected_pitfalls_index("## Second\n**Area:** core\n") != expected
+
+
+def test_tool_manager_only_registers_sanctioned_extensions() -> None:
+    src = (REPO_ROOT / "model" / "tools" / "manager.py").read_text(encoding="utf-8-sig")
+    allowed = {"AnnotationTool", "WatermarkTool", "SearchTool", "OcrTool"}
+    assert tool_manager_registered_classes(src) == allowed
+
+    bad = "class ToolManager:\n    def __init__(self, model):\n        self.extra = ExtraTool(model)\n"
+    assert "ExtraTool" in (tool_manager_registered_classes(bad) - allowed)
+
+
+def test_pdf_controller_init_does_not_connect_signals_before_activate() -> None:
+    src = (REPO_ROOT / "controller" / "pdf_controller.py").read_text(encoding="utf-8-sig")
+    assert controller_init_connect_lines(src) == []
+
+    bad = "class PDFController:\n    def __init__(self, m, v):\n        v.sig.connect(self._h)\n"
+    assert controller_init_connect_lines(bad) == [3]
