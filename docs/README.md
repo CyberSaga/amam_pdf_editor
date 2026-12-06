@@ -46,7 +46,6 @@ repository owner is authorized to administer and scan this repository. See
 - Feature behavior: `docs/FEATURES.md`
 - Architecture and boundaries: `docs/ARCHITECTURE.md`
 - Issue history and fixes: `docs/history/solutions.md`
-- Doc update methodology (contributors): `docs/Methodology_for_Writing_Docs.md`
 - Security policy: `SECURITY.md`
 - Contribution guide: `CONTRIBUTING.md`
 

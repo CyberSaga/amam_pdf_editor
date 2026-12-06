@@ -442,7 +442,7 @@ def test_subagent_start_injects_the_retry_cap_footer(env: dict[str, str]) -> Non
 def test_session_start_points_at_the_rulebook(env: dict[str, str]) -> None:
     out = _run("SessionStart", _fx("SessionStart", cwd=str(REPO_ROOT)), env)
     text = _context(out, "SessionStart")
-    assert "AGENTS.md" in text and "docs/codex/HOOKS.md" in text
+    assert "AGENTS.md" in text and ".codex/hooks.json" in text
 
 
 # --------------------------------------------------------------------------- Stop: pre-paste gate

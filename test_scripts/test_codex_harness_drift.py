@@ -1,4 +1,4 @@
-"""Drift guard for the Codex harness (AGENTS.md, .codex/, docs/codex/).
+"""Drift guard for the Codex harness (AGENTS.md, .codex/).
 
 Pure file checks: stdlib + pytest only, no project imports.
 """
@@ -20,8 +20,6 @@ CODEX_DIR = REPO / ".codex"
 HOOKS_JSON = CODEX_DIR / "hooks.json"
 CONFIG_TOML = CODEX_DIR / "config.toml"
 ROLES_DIR = CODEX_DIR / "agents"
-PROFILE_TEMPLATE = REPO / "docs" / "codex" / "pdf-editor.config.toml"
-README = REPO / "docs" / "codex" / "README.md"
 
 AGENTS_MAX_BYTES = 24 * 1024
 
@@ -76,7 +74,7 @@ def _load_toml(path: Path) -> dict:
 
 
 def _harness_files() -> list[Path]:
-    files = [AGENTS, HOOKS_JSON, CONFIG_TOML, PROFILE_TEMPLATE, README]
+    files = [AGENTS, HOOKS_JSON, CONFIG_TOML]
     files += sorted(ROLES_DIR.glob("*.toml"))
     return files
 
@@ -157,13 +155,6 @@ def test_role_files_pin_allowed_model_and_effort():
             f"{name}: effort {role.get('model_reasoning_effort')!r} != {want_effort}"
         )
         assert "Retry cap:" in role["developer_instructions"], f"{name}: retry-cap line missing"
-
-
-def test_profile_template_parses_and_names_implementer():
-    profile = _load_toml(PROFILE_TEMPLATE)
-    assert profile["model"] == "gpt-6.1-sol"
-    assert profile["model_reasoning_effort"] == "high"
-    assert "profile" not in profile and "profiles" not in profile
 
 
 def test_harness_stays_generic():

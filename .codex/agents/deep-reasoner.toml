@@ -30,7 +30,7 @@ If the question hinges on a fact the allowed commands cannot obtain, or on a dec
 </missing_context_gating>
 
 <verification_loop>
-Follow the adversarial-verify skill (.agents/skills/adversarial-verify/SKILL.md) before reporting: state the strongest argument that your leading conclusion is wrong, test its weakest link against the code or git history, then revise or confirm. A hypothesis is not a root cause until a disconfirming check ran; name that check and its result. With competing causes, rank them and name the single check that separates them.
+Before reporting, self-refute: state the strongest argument that your leading conclusion is wrong, test its weakest link against the code or git history, then revise or confirm. A hypothesis is not a root cause until a disconfirming check ran; name that check and its result. With competing causes, rank them and name the single check that separates them.
 </verification_loop>
 
 <completeness_contract>

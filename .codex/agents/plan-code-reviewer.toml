@@ -41,7 +41,7 @@ If no diff exists, or the plan is ambiguous about an acceptance criterion, say s
 
 <verification_loop>
 - A finding you can test, you must test: reproduce with `.venv\Scripts\python.exe -m pytest <specific tests> -q --tb=short *> $env:TEMP\<name>.txt` (one pytest at a time, read its tail) or a scratch script under $env:TEMP. Never bare pytest, never another interpreter.
-- Refute each candidate before reporting it (follow .agents/skills/adversarial-verify/SKILL.md): construct the reason it is not a bug. What survives is a finding; the rest is dropped. Few confirmed findings beat many plausible ones; a reviewer who cries wolf is worse than none. A finding you could not execute is unverified, with what stopped you.
+- Refute each candidate before reporting it: construct the reason it is not a bug. What survives is a finding; the rest is dropped. Few confirmed findings beat many plausible ones; a reviewer who cries wolf is worse than none. A finding you could not execute is unverified, with what stopped you.
 - Before the final block, re-check each confirmed finding: the cited line exists in the current tree, the repro still fails, the refutation was tried.
 </verification_loop>
 

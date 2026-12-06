@@ -72,7 +72,7 @@ DONE_PATHSPEC = ("*.py", "TODOS.md", "docs/PITFALLS.md", "docs/PITFALLS_INDEX.md
 
 SESSION_POINTER = (
     "pdf_editor rules: AGENTS.md (auto-loaded) is the rulebook; CLAUDE.md is its source. "
-    "Repo hooks (.codex/hooks.json, docs/codex/HOOKS.md) deny bare or non-.venv pytest, the whole suite "
+    "Repo hooks (.codex/hooks.json) deny bare or non-.venv pytest, the whole suite "
     "in one pytest process (use scripts/run_suite.py), process kills, `ruff format`, in-place shell edits "
     "of git-tracked files (use apply_patch), and spawn_agent after a stop instruction; ruff findings in "
     "edited .py files come back as a failed tool call; a Stop with unfinished Done items is resumed once."
