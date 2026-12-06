@@ -265,6 +265,12 @@ jobs:
           python -m pip install build setuptools wheel -c constraints-ci.txt
       - name: Show resolved environment (pin visibility)
         run: python -m pip list
+      - name: Verify pikepdf native import (BLOCKING)
+        # optional-requirements.txt pins pikepdf. The pikepdf tests skip on
+        # ImportError (local WDAC hosts block the unsigned DLLs) and
+        # _preset_options_for_env turns linearize off without it, so a broken
+        # CI install must fail here instead of silently skipping coverage.
+        run: python -c "import pikepdf; print('pikepdf', pikepdf.__version__)"
       - name: Install py-spy (supervisor native stack dumps)
         # scripts/run_suite.py runs `py-spy dump --native` on a stalled job when
         # py-spy is on PATH; without it the evidence has no native stacks and the
