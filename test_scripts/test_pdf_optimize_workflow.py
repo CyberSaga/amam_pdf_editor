@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import fitz
@@ -746,6 +747,16 @@ def test_balanced_preset_skips_cleanup_for_large_jobs(tmp_path: Path, monkeypatc
         model.close()
 
 
+def _preset_options_for_env(model, preset_name: str):
+    """Return preset options adapted when optional ``pikepdf`` cannot load."""
+    from model import pdf_optimizer
+
+    options = model.preset_optimize_options(preset_name)
+    if options.linearize and pdf_optimizer._pikepdf() is None:
+        return replace(options, linearize=False)
+    return options
+
+
 def test_extreme_preset_keeps_cleanup_and_subset_for_large_jobs(tmp_path: Path, monkeypatch) -> None:
     from model.pdf_model import PDFModel
 
@@ -767,7 +778,7 @@ def test_extreme_preset_keeps_cleanup_and_subset_for_large_jobs(tmp_path: Path, 
     model = PDFModel()
     try:
         model.open_pdf(str(source))
-        result = model.save_optimized_copy(str(output), model.preset_optimize_options("極致壓縮"))
+        result = model.save_optimized_copy(str(output), _preset_options_for_env(model, "極致壓縮"))
 
         assert result.optimized_bytes > 0
         assert clean_calls
@@ -809,7 +820,7 @@ def test_save_optimized_copy_accepts_all_presets(tmp_path: Path, preset_name: st
     model = PDFModel()
     try:
         model.open_pdf(str(source))
-        result = model.save_optimized_copy(str(output), model.preset_optimize_options(preset_name))
+        result = model.save_optimized_copy(str(output), _preset_options_for_env(model, preset_name))
 
         assert output.exists() is True
         assert result.output_path == str(output)
@@ -1163,6 +1174,7 @@ def test_large_file_optimize_submission_keeps_progress_dialog_responsive(
 
 @pytest.mark.parametrize("source_name", LARGE_PDF_NAMES)
 def test_large_file_optimized_copy_passes_integrity_validation(tmp_path: Path, source_name: str) -> None:
+    pytest.importorskip("pikepdf", exc_type=ImportError)
     from test_scripts.validate_optimized_pdf import validate_pdf_integrity
 
     from model.pdf_model import PDFModel

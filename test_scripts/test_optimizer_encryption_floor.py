@@ -13,8 +13,9 @@ import sys
 from pathlib import Path
 
 import fitz
-import pikepdf
 import pytest
+
+pikepdf = pytest.importorskip("pikepdf", exc_type=ImportError)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:

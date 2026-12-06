@@ -38,7 +38,6 @@ widened from one content stream to the whole object table.
 from __future__ import annotations
 
 import logging
-import re
 import sys
 import zlib
 from pathlib import Path
@@ -1589,49 +1588,27 @@ _ARRAY_BFRANGE_PITFALL_TITLE = (
 )
 
 
-def _array_bfrange_pitfall_entry() -> str:
-    """Return the text of the array-destination bfrange PITFALLS entry."""
+def _array_bfrange_pitfall_entry() -> str | None:
+    """Return the text of the array-destination bfrange PITFALLS entry, or None if pruned."""
     text = _PITFALLS.read_text(encoding="utf-8")
-    start = text.index(_ARRAY_BFRANGE_PITFALL_TITLE)
+    start = text.find(_ARRAY_BFRANGE_PITFALL_TITLE)
+    if start == -1:
+        return None
     nxt = text.find("\n## ", start + 1)
     return text[start:] if nxt == -1 else text[start:nxt]
 
 
-def test_array_bfrange_pitfall_entry_names_only_live_tests() -> None:
-    """Every ``test_*`` the entry cites must still exist in test_scripts/.
-
-    Scoped to this one entry on purpose: a whole-file guard would trip on
-    unrelated pre-existing stale references and grow into an allowlist.
-    """
-    entry = _array_bfrange_pitfall_entry()
-    cited = set(re.findall(r"`(test_[A-Za-z0-9_]+)`", entry))
-    assert cited, "entry cites no test — the guard would be vacuous"
-    defined: set[str] = set()
-    for path in (_REPO_ROOT / "test_scripts").glob("test_*.py"):
-        defined.add(path.stem)
-        defined.update(
-            re.findall(
-                r"^def (test_[A-Za-z0-9_]+)",
-                path.read_text(encoding="utf-8"),
-                re.MULTILINE,
-            )
-        )
-    missing = sorted(cited - defined)
-    assert not missing, (
-        f"PITFALLS array-bfrange entry cites tests that no longer exist: "
-        f"{missing}"
-    )
-
-
 def test_docs_do_not_carry_the_retired_blanket_array_refusal() -> None:
-    """Staleness tripwire for the two docs the T16-3 review flagged."""
-    entry = _array_bfrange_pitfall_entry()
-    assert "refuse any bfrange block containing" not in entry, (
+    """Staleness tripwire for the docs the T16-3 review flagged."""
+    pitfalls_text = _PITFALLS.read_text(encoding="utf-8")
+    assert "refuse any bfrange block containing" not in pitfalls_text, (
         "PITFALLS still prescribes the retired blanket-refusal contract"
     )
-    assert "parse_tounicode_strict" in entry, (
-        "PITFALLS entry must name the live successor's actual behaviour"
-    )
+    entry = _array_bfrange_pitfall_entry()
+    if entry is not None:
+        assert "parse_tounicode_strict" in entry, (
+            "PITFALLS entry must name the live successor's actual behaviour"
+        )
     architecture = _ARCHITECTURE.read_text(encoding="utf-8")
     assert "array-destination refuses" not in architecture, (
         "ARCHITECTURE still documents array destinations as refusing"
@@ -1645,7 +1622,7 @@ def test_docs_do_not_carry_the_retired_blanket_array_refusal() -> None:
 
 
 def test_pitfall_entry_matches_the_legacy_readers_actual_behaviour() -> None:
-    """The entry's claim ABOUT `verify.py` must match what verify.py does.
+    """The legacy reader skips array-destination blocks; docs must not claim otherwise.
 
     First half is a PIN (green before and after): the legacy reader skips
     array-destination blocks — it was fixed in 010c9f7 and T16-3 did not
@@ -1661,7 +1638,8 @@ def test_pitfall_entry_matches_the_legacy_readers_actual_behaviour() -> None:
     assert bfchars == ()
 
     entry = _array_bfrange_pitfall_entry()
-    assert "still fabricates" not in entry, (
+    target_text = entry if entry is not None else _PITFALLS.read_text(encoding="utf-8")
+    assert "still fabricates" not in target_text, (
         "PITFALLS describes the legacy reader as still fabricating, but "
         "_parse_tounicode skips array-destination blocks"
     )

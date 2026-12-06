@@ -1968,7 +1968,7 @@ def test_real_file_saved_repeatedly_passes_a_strict_reader(tmp_path) -> None:
     (through pikepdf) is the strict reader the old multi-save tests lacked."""
     import shutil
 
-    pikepdf = pytest.importorskip("pikepdf")
+    pikepdf = pytest.importorskip("pikepdf", exc_type=ImportError)
     source = ROOT / "test_files" / "1.pdf"
     if not source.is_file():
         pytest.skip("test_files/1.pdf not available")
