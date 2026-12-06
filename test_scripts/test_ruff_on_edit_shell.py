@@ -183,3 +183,44 @@ def test_old_stamps_are_pruned(repo: Path, tmp_path: Path) -> None:
     _age(stale, 3 * 86400)
     _run(_shell("PreToolUse", repo), stamps)
     assert not stale.exists()
+
+
+def test_edit_leg_blocks_unallowlisted_view_model_import(repo: Path, tmp_path: Path) -> None:
+    view_dir = repo / "view"
+    view_dir.mkdir()
+    target = view_dir / "object_selection.py"
+    target.write_text(
+        "from __future__ import annotations\nfrom model.object_requests import OBJECT_LOOKUP_FAILED\n_ = OBJECT_LOOKUP_FAILED\n",
+        encoding="utf-8",
+    )
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(target)}}
+    post = _run(payload, tmp_path / "stamps")
+    assert post.returncode == 2
+    assert "OBJECT_LOOKUP_FAILED" in post.stderr.decode("utf-8")
+
+
+def test_edit_leg_allows_allowlisted_view_model_import(repo: Path, tmp_path: Path) -> None:
+    view_dir = repo / "view"
+    view_dir.mkdir()
+    target = view_dir / "object_selection.py"
+    target.write_text(
+        "from __future__ import annotations\nfrom model.object_requests import OBJECT_LOOKUP_PENDING\n_ = OBJECT_LOOKUP_PENDING\n",
+        encoding="utf-8",
+    )
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": {"file_path": str(target)}}
+    post = _run(payload, tmp_path / "stamps")
+    assert post.returncode == 0
+
+
+def test_shell_leg_blocks_model_importing_qt_or_view(repo: Path, tmp_path: Path) -> None:
+    model_dir = repo / "model"
+    model_dir.mkdir()
+    stamps = tmp_path / "stamps"
+    assert _run(_shell("PreToolUse", repo), stamps).returncode == 0
+    (model_dir / "bad_layer.py").write_text(
+        "from __future__ import annotations\nfrom PySide6 import QtCore\n_ = QtCore\n",
+        encoding="utf-8",
+    )
+    post = _run(_shell("PostToolUse", repo), stamps)
+    assert post.returncode == 2
+    assert "PySide6" in post.stderr.decode("utf-8")

@@ -240,6 +240,20 @@ def test_guard_fails_open_on_garbage_payload() -> None:
     assert result.returncode == 1 and result.stdout.strip() == b"" and b"NOT checked" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    ["git stash", "git stash -q", "git stash push -m wip", "git stash pop", "git stash drop"],
+)
+def test_guard_denies_mutating_git_stash(command: str) -> None:
+    kinds = {v.kind for v in guard.violations("Bash", {"command": command})}
+    assert "git-stash" in kinds
+
+
+@pytest.mark.parametrize("command", ["git stash list", "git stash show"])
+def test_guard_allows_readonly_git_stash(command: str) -> None:
+    assert guard.violations("Bash", {"command": command}) == []
+
+
 # --------------------------------------------------------------------------- stop_latch
 
 

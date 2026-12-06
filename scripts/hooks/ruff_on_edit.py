@@ -36,7 +36,13 @@ import tempfile
 import time
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+HOOKS_DIR = Path(__file__).resolve().parent
+if str(HOOKS_DIR) not in sys.path:
+    sys.path.insert(0, str(HOOKS_DIR))
+
+import _layer_guard  # noqa: E402
+
+REPO_ROOT = HOOKS_DIR.parent.parent
 SHELL_TOOLS = ("Bash", "PowerShell")
 STAMP_MAX_AGE = 86400.0
 MTIME_SLACK = 0.5  # seconds; filesystem timestamp granularity
@@ -145,7 +151,7 @@ def shell_post(payload: dict) -> int:
         return 1
     try:
         result = subprocess.run(
-            [ruff, "check", "--quiet", "--force-exclude", *map(str, files)],
+            [ruff, "check", "--no-cache", "--quiet", "--force-exclude", *map(str, files)],
             capture_output=True,
             text=True,
             timeout=30,
@@ -158,11 +164,20 @@ def shell_post(payload: dict) -> int:
             file=sys.stderr,
         )
         return 1
-    if result.returncode == 0:
+    cwd = Path(str(payload.get("cwd") or REPO_ROOT))
+    top = _git(cwd, "rev-parse", "--show-toplevel")
+    repo_root = Path(top.stdout.decode("utf-8", "replace").strip()) if top is not None else cwd
+    layer_hits = _layer_guard.check_files_layer_boundaries(files, repo_root)
+    if result.returncode == 0 and not layer_hits:
         return 0
-    if result.returncode == 1 and result.stdout.strip():
-        tool = payload.get("tool_name") or "shell"
-        print(f"ruff findings in .py files changed by this {tool} call:\n{result.stdout.strip()}", file=sys.stderr)
+    tool = payload.get("tool_name") or "shell"
+    if (result.returncode == 1 and result.stdout.strip()) or layer_hits:
+        parts = []
+        if result.returncode == 1 and result.stdout.strip():
+            parts.append(f"ruff findings in .py files changed by this {tool} call:\n{result.stdout.strip()}")
+        if layer_hits:
+            parts.append("MVC layer-boundary violations:\n" + "\n".join(f"  {h}" for h in layer_hits))
+        print("\n".join(parts), file=sys.stderr)
         return 2
     detail = result.stderr.strip() or result.stdout.strip() or "(no output)"
     print(
@@ -215,8 +230,10 @@ def main() -> int:
     path = Path(file_path)
     if not path.is_file():
         return 0
-    if _git(path.parent, "rev-parse", "--show-toplevel") is None:
+    top = _git(path.parent, "rev-parse", "--show-toplevel")
+    if top is None:
         return 0  # a scratch file outside any git tree is not held to the repo's lint baseline (as in the shell leg)
+    repo_root = Path(top.stdout.decode("utf-8", "replace").strip())
 
     ruff = _resolve_ruff()
     if ruff is None:
@@ -229,7 +246,7 @@ def main() -> int:
 
     try:
         result = subprocess.run(
-            [ruff, "check", "--quiet", str(path)],
+            [ruff, "check", "--no-cache", "--quiet", str(path)],
             capture_output=True,
             text=True,
             timeout=15,
@@ -242,13 +259,19 @@ def main() -> int:
         )
         return 1
 
-    if result.returncode == 0:
+    layer_hits = _layer_guard.check_file_layer_boundaries(path, repo_root)
+    if result.returncode == 0 and not layer_hits:
         return 0
     # ruff check contract: 1 = violations found (findings on stdout),
     # 2+ = tool/config error. Anything but a clean lint-findings case is a
     # broken lint check and must be surfaced, not swallowed.
-    if result.returncode == 1 and result.stdout.strip():
-        print(f"ruff findings in {path.name}:\n{result.stdout.strip()}", file=sys.stderr)
+    if (result.returncode == 1 and result.stdout.strip()) or layer_hits:
+        parts = []
+        if result.returncode == 1 and result.stdout.strip():
+            parts.append(f"ruff findings in {path.name}:\n{result.stdout.strip()}")
+        if layer_hits:
+            parts.append("MVC layer-boundary violations:\n" + "\n".join(f"  {h}" for h in layer_hits))
+        print("\n".join(parts), file=sys.stderr)
         return 2
     detail = result.stderr.strip() or result.stdout.strip() or "(no output)"
     print(

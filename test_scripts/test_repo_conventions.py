@@ -175,3 +175,62 @@ def test_pdf_controller_init_does_not_connect_signals_before_activate() -> None:
 
     bad = "class PDFController:\n    def __init__(self, m, v):\n        v.sig.connect(self._h)\n"
     assert controller_init_connect_lines(bad) == [3]
+
+
+def find_vacuous_assertions(path: Path, source: str | None = None) -> list[tuple[int, str]]:
+    """Return ``(lineno, kind)`` for trivially vacuous assertions in test code."""
+    text = source if source is not None else path.read_text(encoding="utf-8-sig")
+    tree = ast.parse(text)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert):
+            continue
+        test = node.test
+        if isinstance(test, ast.Constant) and test.value is True:
+            hits.append((node.lineno, "assert True"))
+        elif (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and len(test.comparators) == 1
+            and isinstance(test.ops[0], ast.GtE)
+            and isinstance(test.left, ast.Call)
+            and isinstance(test.left.func, ast.Name)
+            and test.left.func.id == "len"
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == 0
+        ):
+            hits.append((node.lineno, "assert len(...) >= 0"))
+    return sorted(hits)
+
+
+def test_tests_contain_no_vacuous_tautology_assertions() -> None:
+    offenders: list[str] = []
+    for path in sorted((REPO_ROOT / "test_scripts").glob("*.py")):
+        for ln, kind in find_vacuous_assertions(path):
+            offenders.append(f"{path.name}:{ln} ({kind})")
+    assert not offenders, f"Vacuous assertions found: {offenders}"
+    assert find_vacuous_assertions(Path("t.py"), "def test_x():\n    assert True\n    assert len(items) >= 0\n") == [
+        (2, "assert True"),
+        (3, "assert len(...) >= 0"),
+    ]
+
+
+def test_ruff_catches_tautology_and_exception_antipatterns(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    sample = tmp_path / "bad_rules.py"
+    sample.write_text(
+        "def f() -> None:\n"
+        "    assert False, 'bad'\n"
+        "    1 == 1\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", "--config", str(REPO_ROOT / "pyproject.toml"), str(sample)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 1
+    assert "B011" in res.stdout and "B015" in res.stdout

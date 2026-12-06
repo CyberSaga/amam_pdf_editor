@@ -72,6 +72,11 @@ GIT_FORCE_PUSH_RE = re.compile(
     r"""(?:git(?:\.exe)?)\b[^\n`;&|()]*?\bpush\b[^\n`;&|()]*?\s(?:--force(?!-with-lease|-if-includes)|-f)(?=\s|$)""",
     re.M,
 )
+GIT_STASH_MUTATE_RE = re.compile(
+    r"""(?:^|[;&|(`]|\bthen\s|\bdo\s)\s*"""
+    r"""(?:git(?:\.exe)?)\b[^\n`;&|()]*?\bstash\b(?!\s+(?:list|show)\b)""",
+    re.M,
+)
 NEGATION_RE = re.compile(
     r"\b(?:never|not|don'?t|dont|do\s+not|no|forbid(?:den)?|without|avoid|must\s+not)\b"
     r"|禁止|不要|不得|不可|不准|別",
@@ -97,6 +102,7 @@ RULES = {
     "process-kill": "no taskkill/pkill/Stop-Process in agent work: one pytest at a time, foreground, output to a file; run_suite.py owns the kills",
     "git-no-verify": "never pass `--no-verify` to git commands (CLAUDE.md / AGENTS.md Workflow)",
     "git-force-push": "never force-push (`git push --force` / `-f`); use `--force-with-lease` only if explicitly asked by the owner",
+    "git-stash": "do not run mutating `git stash` commands unasked (use `git status` / `git diff` instead)",
 }
 
 
@@ -267,7 +273,11 @@ def _prompt_text(tool_name: str, tool_input: dict) -> str:
 
 def _git_violations(text: str) -> list[Violation]:
     out: list[Violation] = []
-    for kind, pattern in (("git-no-verify", GIT_NO_VERIFY_RE), ("git-force-push", GIT_FORCE_PUSH_RE)):
+    for kind, pattern in (
+        ("git-no-verify", GIT_NO_VERIFY_RE),
+        ("git-force-push", GIT_FORCE_PUSH_RE),
+        ("git-stash", GIT_STASH_MUTATE_RE),
+    ):
         for m in pattern.finditer(text):
             out.append(Violation(kind, m.group(0).strip()[:160]))
     return out

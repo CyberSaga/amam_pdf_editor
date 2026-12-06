@@ -254,8 +254,15 @@ def post_tool_use(call: kit.CodexCall, state: dict) -> dict | None:
     else:
         return None
     findings, problem = ruff_check(files, root)
+    import _layer_guard
+    layer_hits = _layer_guard.check_files_layer_boundaries(files, root)
+    blocks: list[str] = []
     if findings:
-        return kit.block(f"ruff findings in .py files changed by {what} (fix them now):\n{findings}")
+        blocks.append(f"ruff findings in .py files changed by {what} (fix them now):\n{findings}")
+    if layer_hits:
+        blocks.append(f"MVC layer-boundary violations in {what}:\n" + "\n".join(f"  {h}" for h in layer_hits))
+    if blocks:
+        return kit.block("\n".join(blocks))
     if problem:
         return kit.context("PostToolUse", f"ruff_on_edit ({HOOK}): {problem} -- the .py files {what} changed were NOT lint-checked.")
     return None

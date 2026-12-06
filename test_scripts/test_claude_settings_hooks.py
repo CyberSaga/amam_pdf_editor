@@ -56,6 +56,7 @@ EXPECTED: dict[str, dict[str, tuple[frozenset[str], str | None]]] = {
 # Files in scripts/hooks/ that are not Claude hook entry points.
 NOT_CLAUDE_HOOKS = frozenset({
     "_hookkit.py",  # shared helpers
+    "_layer_guard.py",  # shared AST layer-boundary helper called by ruff_on_edit & codex_hook
     "_codexkit.py",  # Codex adapter
     "codex_hook.py",  # registered in .codex/hooks.json
     "shell_read_guard.py",  # library called by shell_edit_guard.py

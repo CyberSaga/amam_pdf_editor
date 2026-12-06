@@ -634,3 +634,19 @@ def test_pre_bash_denies_unwindowed_whole_read_of_huge_tracked_file(repo: Path, 
         "cat huge.py | rg x",
     ):
         assert _run("PreToolUse", _bash_pre(ok, cwd=repo), env) is None, ok
+
+
+def test_post_patch_blocks_unallowlisted_view_model_import(repo: Path, env: dict[str, str]) -> None:
+    view_dir = repo / "view"
+    view_dir.mkdir()
+    (view_dir / "object_selection.py").write_text(
+        "from __future__ import annotations\nfrom model.object_requests import OBJECT_LOOKUP_FAILED\n_ = OBJECT_LOOKUP_FAILED\n",
+        encoding="utf-8",
+    )
+    out = _run(
+        "PostToolUse",
+        _post_patch(repo, _patch("*** Update File: view/object_selection.py", "+from model.object_requests import OBJECT_LOOKUP_FAILED")),
+        env,
+    )
+    reason = _block_reason(out)
+    assert "OBJECT_LOOKUP_FAILED" in reason

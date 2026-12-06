@@ -19,9 +19,18 @@ R2/R3 edit.
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "scripts" / "hooks") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "hooks"))
+
+from _layer_guard import (  # noqa: E402
+    VIEW_FITZ_OPEN_ALLOWLIST as _VIEW_FITZ_OPEN_ALLOWLIST,
+    VIEW_MODEL_IMPORT_NAME_ALLOWLIST as _VIEW_MODEL_IMPORT_NAME_ALLOWLIST,
+    _count_fitz_open,
+)
 
 
 def _py_files(rel_dir: str) -> list[Path]:
@@ -116,31 +125,6 @@ def test_fonttools_is_imported_only_by_the_ext_b_subsetter() -> None:
     )
 
 
-# view/ fitz.open allowlist: file -> the EXACT number of sanctioned fitz.open
-# calls in it. An exact count catches a *new* fitz.open sneaking into an
-# allowlisted file while staying robust to line-number drift.
-_VIEW_FITZ_OPEN_ALLOWLIST: dict[str, int] = {
-    # Empty scratch doc for the no-jump inline-editor preview — sanctioned,
-    # permanent (it never touches a real/user document). This is the ONLY
-    # fitz.open permitted anywhere in view/; R2.3 removed the merge-dialog leak.
-    "view/text_editing.py": 1,
-}
-
-
-def _count_fitz_open(tree: ast.AST) -> int:
-    count = 0
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "open"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "fitz"
-        ):
-            count += 1
-    return count
-
-
 def test_view_layer_has_no_unsanctioned_fitz_open() -> None:
     offenders: list[str] = []
     for path in _py_files("view"):
@@ -154,42 +138,6 @@ def test_view_layer_has_no_unsanctioned_fitz_open() -> None:
         "(geometry value-types are fine; document handles are not). Update R2.3 "
         f"and the allowlist together if intentional. Mismatches: {offenders}"
     )
-
-
-# PR-9 (2026-07-04, codex review follow-up): import-linter's view-no-model
-# `ignore_imports` allowlist is MODULE-edge based, so a future behavior import
-# from a permitted module (e.g. `from model.pdf_optimizer import
-# save_optimized_copy` in a dialog) would slip through the contract silently.
-# This guard pins the permitted edges down to the exact NAMES a view file may
-# import from model — anything new must be added here deliberately.
-_VIEW_MODEL_IMPORT_NAME_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {
-    ("view/dialogs/optimize.py", "model.pdf_optimizer"): frozenset({"PdfOptimizeOptions"}),
-    ("view/dialogs/audit.py", "model.pdf_optimizer"): frozenset({"PdfAuditReport"}),
-    ("view/object_selection.py", "model.object_requests"): frozenset(
-        {
-            "BatchDeleteObjectsRequest",
-            "DeleteObjectRequest",
-            "OBJECT_LOOKUP_PENDING",
-            "ObjectRef",
-            "RotateObjectRequest",
-        }
-    ),
-    ("view/pdf_view.py", "model.object_requests"): frozenset(
-        {
-            "BatchMoveObjectsRequest",
-            "InsertImageObjectRequest",
-            "MoveObjectRequest",
-            "OBJECT_LOOKUP_PENDING",
-            "ResizeObjectRequest",
-            "TEXT_LOOKUP_PENDING",
-        }
-    ),
-    ("view/text_selection.py", "model.object_requests"): frozenset({"TEXT_LOOKUP_PENDING"}),
-    ("view/text_editing.py", "model.edit_requests"): frozenset(
-        {"EditTextRequest", "MoveTextRequest", "StyleOverrides"}
-    ),
-    ("view/text_editing.py", "model.edit_commands"): frozenset({"EditTextResult"}),
-}
 
 
 def test_view_model_imports_are_dto_names_only() -> None:

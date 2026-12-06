@@ -51,7 +51,7 @@ extend-exclude = ["_evidence_pilot"]
 # Explicitly encodes ruff's DEFAULT rule set (E4/E7/E9 + F) plus typing/future/naming
 # conventions previously only in prose (FA100, UP006, UP007, UP035, N801, N802).
 # E501 is intentionally NOT selected.
-select = ["E4", "E7", "E9", "F", "FA100", "UP006", "UP007", "UP035", "N801", "N802"]
+select = ["E4", "E7", "E9", "F", "FA100", "UP006", "UP007", "UP035", "N801", "N802", "B011", "B012", "B015", "B016", "B025", "B029", "B033", "PT015"]
 
 [tool.ruff.lint.per-file-ignores]
 # Win32 ctypes.Structure / Union names match MSDN headers
