@@ -1257,6 +1257,10 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   source made before a later publication is stale. Reader guards `live_allowed` / `_write_busy` removed; the helper
   is `_transaction_holds_document` (lifecycle/writer only). A request whose source alone went stale (OCR text, a
   save) is dispatched again, not dropped (D29). `test_published_reads.py`.
+- [x] **B7 drafts 4b (D30): window registry transitions deferred whole while a draft is active (2026-12-06, flag off,
+  Windows).** Secondary close/release, emptied-secondary auto-close and primary promotion wait in one serial registry
+  sequence in `main.run` (`_schedule_registry_drain`, re-checked at each run, releases before promotion); hand-off
+  refuses when the source or target holds a draft; shutdown drops pending retries. `test_window_registry_drafts.py`.
 - [ ] **U (owner): search results after a publish (B7 drafts 4a, 2026-12-05).** A search started before a vector
   delete keeps its hits listed after the swap (as on HEAD); `SearchCoordinator.search_revision` records the revision
   the hits came from, but nothing drops or reruns them. Dropping or rerunning is a visible change: owner call.

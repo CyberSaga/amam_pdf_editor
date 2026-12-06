@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 806 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 807 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -811,3 +811,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 6756 | Snapshot dedup that shares equal bytes loses a boundary's bookkeeping once bytes are frozen (`no_new_id=1`) (B7 drafts 3) |  |
 | 6763 | A render-process source keyed by the render revision serves a newer revision under the older key (B7 drafts 4a, D17) |  |
 | 6770 | A reply dropped because only its source went stale stalls the render batch and the thumbnail pass (B7 drafts 4a, D29) |  |
+| 6777 | A retry of the window release could not repair an earlier registry pop (B7 drafts 4b, D30) |  |
