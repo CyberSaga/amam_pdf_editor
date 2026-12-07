@@ -115,7 +115,6 @@ class ThumbnailCoordinator(QObject):
         process_source_resolver: Callable[[ThumbnailRequest], DocSource | None] | None = None,
         process_failure_consumer: Callable[[str, int, str], None] | None = None,
         process_page_allowed: Callable[[str, int], bool] | None = None,
-        live_allowed: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._source_resolver = source_resolver
@@ -129,8 +128,8 @@ class ThumbnailCoordinator(QObject):
         self._process_source_resolver = process_source_resolver
         self._process_failure_consumer = process_failure_consumer
         self._process_page_allowed = process_page_allowed
-        # False while the live document must not be read (a write transaction is in flight): a live render waits.
-        self._live_allowed = live_allowed
+        # A live render reads the published document on the GUI thread, also inside a write transaction's pump:
+        # a draft stays private until its one swap (D17), and the swap makes the process source stale.
         self._process_jobs: dict[str, tuple[ThumbnailRequest, int, DocSource]] = {}
         self._process_images: dict[int, QImage] = {}
         self._process_image_tokens: dict[int, str] = {}
@@ -205,8 +204,10 @@ class ThumbnailCoordinator(QObject):
     def _submit_process_page(self, request, page, document):
         if not self._is_current(request.token, request.session_id, request.generation):
             return
+        if document is not self._process_document:  # queued before _source_went_stale swapped the source (D29)
+            return
         if not document.is_current():
-            self.cancel()
+            self._source_went_stale(request)
             return
         if self._process_emit >= request.end:
             self._active = None
@@ -273,10 +274,10 @@ class ThumbnailCoordinator(QObject):
     def _complete_process_page(self, request, page, document, outcome, token):
         if not self._is_current(request.token, request.session_id, request.generation):
             return
-        if not document.is_current():
-            self.cancel()
+        if not document.is_current() or outcome.status == 'stale':
+            self._source_went_stale(request)
             return
-        if outcome.status in {'owner_released', 'stale'}:
+        if outcome.status == 'owner_released':
             self.cancel()
             return
         if outcome.status in {'cancelled', 'capacity'}:
@@ -293,13 +294,9 @@ class ThumbnailCoordinator(QObject):
             image.fill(0xD3D3D3)
         else:
             count_fallback(self._backend.metrics, outcome)
-            if self._live_allowed is not None and not self._live_allowed():
-                self._process_retries.append(page)  # the live fallback reads the document: try the page again later
-                QTimer.singleShot(100, lambda: self._submit_process_page(request, page, document))
-                return
             image = self._live_renderer(page, request.color_profile)
         if not document.is_current():
-            self.cancel()
+            self._source_went_stale(request)
             return
         if not self._is_current(request.token, request.session_id, request.generation):
             return
@@ -317,9 +314,28 @@ class ThumbnailCoordinator(QObject):
             finally:
                 self._result_consumed(image_token)
         if not document.is_current():
-            self.cancel()
+            self._source_went_stale(request)
             return
         QTimer.singleShot(0, lambda: self._submit_process_page(request, page + 1, document))
+
+    def _source_went_stale(self, request: ThumbnailRequest) -> None:
+        """D29: the pass is still wanted but its document source names an older published revision (a write the
+        controller's thumbnail generation does not track: OCR text, a save).  Drop the old source's jobs and buffered
+        images, resolve a fresh source and resume at the first page not yet painted, under the same request.  When no
+        current source can be had the pass ends, as before; a repeat needs another publication, so this cannot spin."""
+        resume = self._process_emit
+        self.cancel()
+        resolver = self._process_source_resolver
+        if (resolver is None or resume >= request.end
+                or not self._identity_matches(request.session_id, request.generation)):
+            return
+        document = resolver(request)
+        if document is None or not document.is_current():
+            return
+        self._active = request
+        self._process_document = document
+        self._process_next = self._process_emit = resume
+        self._submit_process_page(request, resume, document)
 
     def wait_for_done(self, timeout_ms: int = 3000) -> bool:
         stopped = True
@@ -376,9 +392,6 @@ class ThumbnailCoordinator(QObject):
             return
         if page_index >= request.end:
             self._active = None
-            return
-        if self._live_allowed is not None and not self._live_allowed():
-            QTimer.singleShot(100, lambda req=request, page=page_index: self._render_live_page(req, page))
             return
         image = self._live_renderer(page_index, request.color_profile)
         self._accept_batch(

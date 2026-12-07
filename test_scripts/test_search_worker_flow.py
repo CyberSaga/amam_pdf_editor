@@ -17,6 +17,7 @@ from PySide6.QtCore import QCoreApplication, QEventLoop, QThread, QTimer
 
 from controller.pdf_controller import PDFController, _SearchBridge, _SearchWorker
 from controller.search_coordinator import SearchCoordinator
+from model.pdf_model import PublishedSnapshot
 
 
 class _FakeSearchTool:
@@ -165,6 +166,11 @@ def _build_minimal_controller(per_page: dict[int, list], *, page_count: int = 3,
     model.tools = MagicMock()
     model.tools.search = tool
     model.capture_worker_snapshot_bytes = MagicMock(return_value=_sample_doc_bytes())
+    # D17: the controller reads bytes and stamp together from the model's published read
+    model.published_revision = MagicMock(return_value=("sid-1", 1, (1, 1)))
+    model.capture_published_snapshot = MagicMock(
+        side_effect=lambda: PublishedSnapshot(model.published_revision(), model.capture_worker_snapshot_bytes())
+    )
 
     view = MagicMock()
     view.thread = lambda: QCoreApplication.instance().thread()

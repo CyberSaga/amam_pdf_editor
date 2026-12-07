@@ -15,7 +15,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # ENTRIES case above) or only reads published state, and say so in the commit.
 PINNED_DEFERRED_SITES = frozenset(
     {
-    ("main.py", "run._release_window"),  # the retry itself; guarded by _write_busy, nothing is torn down while held
+    # D30: the ONE window-registry drain (release, emptied-secondary close, promotion; it replaced the _release_window
+    # retry, the hand_off_session auto-close timer and the close-watcher promotion timer); every transition re-checks
+    # _transaction_holds_document when it runs and moves nothing while a participating window holds a draft
+    ("main.py", "run._schedule_registry_drain"),
     ("controller/pdf_controller.py", "PDFController._refuse_busy"),
     ("controller/pdf_controller.py", "PDFController._release_thumbnail_pause"),
     ("controller/pdf_controller.py", "PDFController._start_open_background_loading"),
@@ -25,6 +28,8 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/pdf_controller.py", "PDFController._on_page_render_failed"),
     ("controller/pdf_controller.py", "PDFController._schedule_visible_render"),
     ("controller/pdf_controller.py", "PDFController._process_visible_render_batch"),
+    # D29: continues the render batch after a stale source; a reader of the published revision, writes nothing
+    ("controller/pdf_controller.py", "PDFController._on_page_render_source_stale"),
     ("controller/pdf_controller.py", "PDFController._schedule_deferred_sidebar_scans"),
     ("controller/pdf_controller.py", "PDFController.exit_fullscreen"),
     ("controller/pdf_controller.py", "PDFController._render_active_session"),
@@ -48,8 +53,6 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/scan_verifier.py", "ScanVerifier.request"),
     ("controller/worker_registry.py", "WorkerRegistry._connect_reaper._Reaper.sweep"),
     ("main.py", "_ForwardedPaths.bind"),
-    ("main.py", "run.hand_off_session"),
-    ("main.py", "run._install_close_promotion._CloseWatcher.eventFilter"),
     ("main.py", "run.finish_owned_shutdown"),
     }
 )

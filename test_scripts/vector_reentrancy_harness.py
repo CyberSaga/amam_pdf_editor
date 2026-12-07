@@ -4,8 +4,9 @@ at T0 / T1 must end exactly as if it had run alone, whatever entry the pump deli
 Shared harness, not collected: the cases live in test_vector_reentrancy_<group>.py, one file per GROUPS key, so
 each file runs in its own interpreter under scripts/run_suite.py (one file of all 13 entries took about 40 min).
 
-A real window (main.run), two documents.  The transaction is driven the way the controller's delete flow will drive it
-(write_transaction -> commit_vector_plan(lease) -> record); at the T0 and at the T1 yield one entry is delivered and the
+A real window (main.run), two documents.  The transaction is driven the way the controller's delete flow drives it
+(record_vector_delete: write_transaction -> private draft -> one publish swap, B7 drafts 3); at the T0 and at the T1
+yield one entry is delivered and the
 invariants are checked right there, not only at the end: the active session, the document handle, the open tabs and the
 window stay as they were, and OCR waits.  Red first.
 """
@@ -202,7 +203,9 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             real = getattr(model, name)
 
             def wrapper(*a, **k):
-                if firing[0]:
+                # B7 drafts 4a (D17, D27): a reader inside the pump may read, but only the published handle (the
+                # draft is private until its one swap); step 1's "no read at all" rule went with the reader guards.
+                if firing[0] and model.doc is not doc_a:
                     import traceback
 
                     reads.append(name + " <- " + " < ".join(f.name for f in traceback.extract_stack()[-7:-1]))
@@ -228,7 +231,7 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             if side_effects:
                 failures.append(f"the window was torn down before it could be closed: {side_effects}")
             if reads:
-                failures.append(f"the unpublished document was read inside the transaction: {sorted(set(reads))}")
+                failures.append(f"a handle other than the published one was read inside the transaction: {sorted(set(reads))}")
             if model.get_active_session_id() != sid_a:
                 failures.append("the active session changed inside the transaction")
             if model.doc is not doc_a:
@@ -270,62 +273,56 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             pass
 
         model.vector_last_pass_ms = 1000.0  # the slow path: the pump runs at T0 and at T1
-        snap = model._capture_doc_snapshot()
-        captures = [0]
-        real_capture = model._capture_doc_snapshot
+        # B7 drafts 3: every publish step is prepared on the private draft before the one swap, so each fault is a
+        # refusal with nothing to take back: capture = the draft's after-image, record = the privately prepared
+        # history record, rebind = the warmed index the swap installs.
         if fault == "capture":
+            from model import doc_bytes
 
-            def capture_then_fail():
-                captures[0] += 1
-                if captures[0] >= 1 and model.write_gate.active and finals[0] >= 2:
+            real_serialize = doc_bytes.serialize_in_memory
+
+            def capture_then_fail(doc, **kw):
+                if model.write_gate.active and finals[0] >= 2:
                     raise Injected("capture failed")
-                return real_capture()
+                return real_serialize(doc, **kw)
 
-            monkeypatch.setattr(model, "_capture_doc_snapshot", capture_then_fail)
+            monkeypatch.setattr(doc_bytes, "serialize_in_memory", capture_then_fail)
         if fault == "record":
-            real_record = model.command_manager.record
+            real_prepare = model.command_manager.prepare_record
 
             def record_then_fail(cmd, lease=None):
-                real_record(cmd, lease)  # the record happens, then the step after it fails
+                real_prepare(cmd, lease)  # the record is prepared, then the step after it fails
                 raise Injected("failed after the record")
 
-            monkeypatch.setattr(model.command_manager, "record", record_then_fail)
+            monkeypatch.setattr(model.command_manager, "prepare_record", record_then_fail)
         if fault == "rebind":
-            real_install = model.install_vector_index
-            holder: list = []
+            from model.vector_paths import index as vector_queries
 
-            def install_then_fail(*a, **k):
-                if holder and holder[0].published:
+            real_warm = vector_queries.warm
+
+            def warm_then_fail(index):
+                if model.write_gate.active and finals[0] >= 2:
                     raise Injected("rebind failed")
-                return real_install(*a, **k)
+                return real_warm(index)
 
-            monkeypatch.setattr(model, "install_vector_index", install_then_fail)
+            monkeypatch.setattr(vector_queries, "warm", warm_then_fail)
         raised: BaseException | None = None
         result = None
         try:
-            with model.write_transaction("vector_delete") as lease:
-                holder = [lease] if fault == "rebind" else []
-                if fault == "rebind":
-                    holder[:] = [lease]
-                result = model.commit_vector_plan(plan, info.token, on_yield=on_yield, lease=lease)
-                if result is not None:
-                    after = model._capture_doc_snapshot()
-                    model.command_manager.record(SnapshotCommand(model, "vector_delete", [1], snap, after, "x"), lease=lease)
+            result = model.record_vector_delete(plan, info.token, on_yield=on_yield)
         except Injected as exc:
             raised = exc
         if fault == "none":
             assert raised is None and result is not None, model.last_object_op_refusal
-        elif fault == "yield":
-            assert raised is None and result is None  # commit_delete turned the raise into a refusal and undid itself
-        else:
-            assert isinstance(raised, Injected)
+        else:  # commit_delete turned the raise into a refusal; nothing was published, so nothing was undone
+            assert raised is None and result is None
         stream = b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())  # before any later entry runs
         deleted, kept = b"150 160 40 40 re f" not in stream, b"20 370 m 120 370 l S" in stream
         if fire_after and entry:
             _fire(entry, ctx)
         out = _outcome(ctx, settle=True)
         out["deleted"], out["kept"] = deleted, kept
-        out["pristine"] = (not deleted) and kept  # the delete is not there; the rollback restored the page
+        out["pristine"] = (not deleted) and kept  # the delete is not there: nothing was published (B7 drafts 3)
         return out, failures
     finally:
         for sid in list(model.session_ids):  # leave nothing dirty so closing the window asks no question

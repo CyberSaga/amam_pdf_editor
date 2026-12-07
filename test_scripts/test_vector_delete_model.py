@@ -250,10 +250,22 @@ def test_contents_array_keeps_original_generations_and_new_objects_use_zero(tmp_
     assert f"{new} 0 R" in text
 
 
-def test_a_rollback_that_does_not_verify_latches_vector_editing_off(tmp_path, monkeypatch):
+def _objects(model: PDFModel) -> tuple:
+    doc = model.doc
+    return tuple(
+        (x, doc.xref_object(x, compressed=False), doc.xref_stream_raw(x) if doc.xref_is_stream(x) else b"")
+        for x in range(1, doc.xref_length())
+    )
+
+
+def test_a_write_that_fails_on_the_draft_leaves_the_published_handle_and_never_latches(tmp_path, monkeypatch):
+    """B7 drafts 3 (was: a rollback that does not verify latches vector editing off).  The write happens on a
+    private draft, so there is no rollback that could fail to verify: the published handle is the same object,
+    unchanged, nothing is latched, and the next delete commits."""
     model = _model(tmp_path)
     info = _select_row(model, 1)
     plan = _plan(model, info.token)
+    source, before = model.doc, _objects(model)
     real = fitz.Document.update_stream
 
     def boom(self, *a, **k):
@@ -261,35 +273,37 @@ def test_a_rollback_that_does_not_verify_latches_vector_editing_off(tmp_path, mo
         raise RuntimeError("injected")
 
     monkeypatch.setattr(fitz.Document, "update_stream", boom)
-    monkeypatch.setattr(cs, "equivalent", lambda a, b: False)
     assert model.commit_vector_plan(plan, info.token) is None
     monkeypatch.undo()
-    assert model.vector_editing_blocked and "停用向量編輯" in model.vector_editing_blocked
-    streams, frame = model.vector_page_source(1)
-    model.install_vector_index(1, scan_page(list(streams), frame))
+    assert model.doc is source and _objects(model) == before and model.edit_count == 0
+    assert model.vector_editing_blocked is None
+    assert model.last_object_op_refusal.reason is ObjectOpRefusal.OPERATION_FAILED
     info2 = _select_row(model, 1)
-    assert model.commit_vector_plan(_plan(model, info2.token), info2.token) is None
-    assert model.last_object_op_refusal.reason is ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED
+    assert model.commit_vector_plan(_plan(model, info2.token), info2.token) is not None
 
 
-def test_a_restore_that_raises_marks_the_session_damaged_and_still_returns_a_refusal(tmp_path, monkeypatch):
+def test_a_failed_draft_write_never_restores_and_never_marks_the_session_damaged(tmp_path, monkeypatch):
+    """B7 drafts 3 (was: a restore that raises marks the session damaged and still returns a refusal)."""
     model = _model(tmp_path)
     info = _select_row(model, 1)
     plan = _plan(model, info.token)
     real = fitz.Document.update_stream
+    restores: list = []
 
     def boom(self, *a, **k):
         real(self, *a, **k)
         raise RuntimeError("injected")
 
-    def no_restore(self, snapshot):
+    def no_restore(self, snapshot, **_kw):
+        restores.append(snapshot)
         raise RuntimeError("restore failed")
 
     monkeypatch.setattr(fitz.Document, "update_stream", boom)
     monkeypatch.setattr(PDFModel, "_restore_doc_from_snapshot", no_restore)
     assert model.commit_vector_plan(plan, info.token) is None
     monkeypatch.undo()
-    assert model.session_damaged is True or model.session_damaged() is True
+    assert restores == []  # nothing to put back
+    assert not model.session_damaged
     assert model.last_object_op_refusal is not None
 
 

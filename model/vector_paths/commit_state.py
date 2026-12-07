@@ -12,8 +12,9 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 import fitz
 
@@ -36,6 +37,13 @@ class DigestTable:
     xrefs, kept as one class (a save changes them without changing the document).  ``trailer``:
     the trailer keys other than ``/ID`` and ``/Size``.  ``dangling``: ``(source xref, target xref)``
     for every indirect reference, in the digested objects, to an object that does not exist (D23).
+
+    A slot the xref table marks free or does not list at all (a sparse table) is a ``null`` slot.  A listed
+    object that fails to load gets a load-error digest and its number in ``load_errors``; ``repaired`` says
+    MuPDF rebuilt the xref table during the pass (the walk stops there: slot numbers are no longer
+    authoritative).  ``edges`` (only with ``graph=True``, B7 D16): per live xref, and ``TRAILER_KEY`` for the
+    trailer, the object numbers of its indirect references read from MuPDF's parsed object (unresolved; one
+    entry per edge; compressed objects included).
     """
 
     entries: dict[int, bytes]
@@ -45,6 +53,9 @@ class DigestTable:
     xref_length: int
     dangling: frozenset[tuple[int, int]] = frozenset()
     elapsed_ms: float = field(default=0.0, compare=False)
+    edges: Mapping[int, tuple[int, ...]] = field(default_factory=dict, compare=False)
+    load_errors: frozenset[int] = field(default=frozenset(), compare=False)
+    repaired: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -329,17 +340,79 @@ def _key_digest(doc: fitz.Document, xref: int, skip: frozenset[str]) -> bytes:
     return _h(*(f"{k}\x1f{_canon(v)}".encode("utf-8", "replace") for k, v in sorted(items) if k not in skipped))
 
 
+_NULL_DIGEST = _h(b"null", b"")  # what ``_object_digest`` gives a slot printed as ``null``
+_LIVE_SLOTS = frozenset({"n", "o"})  # xref entry types of a listed object (in the file or in an object stream)
+
+
+class _Native:
+    """MuPDF's parsed objects for one pass: the xref entry type of a slot and the indirect edges of an object.
+
+    Keeps the ``PdfDocument`` wrapper alive for its raw pointer.  Without the low-level bindings every slot
+    reads as listed (the pre-D16 behaviour) and ``edges`` raises, so a graph-dependent caller refuses."""
+
+    def __init__(self, doc: fitz.Document) -> None:
+        self.mu: Any = fitz.mupdf
+        self.pdf: Any = None
+        try:
+            self.pdf = fitz._as_pdf_document(doc)
+            self._entry = self.mu.ll_pdf_get_xref_entry_no_change
+        except Exception:  # noqa: BLE001 - not a PDF or bindings missing: the slow, conservative answers
+            self.pdf = None
+
+    def slot_kind(self, xref: int) -> str:
+        if self.pdf is None:
+            return "n"
+        entry = self._entry(self.pdf.m_internal, xref)
+        return "\x00" if entry is None else str(entry.type)
+
+    def refs(self, obj: Any) -> tuple[int, ...]:
+        """Object numbers of the indirect references inside ``obj`` (not followed), one per occurrence."""
+        mu = self.mu
+        out: list[int] = []
+        stack = [obj]
+        while stack:
+            o = stack.pop()
+            if mu.pdf_is_indirect(o):
+                out.append(int(mu.pdf_to_num(o)))
+            elif mu.pdf_is_array(o):
+                stack.extend(mu.pdf_array_get(o, i) for i in range(mu.pdf_array_len(o)))
+            elif mu.pdf_is_dict(o):
+                stack.extend(mu.pdf_dict_get_val(o, i) for i in range(mu.pdf_dict_len(o)))
+        return tuple(out)
+
+    def load(self, xref: int) -> Any:
+        if self.pdf is None:
+            raise RuntimeError("no parsed object graph for this document")
+        return self.mu.pdf_trailer(self.pdf) if xref == TRAILER_KEY else self.mu.pdf_load_object(self.pdf, xref)
+
+    def edges(self, xref: int) -> tuple[int, ...]:
+        return self.refs(self.load(xref))
+
+
+def _is_repaired(doc: fitz.Document) -> bool:
+    return bool(getattr(doc, "is_repaired", False))
+
+
+def _load_error_digest(exc: BaseException) -> bytes:
+    return _h(b"\x00load-error", f"{type(exc).__name__}: {exc}".encode("utf-8", "replace"))
+
+
 def digest_table(
     doc: fitz.Document,
     *,
     on_yield: Callable[[int, int], None] | None = None,
     yield_every_ms: int = 50,
+    graph: bool = False,
 ) -> DigestTable:
     """One pass over every object of ``doc``.
 
     With ``on_yield`` the pass runs in slices: ``on_yield(done, total)`` is called every
     ``yield_every_ms`` of work (H22).  ``elapsed_ms`` is the work time, without the callbacks.
+    With ``graph`` the same pass records the parsed object graph (``DigestTable.edges``, B7 D16).
+    Free and unlisted slots are null slots; a listed object that fails to load is recorded, not raised.
     """
+    native = _Native(doc)
+    repaired_before = _is_repaired(doc)
     total = doc.xref_length()
     steps = total  # xrefs 1..total-1, then the trailer: everything is inside the timed, yielded loop
     entries: dict[int, bytes] = {}
@@ -347,7 +420,10 @@ def digest_table(
     containers: set[int] = set()
     dangling: set[tuple[int, int]] = set()
     refs: set[tuple[int, int]] = set()
-    nulls: set[int] = set()  # slots whose object text is ``null`` (a free or deleted object)
+    nulls: set[int] = set()  # free, unlisted or ``null`` slots
+    edges: dict[int, tuple[int, ...]] = {}
+    load_errors: set[int] = set()
+    repaired = False
     trailer = b""
     work = 0.0
     slice_start = time.perf_counter()
@@ -358,27 +434,31 @@ def digest_table(
         if step == steps:
             trailer = _key_digest(doc, TRAILER_KEY, _TRAILER_SKIP)
             _note_dangling(TRAILER_KEY, xref_object_exact(doc, TRAILER_KEY), total, refs, dangling)
+            if graph:
+                edges[TRAILER_KEY] = native.edges(TRAILER_KEY)
         else:
             xref = step
-            if xref in page_xrefs:
-                page_text = xref_object_exact(doc, xref)
-                _note_dangling(xref, page_text, total, refs, dangling)
-                contents = dict(exact_dict_items(page_text) or []).get("/Contents", "")
-                pages[xref] = (
-                    _h(contents.encode("utf-8", "replace")),
-                    _key_digest(doc, xref, frozenset({"Contents"})),
-                )
+            if native.slot_kind(xref) not in _LIVE_SLOTS:  # free, or absent from a sparse table
+                nulls.add(xref)
+                entries[xref] = _NULL_DIGEST
             else:
-                type_kind, type_value = doc.xref_get_key(xref, "Type")
-                # a container is a real stream whose /Type is a NAME; a string or a plain dictionary is not
-                if type_kind == "name" and type_value in _CONTAINER_TYPES and doc.xref_is_stream(xref):
-                    containers.add(xref)
-                else:
-                    text = xref_object_exact(doc, xref)
-                    _note_dangling(xref, text, total, refs, dangling)
-                    if text.strip() == "null":
-                        nulls.add(xref)
-                    entries[xref] = _object_digest(doc, xref, text)
+                try:
+                    _digest_slot(doc, xref, xref in page_xrefs, total, entries, pages, containers, refs, dangling, nulls)
+                    if graph:
+                        edges[xref] = native.edges(xref)
+                except Exception as exc:  # noqa: BLE001 - recorded: a load error forbids in-place writes (D16)
+                    if not repaired_before and _is_repaired(doc):
+                        repaired = True
+                        break
+                    logger.warning("digest table: object %d failed to load: %s", xref, exc)
+                    load_errors.add(xref)
+                    err = _load_error_digest(exc)
+                    entries.pop(xref, None)
+                    containers.discard(xref)
+                    if xref in page_xrefs:
+                        pages[xref] = (err, err)
+                    else:
+                        entries[xref] = err
         if on_yield is not None and step < steps and (time.perf_counter() - slice_start) * 1000.0 >= yield_every_ms:
             now = time.perf_counter()
             work += now - slice_start
@@ -388,7 +468,51 @@ def digest_table(
     work += time.perf_counter() - slice_start
     if on_yield is not None:
         on_yield(steps, steps)
-    return DigestTable(entries, pages, trailer, frozenset(containers), total, frozenset(dangling), max(work * 1000.0, 1e-6))
+    return DigestTable(
+        entries,
+        pages,
+        trailer,
+        frozenset(containers),
+        total,
+        frozenset(dangling),
+        max(work * 1000.0, 1e-6),
+        edges,
+        frozenset(load_errors),
+        repaired or (not repaired_before and _is_repaired(doc)),
+    )
+
+
+def _digest_slot(
+    doc: fitz.Document,
+    xref: int,
+    is_page: bool,
+    total: int,
+    entries: dict[int, bytes],
+    pages: dict[int, tuple[bytes, bytes]],
+    containers: set[int],
+    refs: set[tuple[int, int]],
+    dangling: set[tuple[int, int]],
+    nulls: set[int],
+) -> None:
+    if is_page:
+        page_text = xref_object_exact(doc, xref)
+        _note_dangling(xref, page_text, total, refs, dangling)
+        contents = dict(exact_dict_items(page_text) or []).get("/Contents", "")
+        pages[xref] = (
+            _h(contents.encode("utf-8", "replace")),
+            _key_digest(doc, xref, frozenset({"Contents"})),
+        )
+        return
+    type_kind, type_value = doc.xref_get_key(xref, "Type")
+    # a container is a real stream whose /Type is a NAME; a string or a plain dictionary is not
+    if type_kind == "name" and type_value in _CONTAINER_TYPES and doc.xref_is_stream(xref):
+        containers.add(xref)
+        return
+    text = xref_object_exact(doc, xref)
+    _note_dangling(xref, text, total, refs, dangling)
+    if text.strip() == "null":
+        nulls.add(xref)
+    entries[xref] = _object_digest(doc, xref, text)
 
 
 def undeclared(before: DigestTable, after: DigestTable, write_set: WriteSet) -> list[int]:
@@ -430,8 +554,6 @@ def undeclared(before: DigestTable, after: DigestTable, write_set: WriteSet) -> 
 
 # --------------------------------------------------------------------------- B6 part 2 helpers (plans/b6-commit-design-astra.md)
 
-_PDF_WS = rb"\x00\t\n\x0c\r "
-_COUNT_REF = re.compile(rb"(?<![0-9])([0-9]+)[" + _PDF_WS + rb"]+[0-9]+[" + _PDF_WS + rb"]+R(?![^" + _PDF_WS + rb"()<>\[\]{}/%])")
 _SCALAR = re.compile(r"^(?:-?\d+(?:\.\d*)?|\.\d+|true|false|null|/[^\s/<>\[\](){}%]*|\((?:[^()\\]|\\.)*\)|<[0-9A-Fa-f\s]*>)$")
 _ONE_REF = re.compile(r"^(\d+)\s+\d+\s+R$")
 
@@ -449,21 +571,89 @@ class PagePrestate:
     streams: tuple[StreamPrestate, ...]
 
 
-def reference_counts(snapshot: bytes, xrefs: Iterable[int]) -> dict[int, int]:
-    """How often each requested object number is the target of an indirect reference in ``snapshot`` (D20b).
+def referrers(table: DigestTable) -> dict[int, list[int]]:
+    """Target object number -> the xrefs (``TRAILER_KEY`` for the trailer) that reference it, one entry per edge,
+    from a ``digest_table(..., graph=True)`` pass (B7 D16).  Orphans count: every live xref was walked."""
+    out: dict[int, list[int]] = {}
+    for source, targets in table.edges.items():
+        for target in targets:
+            out.setdefault(target, []).append(source)
+    return out
 
-    One scan of the whole byte string: strings, stream payloads, orphans and the trailer all count.  ``15 0 R`` is
-    not a reference to 5; any generation counts; the object number is compared numerically.  The caller disables
-    every in-place write when ``/ObjStm`` occurs in the snapshot."""
-    wanted = {int(x) for x in xrefs}
-    counts = dict.fromkeys(wanted, 0)
-    if not wanted:
-        return counts
-    for m in _COUNT_REF.finditer(snapshot):
-        n = int(m.group(1))
-        if n in counts:
-            counts[n] += 1
-    return counts
+
+def sole_page_streams(
+    table: DigestTable, page_xref: int, stream_xrefs: Iterable[int], contents_array: int | None
+) -> frozenset[int]:
+    """The streams among ``stream_xrefs`` that ``page_xref`` owns alone on the parsed object graph (B7 D16).
+
+    Owned: the stream's one referrer is the page (``contents_array`` None) or the page's indirect /Contents
+    array, which itself has the page as its one referrer.  Any load error, a repair during the pass, or a
+    table without a graph admits nothing (the caller copies)."""
+    if table.load_errors or table.repaired or not table.edges:
+        return frozenset()
+    index = referrers(table)
+    holder = page_xref
+    if contents_array is not None:
+        if index.get(contents_array) != [page_xref]:
+            return frozenset()
+        holder = contents_array
+    return frozenset(x for x in stream_xrefs if index.get(x) == [holder])
+
+
+def other_pages_reach(doc: fitz.Document, table: DigestTable, page_xref: int) -> frozenset[int]:
+    """Every non-page object the pages other than ``page_xref`` reach on the graph of ``table``: content streams,
+    resources (inherited ones included, with their holding /Pages node), annotations and what they reach.
+    /Parent is not followed and page objects stop the walk (their own state is rule B's ``pages`` half)."""
+    native = _Native(doc)
+    page_set = set(table.pages)
+    roots: list[int] = []
+    for i in range(len(doc)):
+        other = doc.page_xref(i)
+        if other == page_xref:
+            continue
+        roots.extend(_page_roots(native, other))
+    seen: set[int] = set()
+    stack = [x for x in roots if x not in page_set]
+    while stack:
+        x = stack.pop()
+        if x in seen:
+            continue
+        seen.add(x)
+        stack.extend(t for t in table.edges.get(x, ()) if t not in seen and t not in page_set)
+    return frozenset(seen)
+
+
+_MAX_TREE_DEPTH = 64
+
+
+def _page_roots(native: _Native, page_xref: int) -> list[int]:
+    mu = native.mu
+    page = native.load(page_xref)
+    roots: list[int] = []
+    has_resources = False
+    for i in range(mu.pdf_dict_len(page)):
+        key = mu.pdf_to_name(mu.pdf_dict_get_key(page, i))
+        if key == "Parent":
+            continue
+        value = mu.pdf_dict_get_val(page, i)
+        # MuPDF 1.27 reads a direct null as absent and inherits (r2 S1, measured).  A reference resolving to null
+        # does not inherit there (measured), but pdf_is_null resolves it and the walk climbs anyway: a larger reach
+        # only makes the outcome check stricter.
+        has_resources = has_resources or (key == "Resources" and not mu.pdf_is_null(value))
+        roots.extend(native.refs(value))
+    node = mu.pdf_dict_gets(page, "Parent")
+    for _ in range(_MAX_TREE_DEPTH):
+        if has_resources or not mu.pdf_is_indirect(node):
+            break
+        holder = int(mu.pdf_to_num(node))
+        loaded = native.load(holder)
+        value = mu.pdf_dict_gets(loaded, "Resources")
+        if not mu.pdf_is_null(value):
+            roots.append(holder)
+            roots.extend(native.refs(value))
+            break
+        node = mu.pdf_dict_gets(loaded, "Parent")
+    return roots
 
 
 def _resolve_scalar(doc: fitz.Document, value: str) -> str:

@@ -51,6 +51,7 @@ from model.pdf_model import (
     PdfPasswordError,
     PdfPasswordRejectedError,
     PdfPasswordRequiredError,
+    PublishedSnapshot,
     SaveRecoveryError,
     SignatureWouldBreakError,
     SourceChangedOnDiskError,
@@ -363,7 +364,6 @@ class PDFController:
         self._thumbnail_coordinator = ThumbnailCoordinator(
             source_resolver=self._resolve_thumbnail_file_source,
             live_renderer=self._render_live_thumbnail,
-            live_allowed=lambda: not self._write_busy(),
             batch_consumer=self._consume_thumbnail_images,
             identity_matches=self._thumbnail_identity_matches,
             parent=self.view,
@@ -381,6 +381,7 @@ class PDFController:
             backend=render_client,
             owner=self._render_owner,
             refusal_consumer=self._on_page_render_refused,
+            stale_consumer=self._on_page_render_source_stale,
         )
         # V2 plan-backed preview (lazy: only built on the first preview request)
         self._text_commit_preview_coordinator: TextCommitPreviewCoordinator | None = None
@@ -425,9 +426,9 @@ class PDFController:
         self._render_revision_by_session: dict[str, int] = {}
         self._render_cache: OrderedDict[tuple[str, str, int, int, str, int], tuple[QPixmap, int]] = OrderedDict()
         self._render_cache_total_bytes = 0
-        # R4.2: single-entry cache of the full-doc worker snapshot bytes, keyed by
-        # (active_session_id, render_revision). See capture_worker_snapshot_bytes().
-        self._worker_snapshot_cache: tuple[str, int, bytes] | None = None
+        # R4.2 / D17: single-entry cache of the full-doc worker snapshot, keyed by
+        # (active_session_id, the model's published revision). See capture_worker_snapshot().
+        self._worker_snapshot_cache: tuple[str, tuple | None, PublishedSnapshot] | None = None
         self._fullscreen_session_snapshots: dict[str, FullscreenSessionSnapshot] = {}
         self._global_mode = self._normalize_mode(getattr(self.view, "current_mode", "browse"))
         self._signals_connected = False
@@ -623,8 +624,10 @@ class PDFController:
         }
     )
 
-    def _write_busy(self) -> bool:
-        """A write transaction holds the document: entries that change the active session or end the window wait."""
+    def _transaction_holds_document(self) -> bool:
+        """A write transaction holds the document: entries that change the active session or end the window wait,
+        and a second vector delete is refused.  Lifecycle and writer admission only: readers never ask (D17, D27);
+        they read the published revision, which a transaction does not change before its one swap."""
         return getattr(getattr(getattr(self, "model", None), "write_gate", None), "active", False) is True
 
     def _refuse_busy(self, name: str) -> None:
@@ -1205,30 +1208,30 @@ class PDFController:
             notify()
 
     def capture_worker_snapshot_bytes(self) -> bytes:
-        """Revision-keyed cache over ``model.capture_worker_snapshot_bytes()``.
+        """The bytes of ``capture_worker_snapshot()`` (search, OCR and print hand them to a worker)."""
+        return self.capture_worker_snapshot().data
 
-        The snapshot is a full ``doc.tobytes()``; search, OCR and print each capture it
-        independently on the GUI thread before ``QThread.start()``, so overlapping jobs
-        on an unedited doc re-serialize identical bytes. Cache on
-        ``(active_session_id, render_revision)`` — the same token the page-render cache
-        trusts: any mutation that changes a rendered page bumps ``_render_revision`` via
-        ``_invalidate_active_render_state``. The one doc mutation that changes
-        ``doc.tobytes()`` WITHOUT a render bump is OCR invisible-text injection
-        (``apply_ocr_spans``, ``render_mode=3`` — searchable but pixel-identical); the
-        OCR coordinator drops this cache after applying spans so a later search never
-        reads stale bytes. A session with no active id is never cached. The cached
-        ``bytes`` are immutable, so handing them to a worker thread is safe.
+    def capture_worker_snapshot(self) -> PublishedSnapshot:
+        """Published-revision-keyed cache over ``model.capture_published_snapshot()`` (D17).
+
+        The snapshot is a full serialization; search, OCR, print and the render process each
+        capture it on the GUI thread, so overlapping jobs on an unedited doc would re-serialize
+        identical bytes. The cache key is the model's published revision stamp, read together
+        with the bytes, so every write the model publishes -- including OCR invisible text,
+        which changes no pixel and bumps no render revision, and a history-free vector publish
+        -- misses the cache. A session with no active id is never cached. The cached ``bytes``
+        are immutable, so handing them to a worker thread is safe.
         """
         sid = self.model.get_active_session_id()
         if not sid:
-            return self.model.capture_worker_snapshot_bytes()
-        revision = self._render_revision(sid)
+            return self.model.capture_published_snapshot()
+        revision = self.model.published_revision()
         cached = self._worker_snapshot_cache
         if cached is not None and cached[0] == sid and cached[1] == revision:
             return cached[2]
-        data = self.model.capture_worker_snapshot_bytes()
-        self._worker_snapshot_cache = (sid, revision, data)
-        return data
+        snapshot = self.model.capture_published_snapshot()
+        self._worker_snapshot_cache = (sid, snapshot.revision, snapshot)
+        return snapshot
 
     def _invalidate_worker_snapshot_cache(self) -> None:
         """Drop the cached worker snapshot bytes (frees a full-document copy)."""
@@ -1463,6 +1466,10 @@ class PDFController:
         from src.render_worker.process_client import DocSource, FileRef
 
         revision = self._render_revision(sid)
+        # D17: the source names one published revision; key, currency and bytes all come from it, so a later
+        # publication (also one that bumps no render revision) makes this source stale instead of serving the
+        # successor's bytes under this key.
+        published = self.model.published_revision()
         watermark_source = getattr(self.model, 'get_print_watermarks', None)
         watermarks = watermark_source() if callable(watermark_source) else []
         frozen_overlays = json.dumps(watermarks, ensure_ascii=False, allow_nan=False,
@@ -1470,10 +1477,14 @@ class PDFController:
 
         def is_current():
             return bool(self.model.doc and self.model.get_active_session_id() == sid
-                        and self._render_revision(sid) == revision)
+                        and self._render_revision(sid) == revision
+                        and self.model.published_revision() == published)
 
         def snapshot():
-            return self.capture_worker_snapshot_bytes() if is_current() else None
+            if not is_current():
+                return None
+            read = self.capture_worker_snapshot()
+            return read.data if read.revision == published else None
 
         file = None
         if not watermarks and not self.model.session_has_unsaved_changes(sid):
@@ -1485,7 +1496,8 @@ class PDFController:
                     file = FileRef(str(path), stat.st_size, stat.st_mtime_ns, self.model.password)
                 except OSError:
                     pass
-        return DocSource(f'{sid}@{revision}', file, snapshot, is_current,
+        # the child caches a loaded document by this key: it changes with the published revision
+        return DocSource(f'{sid}@{revision}#{published!r}', file, snapshot, is_current,
                          watermarks_json=frozen_overlays)
 
     def _dispatch_page_render_request(
@@ -1550,6 +1562,20 @@ class PDFController:
         release the visible-render batch and the paused thumbnails.  Idempotent."""
         self._render_batch_pending_by_session[identity.session_id] = False
         self._resume_thumbnails_after_visible_render(identity.session_id, identity.generation)
+
+    def _on_page_render_source_stale(self, identity: PageRenderIdentity) -> None:
+        """D29: the request is still wanted but its document source names an older published revision (a write the
+        render revision does not track: OCR text, a save).  Dispatch the same work again; the new source carries the
+        current stamp.  Continuous mode continues its batch (the page is still a candidate); single-page mode
+        re-dispatches its target page.  A repeat needs another publication, so this cannot spin."""
+        sid, gen = identity.session_id, identity.generation
+        if getattr(self.view, 'continuous_pages', True):
+            QTimer.singleShot(0, lambda: self._process_visible_render_batch(sid, gen))
+            return
+        target = getattr(self, '_single_page_render_target', None)
+        if target and target[:3] == (sid, gen, identity.page_index):
+            if not self._dispatch_page_render_request(sid, identity.page_index, identity.quality, gen):
+                self._on_page_render_refused(identity)
 
     def _consume_page_render_image(
         self,
@@ -2018,7 +2044,7 @@ class PDFController:
         return bool(finalize(save=save))
 
     def _switch_to_session_id(self, session_id: str) -> None:
-        if self._write_busy():  # G1: never change the active session inside a transaction (the tab bar may already show B)
+        if self._transaction_holds_document():  # G1: never change the active session inside a transaction (the tab bar may already show B)
             self._refuse_busy("switch_session")
             self._refresh_document_tabs()
             return
@@ -2038,7 +2064,7 @@ class PDFController:
         self._render_active_session(initial_page_idx=state.current_page)
 
     def open_pdf(self, path: str):
-        if self._write_busy():
+        if self._transaction_holds_document():
             self._refuse_busy("open_pdf")
             return None
         timeline.mark("open_pdf_begin")
@@ -2201,7 +2227,7 @@ class PDFController:
         self._deferred_session_activation_draining = True
         try:
             while queue:
-                if self._session_activation_blocked() or self._write_busy():
+                if self._session_activation_blocked() or self._transaction_holds_document():
                     # A modal, or a write transaction in flight: keep the head of the FIFO and let one shared
                     # retry come back, so a later arrival can never overtake an earlier one.
                     self._schedule_deferred_session_activation_retry()
@@ -2835,7 +2861,7 @@ class PDFController:
         file already open here is refused (two sessions would share one path
         lock and one path entry), as is a snapshot the model cannot import.
         """
-        if self._write_busy():  # before the editor or the readers of this window are touched
+        if self._transaction_holds_document():  # before the editor or the readers of this window are touched
             self._refuse_busy("adopt_transferred_session")
             return False
         source_path = str(payload.source_path or "")
@@ -2868,7 +2894,7 @@ class PDFController:
         return True
 
     def detach_document_session(self, session_id: str, global_pos: object) -> None:
-        if self._write_busy():
+        if self._transaction_holds_document():
             self._refuse_busy("detach_document_session")
             return
         callback = self._session_handoff_callback
@@ -5207,9 +5233,8 @@ class PDFController:
             return
         if self._queue_single_page_render(page_num - 1, rect):
             return
-        if self._write_busy():  # the synchronous paint reads the live document, which a transaction has not published
-            logger.info("jump_to_result paint skipped: the document is busy with another edit")
-            return
+        # The synchronous paint reads the published document, also inside a vector delete's pump: the draft is
+        # private until its one swap (D17), so this reads the complete preceding revision.
         pix = self.model.get_page_pixmap(
             page_num,
             scale,
@@ -5356,14 +5381,13 @@ class PDFController:
 
     def _on_vector_delete(self, token: int) -> None:
         """Delete the selection that was displayed when the intent was made (Del, or the menu entry opened then)."""
-        from model.edit_commands import SnapshotCommand
         from model.vector_paths.edit import plan_delete
-        from model.write_gate import TransactionRecoveryFailed, WriteGateBusy
+        from model.write_gate import WriteGateBusy
         from utils.feature_flags import vector_edit_enabled
 
         if not vector_edit_enabled():
             return
-        if self._write_busy():
+        if self._transaction_holds_document():
             self._refuse_busy("vector_delete")
             return
         model = self.model
@@ -5379,35 +5403,25 @@ class PDFController:
             logger.exception("planning a vector delete failed")
             self._vector_toast("無法刪除這個選取")
             return
-        cmd = None
-
-        def notify_published() -> None:
+        def notify_published(command) -> None:
             self.view.clear_vector_selection()
             self._invalidate_active_render_state()
-            self._refresh_after_command(cmd)
+            self._refresh_after_command(command)
             self._update_undo_redo_tooltips()
 
         try:
-            with model.write_transaction("vector_delete", on_published=notify_published) as lease:
-                result = model.commit_vector_plan(plan, token, on_yield=self._vector_pump, lease=lease)
-                if result is not None:
-                    after = model._capture_doc_snapshot()
-                    cmd = SnapshotCommand(model, "vector_delete", [page_num], result.before_bytes, after, "刪除向量物件")
-                    cmd.vector_digest_before = result.digest_before
-                    cmd.vector_digest_after = result.digest_after
-                    model.command_manager.record(cmd, lease=lease)
+            # B7 drafts 3: the model edits a private draft and publishes document, history and index in one swap
+            cmd = model.record_vector_delete(plan, token, on_yield=self._vector_pump, on_published=notify_published)
         except WriteGateBusy:
             self._refuse_busy("vector_delete")
-            return
-        except TransactionRecoveryFailed as exc:
-            logger.error("vector delete recovery failed: %s", exc)
-            show_error(self.view, f"向量刪除失敗且無法完全還原，請儲存副本後重新開啟：{exc}")
-            self.view.clear_vector_selection()
             return
         if cmd is not None:
             model.prepare_vector_ink(page_num)  # after publication: the next click pays no list build (D8)
         if cmd is None:
-            self.view.clear_vector_selection()
+            # The view mirrors the model: a STALE refusal at the swap keeps the user's newer selection there
+            # (B7 drafts 3), and a hidden model selection would be extended by the next Shift-click.
+            if model.vector_selection_presentation() is None:
+                self.view.clear_vector_selection()
             refusal = getattr(model, "last_object_op_refusal", None)
             self._vector_toast("無法刪除這個選取" + (f"（{refusal.reason.value}）" if refusal is not None else ""))
 
@@ -5723,9 +5737,8 @@ class PDFController:
             or not self.model.doc
         ):
             return
-        if self._write_busy():  # a rebuild would read the unpublished document: try this batch again once it is released
-            QTimer.singleShot(INDEX_BATCH_INTERVAL_MS, lambda s=start, sid=session_id, g=gen: self._schedule_index_batch(s, sid, g))
-            return
+        # Each build reads the published document synchronously (D17: a draft is private until its swap, and the
+        # swap marks the edited page stale), so a batch running inside a transaction's pump reads one revision.
         n = len(self.model.doc)
         end = min(start + INDEX_BATCH_SIZE, n)
         for i in range(start, end):
@@ -6654,7 +6667,7 @@ class PDFController:
         return self._save_session_with_dialog(session_id)
 
     def handle_app_close(self, event) -> None:
-        if PDFController._write_busy(self):  # G1: nothing is cancelled or retired and no 'closed' goes out; the user closes again
+        if PDFController._transaction_holds_document(self):  # G1: nothing is cancelled or retired and no 'closed' goes out; the user closes again
             self._refuse_busy("close")
             event.ignore()
             return

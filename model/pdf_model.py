@@ -439,6 +439,14 @@ def _install_rawdict_text_compat() -> None:
 _install_rawdict_text_compat()
 
 
+@dataclass(frozen=True)
+class PublishedSnapshot:
+    """The bytes of one published revision and its stamp (``PDFModel.capture_published_snapshot``, D17)."""
+
+    revision: tuple | None
+    data: bytes = field(repr=False)
+
+
 @dataclass
 class TextHit:
     target_span_id: str
@@ -620,6 +628,13 @@ class DocumentSession:
     # another user file, that one.  Kept in step by ``_sync_session_file_locks``,
     # released by ``close_session``; the app's own writes suspend them.
     file_locks: list[file_share_lock.FileShareLock] = field(default_factory=list)
+    # Scanned vector indexes of this session's pages: {page_num: (handle_generation, content_revision, index)}
+    # (``PDFModel.install_vector_index``; B7 drafts 3: one cache per session, one byte budget for the model).
+    vector_indexes: dict[int, tuple[int, tuple[int, int], Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
+        self.command_manager.owner_id = self.session_id
 
 
 class PDFModel:
@@ -934,7 +949,9 @@ class PDFModel:
         """Drop the per-handle answer stores once no handle is live (D1, D12): the table cache and
         failures, and the scan failures (the scan cache itself is bounded by its record cap)."""
         table_objects.retire_dead_handles(self)
-        content_scan.retire_failed_sets(self.live_handle_generations())
+        live = self.live_handle_generations()
+        content_scan.retire_failed_sets(live)
+        self._retire_reader_copy(live)
 
     def live_handle_generations(self) -> frozenset[int]:
         """Generations of every handle this model still holds (all tabs); others are retired."""
@@ -1358,6 +1375,57 @@ class PDFModel:
         else:
             self._legacy_password = value
 
+    def password_for_handle(self, doc: fitz.Document) -> str | None:
+        """The password of the session that owns ``doc`` (``doc_bytes.isolated_copy``).
+
+        Found by identity, so an inactive tab's handle gets its own session's
+        password, never the active tab's (``self.password``).  A handle no session
+        owns falls back to the legacy single-document password.
+        """
+        for session in getattr(self, "_sessions_by_id", {}).values():
+            if session.doc is doc:
+                return session.password
+        return getattr(self, "_legacy_password", None)
+
+    def _reader_copies(self) -> doc_bytes.IsolatedCopyCache:
+        cache = getattr(self, "_reader_copy_cache", None)
+        if cache is None:
+            cache = self._reader_copy_cache = doc_bytes.IsolatedCopyCache()
+        return cache
+
+    @contextmanager
+    def cached_isolated_copy(self) -> Iterator[fitz.Document]:
+        """``doc_bytes.isolated_copy`` of the ACTIVE handle, reused while it reads the same (B7 drafts 1b).
+
+        For readers that run once per page (the overlay render, the overlay print):
+        one whole-document serialization per document revision instead of one per
+        page.  The key is the handle (identity and ``handle_generation``), its
+        ``content_revision`` (the command manager's execute / record / undo / redo
+        move it) and the write gate's admission count, which moves when a
+        ``@gated`` / ``@gated_free`` call is admitted and when it returns
+        (``write_gate._admit``; not on ``DocumentWriteGate.begin``), including calls
+        that bump no revision (annotation tools; the controller records their
+        command afterwards).  A direct write to the handle outside both is not
+        seen.  The copy is
+        closed when the key changes, when its handle is retired
+        (``_retire_dead_handle_results``) and on :meth:`close`; it never touches disk.
+        """
+        doc = self.doc
+        if doc is None:
+            raise RuntimeError("沒有開啟的 PDF 文件")
+        gate = getattr(self, "write_gate", None)
+        key = (id(doc), self.handle_generation, self.content_revision, getattr(gate, "admissions", 0))
+        with self._reader_copies().borrow(doc, self.password_for_handle(doc), key) as copy:
+            yield copy
+
+    def _retire_reader_copy(self, live_generations: frozenset[int] | None = None) -> None:
+        """Close the cached reader copy when its handle is gone (``None``: unconditionally)."""
+        cache = getattr(self, "_reader_copy_cache", None)
+        if cache is None or cache.key is None:
+            return
+        if live_generations is None or cache.key[1] not in live_generations:
+            cache.clear()
+
     def get_tiered_commit_engine(self) -> TieredCommitEngine:
         """Return the engine owned by the active document session.
 
@@ -1427,12 +1495,16 @@ class PDFModel:
         session = self._active_session()
         manager = session.command_manager if session else self._legacy_command_manager
         manager.write_gate = self.write_gate
+        if session is not None:
+            manager.owner_id = session.session_id
+            manager.active_owner = self.get_active_session_id
         return manager
 
     @command_manager.setter
     def command_manager(self, value: CommandManager) -> None:
         session = self._active_session()
         if session:
+            value.owner_id = session.session_id
             session.command_manager = value
         else:
             self._legacy_command_manager = value
@@ -2404,6 +2476,7 @@ class PDFModel:
     def close(self):
         logger.debug("關閉PDF並清理臨時目錄")
         self.close_all_sessions()
+        self._retire_reader_copy()
         self._legacy_doc = None
         self._legacy_tiered_commit_engine = None
         self._legacy_original_path = None
@@ -2851,10 +2924,13 @@ class PDFModel:
                 else:
                     logger.warning(f"匯出PDF時略過無效頁碼: {page_num}")
             # F16-NAV-3: the exported pages keep their bookmarks, labels, named
-            # destinations and the links insert_pdf alone drops.
-            graft = NavigationGraft(new_doc)
-            graft.copy_pages(doc, exported)
-            graft.finish()
+            # destinations and the links insert_pdf alone drops.  The graft reads a
+            # private copy: a full insert_pdf strips the SOURCE's widget /P and
+            # dirties it (D15); the whole graft, finish() included, runs inside it.
+            with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as source:
+                graft = NavigationGraft(new_doc)
+                graft.copy_pages(source, exported)
+                graft.finish()
             # The exported pages carry the session's pending watermark like Save does
             # (F17-COH-4); its page list is renumbered for the exported order.
             self._prepare_derived_document(new_doc, [page_idx + 1 for page_idx in exported])
@@ -3101,8 +3177,9 @@ class PDFModel:
         in as the live (unbaked) document and moves the watermark list with
         ``replace_active_document_from_snapshot(page_origins=...)`` instead.
 
-        S17-ENC-MERGE: an ENCRYPTED current document is read through an authenticated
-        numbering clone (its ``encryption=KEEP`` snapshot reopens LOCKED, and
+        S17-ENC-MERGE: the current document (any) is read through
+        ``doc_bytes.isolated_copy``, an authenticated numbering clone (an encrypted
+        document's ``encryption=KEEP`` snapshot reopens LOCKED, and
         ``insert_pdf`` from a locked handle raises "document closed or encrypted").
         The output container is a fresh plaintext document, unless ``keep_encryption``
         asks for the current document's encryption: the container is then an emptied
@@ -3116,9 +3193,6 @@ class PDFModel:
         encrypted = self._doc_is_encrypted(self.doc)
         keep = bool(keep_encryption) and encrypted
         merged = self._open_emptied_encrypted_container() if keep else fitz.open()
-        # A plain current document is reopened from its snapshot as before; an
-        # encrypted one is cloned (authenticated) at its entry below.
-        current_snapshot = None if encrypted else self._capture_doc_snapshot()
         # F16-NAV-3: insert_pdf alone drops every source's outline, page labels,
         # named destinations and its LINK_NAMED links; the graft carries them.
         graft = NavigationGraft(merged)
@@ -3127,14 +3201,12 @@ class PDFModel:
             for source in ordered_sources or []:
                 source_kind = (source or {}).get("source_kind")
                 if source_kind == "current":
-                    if current_snapshot is None:
-                        current_doc = self._open_numbering_clone(self.doc)
-                    else:
-                        current_doc = fitz.open("pdf", current_snapshot)
-                    try:
+                    # A private, authenticated copy (D15): the graft strips its
+                    # source's widget /P, and the undo snapshot this used to read
+                    # (``_capture_doc_snapshot``) rewrote the live trailer /ID.
+                    live = self.doc
+                    with doc_bytes.isolated_copy(live, self.password_for_handle(live)) as current_doc:
                         targets = graft.copy_pages(current_doc)
-                    finally:
-                        current_doc.close()
                     origins.extend(range(1, len(targets) + 1))
                     continue
 
@@ -3176,7 +3248,8 @@ class PDFModel:
         matches the plaintext container of an unencrypted merge; the orphaned
         objects are pruned by ``_prune_encrypted_container``.
         """
-        clone = self._open_numbering_clone(self.doc)
+        live = self.doc
+        clone = doc_bytes.open_isolated_copy(live, self.password_for_handle(live))
         try:
             if len(clone):
                 clone.delete_pages(0, len(clone) - 1)
@@ -3206,7 +3279,10 @@ class PDFModel:
         """
         data = self.serialize_document_bytes(container, garbage=4, encryption=fitz.PDF_ENCRYPT_KEEP)
         container.close()
-        return self._open_authenticated(data, "合併後的加密文件重新驗證密碼失敗")
+        live = self.doc
+        return self._open_authenticated(
+            data, self.password_for_handle(live), "合併後的加密文件重新驗證密碼失敗"
+        )
 
     def open_merge_source(self, path: str, password: str | None = None) -> dict:
         src_path = Path(path).resolve()
@@ -4374,22 +4450,117 @@ class PDFModel:
         return state[3], mask, streams
 
     def commit_vector_plan(
-        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None
+        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None,
+        record: bool = False,
     ) -> Any:
-        """Apply a delete plan to the live document (GUI thread); ``None`` after a refusal recorded in
-        ``last_object_op_refusal``.  See ``model.vector_paths.commit``.
+        """Apply a delete plan (GUI thread): a private RAM draft of the published document is edited and verified,
+        then one swap publishes it (B7 drafts 3, ``model.vector_paths.commit``).  ``None`` after a refusal recorded
+        in ``last_object_op_refusal``; the published document, history and index are then exactly as they were.
 
-        Holds the write gate for the whole transaction (B7): pass the caller's own ``lease`` to keep it held
-        until the history record is published; without one the lease is taken and released here.  Raises
+        Without ``record`` the publication is history-free (owner option A's low-level operation); with it the
+        history record is prepared privately and published in the same swap (``record_vector_delete``).  Holds the
+        write gate for the whole run: pass the caller's own ``lease``, or one is taken and released here.  Raises
         ``WriteGateBusy`` before anything is read when another transaction holds the document."""
         from model.vector_paths.commit import commit_delete
 
         if lease is not None:
             if not self.write_gate.holds(lease):
                 raise WriteGateBusy("the lease is not the live one")
-            return commit_delete(self, plan, token, on_yield, lease)
-        with self.write_gate.begin("vector_delete", self.get_active_session_id()):
-            return commit_delete(self, plan, token, on_yield)
+            return commit_delete(self, plan, token, on_yield, lease, record=record)
+        with self.write_gate.begin("vector_delete", self.get_active_session_id()) as own:
+            return commit_delete(self, plan, token, on_yield, own, record=record)
+
+    def record_vector_delete(
+        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None,
+        on_published: Callable[[Any], None] | None = None,
+    ) -> Any:
+        """The controller's vector delete: document, history record and index publish in one swap (B7 drafts 3).
+        Returns the recorded ``SnapshotCommand``, or ``None`` after a refusal (nothing published).
+        ``on_published(command)`` runs after publication while queued OCR still waits (``write_transaction``)."""
+        command: list[Any] = []
+
+        def notify() -> None:
+            if on_published is not None and command:
+                on_published(command[0])
+
+        with self.write_transaction("vector_delete", on_published=notify) as lease:
+            result = self.commit_vector_plan(plan, token, on_yield=on_yield, lease=lease, record=True)
+            if result is not None and result.command is not None:
+                command.append(result.command)
+        return command[0] if command else None
+
+    def _publish_vector_draft(self, prepared: Any, lease: Any) -> None:
+        """The one publish swap of a vector draft (``model.vector_paths.commit.PreparedDraft``).
+
+        Admission first, with nothing assigned: the lease is live, the active session and handle are the ones the
+        draft was made from, the content revision and the history did not move, the selection is still the one the
+        plan was made for (raises ``VectorDraftStale``).  Then only plain assignments (handle, generation, history
+        stacks, edit count, index cache), so the swap cannot stop half-way.  Afterwards, outside the swap, the
+        replaced handle is closed and the per-handle stores retired; a failure there is logged (the successor is
+        complete and published)."""
+        from model.vector_paths.commit import VectorDraftStale
+
+        session = self._active_session()
+        if (
+            not self.write_gate.holds(lease)
+            or self.get_active_session_id() != prepared.session_id
+            or self.doc is not prepared.source
+            or self.handle_generation != prepared.generation
+            or self.content_revision != prepared.revision
+        ):
+            raise VectorDraftStale("the published document changed while the draft was prepared")
+        if self.vector_selection_page(prepared.token) != prepared.page_num:
+            raise VectorDraftStale("the selection changed while the draft was prepared")
+        history = self.command_manager
+        if prepared.history is not None:
+            try:
+                history.check_prepared(prepared.history)
+            except RuntimeError as exc:
+                raise VectorDraftStale(str(exc)) from exc
+        generation = _next_handle_generation()
+        edit_revision = next_revision()
+        history_revision = prepared.history.revision if prepared.history is not None else history.revision
+        entry = (generation, (edit_revision, history_revision), prepared.index)
+        # ---- the swap: plain assignments only
+        if session is not None:
+            session.doc = prepared.draft
+            session.handle_generation = generation
+            session.tiered_commit_engine = None
+            session.persisted_xref_length = None
+            session.edit_count = session.edit_count + 1
+            session.edit_revision = edit_revision
+            session.secure_save_required = True
+            session.vector_indexes = {prepared.page_num: entry}
+        else:
+            self._legacy_doc = prepared.draft
+            self._legacy_handle_generation = generation
+            self._legacy_tiered_commit_engine = None
+            self._legacy_persisted_xref_length = None
+            self._legacy_edit_count = self._legacy_edit_count + 1
+            self._legacy_edit_revision = edit_revision
+            self._legacy_secure_save_required = True
+            self.__dict__["_legacy_vector_indexes"] = {prepared.page_num: entry}
+        if prepared.history is not None:
+            history.install_prepared(prepared.history)
+        self.__dict__["_vector_selection"] = None
+        lease.published = True
+        # ---- after the swap: retire what read the replaced handle
+        try:
+            self.block_manager.mark_page_stale(prepared.page_num - 1)
+            resolver = getattr(self, "_source_run_resolver", None)
+            if resolver is not None and hasattr(resolver, "invalidate"):
+                resolver.invalidate(prepared.page_num - 1)
+            self._retire_replaced_handle(prepared.source, prepared.draft)
+            self._retire_dead_handle_results()
+            self._trim_vector_cache()
+        except Exception:  # noqa: BLE001 - published and complete; a stale cache entry is keyed off by generation
+            logger.exception("vector revision published; retiring the replaced handle's caches failed")
+        replaced: fitz.Document = prepared.source
+        try:
+            replaced.close()
+            self._sweep_retired_live_copies(collect=True)
+        except Exception:  # noqa: BLE001
+            logger.exception("vector revision published; closing the replaced handle failed")
 
     @contextmanager
     def write_transaction(self, kind: str, *, on_published: Callable[[], None] | None = None) -> Iterator[Any]:
@@ -4602,38 +4773,55 @@ class PDFModel:
 
     def install_vector_index(self, page_num: int, index: Any) -> None:
         """Keep the scanned index of ``page_num`` (1-based) for queries.  LRU by ``index.nbytes`` (256 MB).
-        Valid only for the handle and content revision it was installed under (H3)."""
-        cache = self.__dict__.setdefault("_vector_indexes", {})
+        Valid only for the handle and content revision it was installed under (H3).  The cache is the active
+        session's (B7 drafts 3); the byte budget spans every session (``_trim_vector_cache``)."""
         from model.vector_paths import index as vector_queries
 
+        cache = self._vector_index_cache()
         cache.pop(page_num, None)
         if hasattr(index, "paths"):
             vector_queries.warm(index)  # the first click pays no array build (50 ms gate)
         cache[page_num] = (self.handle_generation, self.content_revision, index)
         self._trim_vector_cache()
 
+    def _vector_index_cache(self) -> dict[int, tuple[int, tuple[int, int], Any]]:
+        """The active session's vector index cache (the model's own dict without a session)."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_indexes
+        return self.__dict__.setdefault("_legacy_vector_indexes", {})
+
     def _trim_vector_cache(self) -> None:
-        """Evict the oldest indexes (with their query caches and page ink) beyond the byte budget; keeps the newest."""
+        """Evict indexes (with their query caches and page ink) beyond the one byte budget of the model: other
+        sessions' first, then the active session's oldest; the active session's newest is always kept."""
         from model.vector_paths import index as vector_queries
 
-        cache = self.__dict__.setdefault("_vector_indexes", {})
+        active = self._vector_index_cache()
+        sessions = getattr(self, "_sessions_by_id", {}).values()
+        caches = [s.vector_indexes for s in sessions if s.vector_indexes is not active]
+        legacy = self.__dict__.get("_legacy_vector_indexes")
+        if legacy is not None and legacy is not active:
+            caches.append(legacy)
+        caches.append(active)
 
         def cost(entry: Any) -> int:
             return int(getattr(entry[2], "nbytes", 0)) + (vector_queries.resident_bytes(entry[2]) if hasattr(entry[2], "paths") else 0)
 
-        total = sum(cost(entry) for entry in cache.values())
-        for key in list(cache):
-            if total <= self._VECTOR_CACHE_BYTES or len(cache) <= 1:
-                break
-            total -= cost(cache[key])
-            del cache[key]
+        total = sum(cost(entry) for cache in caches for entry in cache.values())
+        for cache in caches:
+            for key in list(cache):
+                if total <= self._VECTOR_CACHE_BYTES or (cache is active and len(cache) <= 1):
+                    break
+                total -= cost(cache[key])
+                del cache[key]
 
     def vector_index(self, page_num: int) -> Any | None:
-        entry = self.__dict__.get("_vector_indexes", {}).get(page_num)
+        cache = self._vector_index_cache()
+        entry = cache.get(page_num)
         if entry is None:
             return None
         if entry[0] != self.handle_generation or entry[1] != self.content_revision:
-            self.__dict__["_vector_indexes"].pop(page_num, None)
+            cache.pop(page_num, None)
             return None
         return entry[2]
 
@@ -4683,7 +4871,7 @@ class PDFModel:
         if not probe.matches(index, ink):
             return None
         vector_queries.attach_ink(index, ink)
-        cache = self.__dict__.setdefault("_vector_indexes", {})
+        cache = self._vector_index_cache()
         if page_num in cache:
             cache[page_num] = cache.pop(page_num)  # most recently used: the trim below never evicts the page in hand
         self._trim_vector_cache()  # the display list now counts against the cache budget
@@ -5186,6 +5374,24 @@ class PDFModel:
             raise RuntimeError("沒有開啟的 PDF 文件")
         return self._decrypted_snapshot_bytes(garbage=0)
 
+    def published_revision(self) -> tuple | None:
+        """Stamp of the published revision of the active document (D17): ``(session id, handle generation,
+        content revision)``; ``None`` without a document.  It moves on every publication: a handle swap (vector
+        draft, snapshot restore, reopen) changes the generation, every other write the content revision."""
+        if not self.doc:
+            return None
+        return (self.get_active_session_id(), self.handle_generation, self.content_revision)
+
+    def capture_published_snapshot(self) -> PublishedSnapshot:
+        """One published-revision read (D17): the worker snapshot bytes and the stamp of the revision they hold.
+        The serialization never yields to the event loop, so stamp and bytes cannot straddle a publication; the
+        stamp is checked again afterwards and a mismatch raises instead of pairing bytes with the wrong stamp."""
+        revision = self.published_revision()
+        data = self.capture_worker_snapshot_bytes()
+        if self.published_revision() != revision:
+            raise RuntimeError("the published revision moved during the snapshot")
+        return PublishedSnapshot(revision, data)
+
     def capture_session_transfer_bytes(self) -> bytes:
         """Capture the live doc for a tab detached into another window (F11-OPEN-1).
 
@@ -5229,58 +5435,42 @@ class PDFModel:
         the save itself reports success and needs_pass/is_encrypted look
         normal. Since worker/print snapshots are captured on every render --
         long before any save -- this would silently poison the *next* save.
-        Route the decrypt through a throwaway clone opened from an
-        ``encryption=KEEP`` snapshot instead, so rendering/printing can never
-        touch the live handle's crypt state. Skipped for unencrypted docs with
-        ``garbage < 2``: cloning there is pure overhead.
+        The decrypt therefore runs on ``doc_bytes.isolated_copy`` (D15: an in-memory
+        ``garbage=0`` / ``no_new_id=1`` / ``encryption=KEEP`` copy, same xref numbering,
+        authenticated with the owning session's password), on EVERY branch: a plain
+        document too (B7 drafts 1b review r1 S3; the secure print's ``garbage`` prune
+        used to run on the plain live handle), so the live handle only ever sees that
+        pure serialization.  ``garbage >= 2`` renumbers, which on the live handle would
+        strand every page-snapshot undo/redo and every listed xref (DS-1).
 
-        ``garbage >= 2`` (the secure-session print prune) ALWAYS runs on the
-        clone: serializing the LIVE handle with it renumbers the document in
-        place, which strands every page-snapshot undo/redo and every xref the
-        UI listed (DS-1).  The live handle only ever sees ``garbage=0``.
-
-        The decrypted bytes of an encrypted clone never touch disk: ``model.doc_bytes``
-        writes them into an in-memory MuPDF buffer (H10-2 Part B).
+        The decrypted bytes of an encrypted document never touch disk: ``model.doc_bytes``
+        writes them into an in-memory MuPDF buffer (H10-2 Part B).  Output: the same bytes as before (the
+        copy keeps the numbering and the ``/ID``); cost: one extra in-memory
+        serialization per capture on a plain document (the controller caches the
+        worker bytes per render revision).
         """
         doc: fitz.Document = self.doc
-        if garbage < 2 and not self._doc_is_encrypted(doc):
-            return self.serialize_document_bytes(
-                doc, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
-            )
-        clone = self._open_numbering_clone(doc)
-        try:
+        with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             return self.serialize_document_bytes(
                 clone, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
             )
-        finally:
-            clone.close()
 
-    def _open_numbering_clone(self, doc: fitz.Document) -> fitz.Document:
-        """Throwaway, authenticated clone of ``doc`` with IDENTICAL xref numbering.
-
-        The clone is built from a ``garbage=0`` / ``encryption=KEEP`` serialization of
-        the live handle (numbering-preserving, crypt-state safe), so any
-        renumbering or pruning serialization can run on the clone instead of the
-        live document.  The caller closes it.
-        """
-        return self._open_authenticated(
-            self._encryption_keeping_bytes(doc), "worker/print 快照重新驗證密碼失敗"
-        )
-
-    def _open_authenticated(self, data: bytes, failure_message: str) -> fitz.Document:
+    def _open_authenticated(
+        self, data: bytes, password: str | None, failure_message: str
+    ) -> fitz.Document:
         """Open ``data`` (an ``encryption=KEEP`` serialization) and unlock it with the session password.
 
         ``needs_pass`` is read exactly once, on the handle ``fitz.open`` just
         returned and before ``authenticate`` (R9 M9-1: on an authenticated handle
         the read clobbers its crypt key).  An unencrypted ``data``, and an
         owner-password-only one that opens without a prompt, need no password.
-        Raises ``RuntimeError(failure_message)`` and closes the handle when the
-        session has no password or it is rejected.
+        Raises ``RuntimeError(failure_message)`` and closes the handle when
+        ``password`` is None or rejected.  Not a live-handle copy (that is
+        ``doc_bytes.isolated_copy``): the merge container's own re-open.
         """
         fresh = fitz.open("pdf", data)
         try:
             if fresh.needs_pass:
-                password = self.password
                 if password is None or fresh.authenticate(password) == 0:
                     raise RuntimeError(failure_message)
         except BaseException:
@@ -5300,13 +5490,15 @@ class PDFModel:
         if doc is None:
             raise RuntimeError("沒有開啟的 PDF 文件")
         if garbage < 2:
-            self._save_doc(doc, str(dest), garbage=garbage)
+            # Not ``_save_doc``: a save of the LIVE handle without ``no_new_id``
+            # rewrites the live trailer's /ID (plans/b7-drafts.md P5); a print input
+            # needs no new id.  Same KEEP invariant as ``_save_doc``.
+            doc.save(
+                str(dest), garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP
+            )
             return
-        clone = self._open_numbering_clone(doc)
-        try:
+        with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             self._save_doc(clone, str(dest), garbage=garbage)
-        finally:
-            clone.close()
 
     @staticmethod
     def preset_optimize_options(preset: str) -> PdfOptimizeOptions:

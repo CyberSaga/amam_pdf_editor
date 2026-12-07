@@ -434,9 +434,95 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
 - [ ] **`mypy model/ utils/` could not run locally in round 5** (venv mypy native module blocked by the
   machine's application-control policy: "DLL load failed while importing base64"). A pure-python mypy 1.17.1
   substitute passed (56 files); CI must confirm the real command.
-- [ ] **`render_page_pixmap` overlay path still calls `insert_pdf` on the live doc** (`model/tools/manager.py`),
+- [x] **`render_page_pixmap` overlay path still calls `insert_pdf` on the live doc** (`model/tools/manager.py`),
   which rewrites the live annotations' `/P` order (key value intact). Pre-existing, out of scope of the
-  snapshot fix.
+  snapshot fix. **Fixed 2026-12-01 (B7 drafts 1a, flag off):** the render overlay, the print overlay and
+  `export_pages` graft from `doc_bytes.isolated_copy`; the plain print route saves with `no_new_id=1`. The live
+  handle's objects, trailer and dirty flag stay unchanged (`test_live_handle_isolation.py`, plain + repaired AES-256).
+- [ ] **Grafted copies carry widgets without `/P` (owner decision, found 2026-12-01 in B7 drafts 1a).** `insert_pdf`
+  never writes `/P` on the annotations it grafts, from any source (measured 1.27.1), so the exported PDF and the
+  overlay print input have widgets with no `/P` (the live document is no longer affected). Pinned as absent in
+  `test_live_handle_isolation.py::_assert_grafted_widget`; restoring it (set each grafted annotation's `/P` to its
+  new page) changes exported file content, so it waits for the owner.
+- [x] **Readers still rewrite the live trailer `/ID` (B7 drafts 1b, found by review r1 of 1a, 2026-12-01).** Measured:
+  `compose_merged_document` with a "current" source (`_capture_doc_snapshot`, plain), `build_pdf_audit_report` (plain +
+  AES), `capture_optimize_source` and `save_optimized_copy` (AES) change the second `/ID` string of the live handle
+  (objects and dirty flag unchanged). **Fixed 2026-12-02 (B7 drafts 1b, flag off):** merge "current" grafts from
+  `doc_bytes.isolated_copy`; the optimizer's size / working-doc / audit / capture reads decrypt a private copy
+  (`pdf_optimizer._isolated_plain_bytes`), never the live handle. Purity matrix READERS (13 readers x plain + repaired
+  AES) and an AST guard on decrypting serializers in `test_live_handle_isolation.py`; red 18 on 6c21e7e8, green 55.
+- [x] **Watermarked pages pay a full-document serialization per overlay render / thumbnail (B7 drafts 1a cost, owner U).**
+  `isolated_copy` runs per page: review r1 measured 0.8 -> 43.6 ms per page on a 36 MB / 300-page file (thumbnail fill
+  ~0.2 s -> ~13 s on the GUI thread), ~90 ms per page on the 46 MB fixture. **Fixed 2026-12-02 (B7 drafts 1b):**
+  `PDFModel.cached_isolated_copy` keeps one in-memory copy per (handle id, handle generation, content_revision,
+  write-gate admissions), shared by overlay renders and the overlay print; closed on key change, handle retirement and
+  `close`. 5 watermarked renders on the 46 MB fixture through the synchronous `render_page_pixmap` route
+  (`PDFModel.get_page_pixmap`): 546 ms / 5 serializations -> 195 ms / 1. The main view's watermarked pages do NOT take
+  that route: they render in the render process from `capture_worker_snapshot_bytes` -> `_decrypted_snapshot_bytes`
+  (the controller caches those bytes per render revision). Since 1b review r1 (S3) that capture decrypts an
+  `isolated_copy` on every branch: 59 -> ~128 ms per capture on the 46 MB plain fixture, once per render revision
+  (`tmp/b7_1b_r1_worker_timing.py`, untracked; output identical but for free-entry generation numbers).
+- [ ] **Write-path snapshots still rewrite the live trailer `/ID` (B7 drafts 1b review r1, 2026-12-02).**
+  `_capture_doc_snapshot` (SnapshotCommand before/after around a write) and `_roundtrip_live_doc` serialize the live
+  handle without `no_new_id`; reviewed exemptions in `test_live_handle_isolation.py::EXEMPT_SERIALIZERS`. A "before"
+  capture of a write that is then refused leaves the live `/ID` changed with nothing written. Switching to
+  `no_new_id=1` changes the undo snapshot bytes (dedup, size accounting): a design item for step 3 (owned frozen
+  revision bytes), not done in 1b.
+  12-03 (B7 drafts 3): vector commits no longer capture from the live handle (private draft, `no_new_id=1`, one
+  swap); every other SnapshotCommand writer still does. Open for those writers.
+- [x] **B7 drafts 3 (D23-D26): vector commits write a private RAM draft published by one swap (2026-12-03, flag off, WSL PyMuPDF 1.27.1).**
+  `commit_delete` writes on `open_isolated_copy_with_bytes`, restores indirect `/Length` and trailer keys on the draft,
+  checks every untouched object against the published handle, prepares history privately, then
+  `PDFModel._publish_vector_draft` swaps; history carries its session owner (`HistoryOwnerMismatch`); vector index cache
+  per session under one budget. `test_vector_owner_draft.py`.
+- [x] **B7 drafts 4a (D17, D27, D28): readers read one published revision (2026-12-05, flag off, WSL PyMuPDF 1.27.1).**
+  `PDFModel.published_revision()` / `capture_published_snapshot()`; worker snapshot cache, render-process `DocSource`
+  (page render, PROCESS thumbnail, continuous search jump) and search worker take bytes and stamp from one read; a
+  source made before a later publication is stale. Reader guards `live_allowed` / `_write_busy` removed; the helper
+  is `_transaction_holds_document` (lifecycle/writer only). A request whose source alone went stale (OCR text, a
+  save) is dispatched again, not dropped (D29). `test_published_reads.py`.
+- [x] **B7 drafts 4b (D30): window registry transitions deferred whole while a draft is active (2026-12-06, flag off,
+  Windows).** Secondary close/release, emptied-secondary auto-close and primary promotion wait in one serial registry
+  sequence in `main.run` (`_schedule_registry_drain`, re-checked at each run, releases before promotion); hand-off
+  refuses when the source or target holds a draft; shutdown drops pending retries. `test_window_registry_drafts.py`.
+- [ ] **U (owner): search results after a publish (B7 drafts 4a, 2026-12-05).** A search started before a vector
+  delete keeps its hits listed after the swap (as on HEAD); `SearchCoordinator.search_revision` records the revision
+  the hits came from, but nothing drops or reruns them. Dropping or rerunning is a visible change: owner call.
+- [ ] **Residuals of B7 drafts 3 (2026-12-03).** (a) Undo/redo snapshot bytes of a vector delete carry direct
+  `/Length` (the full writer normalises them; trailer keys are kept) - undo fidelity is step 6a. (b) After a vector
+  delete the session's handle is opened from bytes (stream-backed); save goes through the secure latch to a full
+  rewrite, as on HEAD. (c) The controller does not verify the document after undo/redo of a vector delete
+  (`verify_vector_digest` exists; wiring belongs to 6a).
+- [x] **B7 drafts 2 (D16): in-place vector stream writes admitted on the parsed object graph only. Written 2026-12-02, committed 2026-12-03, flag off; tested under WSL with PyMuPDF 1.27.1 because Smart App Control blocks the venv's `_mupdf.pyd` since 12-02 23:26; the 2 child-process test files and the clean suite are owed on Windows (plans/b7-drafts.md).**
+  `commit_state.reference_counts` (byte regex over the `garbage=0` snapshot) and the dead `b"/ObjStm" in before` guard
+  are removed; `digest_table(..., graph=True)` + `sole_page_streams` admit, `other_pages_reach` verifies after the write;
+  the digest table reads sparse xref tables and records load errors. `test_vector_stream_exclusivity.py`.
+- [x] **B7 drafts 2 review r2 (2026-12-03, plans/b7-drafts-review-r2.md, flag off).** S1: a page with `/Resources null`
+  was not walked up to its `/Pages` holder although MuPDF inherits there; `_page_roots` now reads a null value as absent.
+  S2: the T0/T1 `repaired`, T1 load-error and copy-referrer branches are pinned (each killed by a mutant); U1: one
+  `is_repaired` check from before the undo snapshot to the end of T1. Class check: the admit-everything outcome test
+  over 7 sharing builders x plain/objstm.
+- [ ] **U (owner-visible cost): the D16 graph pass adds up to +22 % to the pre-delete digest (B7 drafts 2, measured
+  2026-12-03).** `digest_table(graph=True)` vs plain, min of 2: 5.6 s -> 6.9 s on the 21,648-object slow sample, and it
+  runs twice per commit (T0, T1), so about +2.5 s per vector delete there; per delete (two passes) +0.12-0.43 s on the
+  other samples (hvac-dwg 1608 -> 1825 ms per pass, 20260129 1530 -> 1716, test-large-file 1818 -> 1880).
+  Owner call whether this needs work (for example one graph pass reused for T1's unchanged objects) before the flag.
+- [ ] **Text-commit in-place writes test exclusivity on other pages' `/Contents` only (found 2026-12-02, B7 drafts 2 inventory).**
+  `text_commit/inspect.py::find_pages_sharing_content_stream` parses each other page's `/Contents` (no regex), but a
+  stream that another page paints as a Form XObject or an annotation appearance, or that an orphan names, is not
+  seen. Not measured whether the text engine can reach such a stream; candidate fix: reuse `digest_table(graph=True)`
+  + `sole_page_streams` (cost ~0.2 s per 10k xrefs, measured on hvac-dwg.pdf). Other byte/text ref regexes in model/
+  (save_compaction, page_snapshot, signed_append_save, annotation_tool, tools/manager, table_objects, navigation_graft)
+  serve orphan detection, renumbering or copies, not in-place write admission.
+- [ ] **A file with one unloadable object refuses vector delete as `OPERATION_FAILED` (B7 drafts 2, 2026-12-02).** The
+  whole-document undo snapshot cannot be serialized (MuPDF raises on the object), so nothing is written; the refusal
+  sentence is the generic one. Owner (U) if a specific sentence is wanted.
+- [ ] **The decrypting-serializer guard misses an implicit `encryption=NONE` (B7 drafts 1b review r1, 2026-12-02).**
+  `tobytes` / `save` default to `encryption=NONE`; `test_live_handle_isolation.py::_decrypting_sites` only counts an
+  explicit `PDF_ENCRYPT_NONE` keyword, so `self.doc.tobytes(garbage=0, no_new_id=1)` would pass both guards and
+  decrypt the live handle. Measured 12-02: no live-handle offender in the decrypt roots today (10 implicit sites, all
+  images, pikepdf, private working copies or the unencrypted open-time repair). Fix: count a missing `encryption`
+  keyword on `.tobytes` / `.save` as decrypting, with the image and pikepdf saves as reviewed exemptions.
 
 ## 2026-10-06 True-text UI part 5 round 4 -- found, not fixed
 

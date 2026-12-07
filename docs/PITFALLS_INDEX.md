@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 237 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 247 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -242,3 +242,13 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 2033 | A vector-scan child that outgrows its job memory cap answers resource_limited, which the coordinator shows as TOO_LARGE |  |
 | 2040 | QTest.qWait holds the GIL, so a QThread worker in a driver or test runs about 300x slower |  |
 | 2047 | A printed ExtGState /LC 1 can be a PDF real | Vector stroke selection and ExtGState resolution. |
+| 2059 | `insert_pdf` mutates its SOURCE (strips widget `/P`, dirties it); a serialization without `no_new_id` rewrites the source's trailer `/ID` |  |
+| 2066 | A decrypting read (`encryption=NONE`) of an authenticated encrypted live handle rewrites its `/ID` and breaks its next KEEP save (B7 drafts 1b) |  |
+| 2073 | `xref_object` / `xref_get_key` raise on a slot a sparse xref table does not list; the serializer raises on an unloadable object (B7 drafts 2) |  |
+| 2080 | A byte regex over a re-serialized snapshot is the wrong exclusivity test for an in-place stream write (B7 drafts 2, D16) |  |
+| 2087 | `/Resources null` inherits in MuPDF: a page-tree walk that tests key presence stops too early (B7 drafts 2 review r2) |  |
+| 2094 | A full `garbage=0` copy is not object-identical: indirect `/Length` becomes direct and unknown trailer keys vanish (B7 drafts 3) |  |
+| 2101 | Snapshot dedup that shares equal bytes loses a boundary's bookkeeping once bytes are frozen (`no_new_id=1`) (B7 drafts 3) |  |
+| 2108 | A render-process source keyed by the render revision serves a newer revision under the older key (B7 drafts 4a, D17) |  |
+| 2115 | A reply dropped because only its source went stale stalls the render batch and the thumbnail pass (B7 drafts 4a, D29) |  |
+| 2122 | A retry of the window release could not repair an earlier registry pop (B7 drafts 4b, D30) |  |

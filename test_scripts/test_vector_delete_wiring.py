@@ -116,9 +116,9 @@ def test_click_selects_the_path_and_del_deletes_it_through_one_transaction_with_
     leases: list = []
     real_commit = model.commit_vector_plan
 
-    def spy(plan, token, *, on_yield=None, lease=None):
-        leases.append((lease, lease is not None and model.write_gate.holds(lease)))
-        return real_commit(plan, token, on_yield=on_yield, lease=lease)
+    def spy(plan, token, *, on_yield=None, lease=None, **kw):  # record_vector_delete passes record=True (B7 drafts 3)
+        leases.append((lease, lease is not None and model.write_gate.holds(lease), kw.get("record")))
+        return real_commit(plan, token, on_yield=on_yield, lease=lease, **kw)
 
     monkeypatch.setattr(model, "commit_vector_plan", spy)
     try:
@@ -130,7 +130,8 @@ def test_click_selects_the_path_and_del_deletes_it_through_one_transaction_with_
         assert event.isAccepted()
         assert _wait(qapp, lambda: b"150 160 40 40 re f" not in _stream(model))
         assert b"20 370 m 120 370 l S" in _stream(model)  # the other path survives
-        assert leases and leases[0][0] is not None and leases[0][1] is True  # the controller's own transaction lease
+        # the transaction's own lease, and the history record published in the same swap
+        assert leases and leases[0][0] is not None and leases[0][1] is True and leases[0][2] is True
         assert model.command_manager.undo_count == 1
         from model.vector_paths import index as vector_queries
 
@@ -142,6 +143,36 @@ def test_click_selects_the_path_and_del_deletes_it_through_one_transaction_with_
         controller.redo()
         _pump(qapp, 10)
         assert b"150 160 40 40 re f" not in _stream(model) and b"20 370 m 120 370 l S" in _stream(model)
+    finally:
+        _close(view, model, qapp)
+
+
+def test_a_stale_refusal_keeps_the_selection_the_model_kept_on_screen(qapp, monkeypatch, tmp_path):
+    """B7 drafts 3 review: a STALE refusal at the swap keeps the model's (newer) selection; the view must not hide
+    it, or the next Shift-click extends an invisible mask and the next Del deletes paths the user cannot see."""
+    import time
+
+    from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
+
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+
+    def stale_at_the_swap(plan, token, **_kw):
+        model.last_object_op_refusal = ObjectOpRefused(ObjectOpRefusal.VECTOR_SELECTION_STALE)
+        return None  # nothing published; the model's selection is untouched
+
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, fitz.Point(170, 220))
+        deadline = time.monotonic() + 6
+        while _selected_token(view) is None and time.monotonic() < deadline:  # D20: sleep + processEvents
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert _selected_token(view) is not None
+        monkeypatch.setattr(model, "record_vector_delete", stale_at_the_swap)
+        controller._on_vector_delete(_selected_token(view))
+        qapp.processEvents()
+        assert model.vector_selection_presentation() is not None
+        assert _selected_token(view) is not None  # what the model holds is what the user sees
     finally:
         _close(view, model, qapp)
 
@@ -264,7 +295,8 @@ def test_del_with_no_vector_selection_is_not_consumed_by_the_vector_mode(qapp, m
 
 def test_the_controller_never_commits_a_vector_plan_without_a_lease():
     """Owner 11-27 (option A): commit_vector_plan without a lease stays a low-level model API, and the controller
-    layer may only call it with lease=."""
+    layer may only call it with lease=.  Since B7 drafts 3 the controller's flow is record_vector_delete (the model
+    takes the lease and publishes document, history and index in one swap)."""
     offenders: list[str] = []
     for path in sorted((REPO_ROOT / "controller").glob("*.py")) + [REPO_ROOT / "main.py"]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -274,7 +306,7 @@ def test_the_controller_never_commits_a_vector_plan_without_a_lease():
                     offenders.append(f"{path.name}:{node.lineno}")
     assert offenders == []
     assert any(
-        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "commit_vector_plan"
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "record_vector_delete"
         for n in ast.walk(ast.parse((REPO_ROOT / "controller" / "pdf_controller.py").read_text(encoding="utf-8")))
     ), "the controller has no vector delete flow"
 

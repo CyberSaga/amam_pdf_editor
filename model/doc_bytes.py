@@ -42,7 +42,9 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import fitz
@@ -177,6 +179,97 @@ def keep_snapshot_in_memory(doc: fitz.Document) -> bytes:
     model keeps the bytes in memory rather than guess.
     """
     return serialize_doc(doc, encryption=fitz.PDF_ENCRYPT_KEEP, in_memory=True)
+
+
+@contextmanager
+def isolated_copy(doc: fitz.Document, password: str | None) -> Iterator[fitz.Document]:
+    """A private, authenticated copy of ``doc`` for the duration of the ``with``.
+
+    The one source a full ``insert_pdf`` graft (annotations, links or widgets on)
+    may read when ``doc`` is a session's live handle: such a graft mutates its
+    SOURCE (strips widget ``/P``, marks it dirty; plans/b7-drafts.md P3).  The copy
+    comes from :func:`serialize_in_memory` with ``garbage=0`` (numbering kept, so
+    page/xref numbers mean the same in both), ``no_new_id=1`` (without it the
+    write rewrites ``doc``'s own trailer ``/ID``, P5) and ``encryption=KEEP``
+    (crypt-state safe on an authenticated handle); never a disk file, so an
+    encrypted source's plaintext never spills.  ``password`` must be the password
+    of the session that owns ``doc`` (``PDFModel.password_for_handle``), not the
+    active tab's.  ``needs_pass`` is read once, on the fresh copy only (R9 M9-1).
+    Raises ``RuntimeError`` when an encrypted copy cannot be unlocked.  Closed on
+    exit; anything grafted from it is already copied into the destination.
+    """
+    copy = open_isolated_copy(doc, password)
+    try:
+        yield copy
+    finally:
+        copy.close()
+
+
+def open_isolated_copy(doc: fitz.Document, password: str | None) -> fitz.Document:
+    """The copy :func:`isolated_copy` yields, for a caller that owns and closes it."""
+    return open_isolated_copy_with_bytes(doc, password)[0]
+
+
+def open_isolated_copy_with_bytes(doc: fitz.Document, password: str | None) -> tuple[fitz.Document, bytes]:
+    """:func:`open_isolated_copy` and the bytes it was opened from (the vector draft keeps them as its
+    undo before-image, B7 drafts 3).  The bytes are MuPDF's full ``garbage=0`` write: every stream gets a
+    direct ``/Length`` and unknown trailer keys are not written (measured 1.27.1); the caller that needs
+    those restores them on the private copy (``model.vector_paths.commit``)."""
+    data = serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    copy = fitz.open("pdf", data)
+    try:
+        if copy.needs_pass and (password is None or copy.authenticate(password) == 0):
+            raise RuntimeError("isolated copy: the session password does not unlock the document")
+    except BaseException:
+        copy.close()
+        raise
+    return copy, data
+
+
+class IsolatedCopyCache:
+    """One :func:`open_isolated_copy` kept for as long as its key holds (B7 drafts 1b).
+
+    The owner passes a key that changes whenever the source's content may have
+    changed (``PDFModel.cached_isolated_copy``: handle identity and generation,
+    content revision, write-gate admissions); a borrow under another key closes
+    the old copy and serializes a new one.  One slot: a borrow for another handle
+    evicts.  The copy lives in memory only and is closed by :meth:`clear`.
+
+    A borrower may graft from the copy (``insert_pdf`` strips the SOURCE's widget
+    ``/P`` and dirties it, P3); that changes nothing a later graft or render
+    reads.  The lock is held for the whole borrow, so a copy is never used from
+    two threads at once nor closed under a borrower.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._key: tuple[object, ...] | None = None
+        self._copy: fitz.Document | None = None
+
+    @property
+    def key(self) -> tuple[object, ...] | None:
+        return self._key
+
+    @property
+    def copy(self) -> fitz.Document | None:
+        return self._copy
+
+    @contextmanager
+    def borrow(
+        self, doc: fitz.Document, password: str | None, key: tuple[object, ...]
+    ) -> Iterator[fitz.Document]:
+        with self._lock:
+            if self._copy is None or self._key != key or self._copy.is_closed:
+                self.clear()
+                self._copy = open_isolated_copy(doc, password)
+                self._key = key
+            yield self._copy
+
+    def clear(self) -> None:
+        with self._lock:
+            copy, self._copy, self._key = self._copy, None, None
+            if copy is not None and not copy.is_closed:
+                copy.close()
 
 
 def serialize_via_file(

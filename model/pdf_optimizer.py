@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import fitz
 
+from model.doc_bytes import isolated_copy
 from utils.path_staging import replace_file, staging_sibling
 from utils.pdf_object_source import exact_set_key
 
@@ -370,6 +371,19 @@ def _document_bytes(model: PDFModel, doc: fitz.Document, *, no_new_id: int = 0) 
     )
 
 
+def _isolated_plain_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
+    """Decrypted ``garbage=0`` bytes of a session's LIVE handle, read through a private copy (D15, 1b).
+
+    Never :func:`_document_bytes` on the live handle itself: ``encryption=NONE`` on an
+    authenticated encrypted handle rewrites its trailer ``/ID`` and breaks its crypt
+    state, so the next KEEP save writes streams that no longer decrypt (blank pages;
+    measured 1.27.1, ``test_live_handle_isolation.py``).  The copy is authenticated
+    with the owning session's password and closed before this returns.
+    """
+    with isolated_copy(doc, model.password_for_handle(doc)) as copy:
+        return _document_bytes(model, copy, no_new_id=1)
+
+
 def _session_doc(model: PDFModel, session_id: str | None) -> fitz.Document | None:
     """The fitz.Document bound to ``session_id`` (falling back to the active document).
 
@@ -417,7 +431,7 @@ def current_document_size_bytes(model: PDFModel, session_id: str | None) -> int:
     source_path = model._resolve_file_backed_optimize_source(session_id)
     if source_path is not None:
         return source_path.stat().st_size
-    return len(_document_bytes(model, doc, no_new_id=1))
+    return len(_isolated_plain_bytes(model, doc))
 
 
 def build_working_doc_for_optimized_copy(model: PDFModel, session_id: str | None) -> fitz.Document:
@@ -436,7 +450,7 @@ def build_working_doc_for_optimized_copy(model: PDFModel, session_id: str | None
         # baked and stored), as ``capture_optimize_source`` treats it; running
         # the save hooks over it again baked a second copy (F17-COH-2).
         return fitz.open(str(source_path))
-    working_doc = fitz.open("pdf", _document_bytes(model, doc, no_new_id=1))
+    working_doc = fitz.open("pdf", _isolated_plain_bytes(model, doc))
     prepared_doc = model.tools.prepare_doc_for_save(session_id, working_doc) if session_id else None
     if prepared_doc is None:
         return working_doc
@@ -504,7 +518,7 @@ def build_pdf_audit_report(model: PDFModel, doc: fitz.Document | None = None) ->
     if source_path is not None:
         total_bytes = source_path.stat().st_size
     else:
-        total_bytes = len(_document_bytes(model, target_doc))
+        total_bytes = len(_isolated_plain_bytes(model, target_doc))
     image_xrefs: set[int] = set()
     font_xrefs: set[int] = set()
     content_xrefs: set[int] = set()
@@ -1065,7 +1079,7 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
         )
 
     # Clone first: save preparation may embed overlays and must never touch the live doc.
-    cloned = fitz.open("pdf", _document_bytes(model, doc, no_new_id=1))
+    cloned = fitz.open("pdf", _isolated_plain_bytes(model, doc))
     prepared: fitz.Document | None = None
     try:
         prepared = model.tools.prepare_doc_for_save(resolved_sid, cloned)

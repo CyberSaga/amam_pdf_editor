@@ -274,7 +274,11 @@ class ToolManager:
 
         tmp_doc = fitz.open()
         try:
-            tmp_doc.insert_pdf(self._model.doc, from_page=page_num - 1, to_page=page_num - 1)
+            # A full insert_pdf strips the SOURCE's widget /P and dirties it (D15):
+            # graft from a private copy, never from the live handle.  The copy is
+            # shared by every page render of this document revision (1b).
+            with self._model.cached_isolated_copy() as source:
+                tmp_doc.insert_pdf(source, from_page=page_num - 1, to_page=page_num - 1)
             tmp_page = tmp_doc[0]
             for ext in self._extensions:
                 if ext.needs_page_overlay(session_id, page_num, purpose):
@@ -309,7 +313,8 @@ class ToolManager:
 
         tmp_doc = fitz.open()
         try:
-            tmp_doc.insert_pdf(self._model.doc)
+            with self._model.cached_isolated_copy() as source:
+                tmp_doc.insert_pdf(source)  # never the live handle (D15)
             for page_idx in range(page_count):
                 page_num = page_idx + 1
                 for ext in self._extensions:

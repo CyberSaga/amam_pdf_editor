@@ -115,6 +115,8 @@ def _set_windows_app_user_model_id() -> None:
 
 
 _REJECTED_CLI_FILES_SHOWN = 10
+#: Retry interval of the one window-registry drain while a draft defers a transition (D30).
+REGISTRY_RETRY_MS = 100
 
 
 def _rejected_cli_files_message(rejected: list[str]) -> str:
@@ -270,19 +272,156 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         "secondary_windows": [],
     }
 
+    # ---- window registry transitions (B7 drafts 4b, D30) -------------------------------------------
+    # Close/release, emptied-secondary auto-close and promotion move registry membership
+    # (startup_ctx view/model/controller/secondary_windows).  While a participating window holds a
+    # draft (``_transaction_holds_document``) the transition is deferred WHOLE: nothing is popped,
+    # retired or closed.  Deferred transitions form ONE serial sequence driven by one timer token
+    # (a newer schedule supersedes an older timer), re-checked at the moment it runs, in a fixed
+    # order: releases, then emptied-secondary closes, then promotion (so a window closed during its
+    # draft is never promoted).  Once teardown began every pending transition is dropped.
+    registry: dict[str, Any] = {
+        "releases": [],  # pending releases: ("secondary", context) | ("window", (controller, model))
+        "emptied": [],  # source views whose emptied-secondary auto-close waits
+        "promotion": False,  # a close of the primary asked for a promotion
+        "forwarded": [],  # single-instance hand-offs held while a promotion waits, delivered after it
+        "token": None,  # the one live drain timer; an older timer finds a different token and returns
+        "due": 0.0,
+        "torn_down": False,  # set by the run's first shutdown request
+    }
+
+    def _holds_draft(controller: Any) -> bool:
+        return controller is not None and controller._transaction_holds_document() is True
+
+    def _controller_of(target_view: Any) -> Any:
+        if target_view is startup_ctx["view"]:
+            return startup_ctx["controller"]
+        for ctx in startup_ctx["secondary_windows"]:
+            if ctx["view"] is target_view:
+                return ctx["controller"]
+        return getattr(target_view, "controller", None)
+
+    def _registry_closing() -> bool:
+        from PySide6.QtCore import QCoreApplication
+
+        if registry["torn_down"] or QCoreApplication.closingDown():
+            return True
+        return getattr(app, "_pdf_shutdown_generation", None) is not registry.get("generation")
+
+    def _drop_pending_transitions() -> None:
+        registry["releases"].clear()
+        registry["emptied"].clear()
+        registry["promotion"] = False
+        registry["forwarded"].clear()
+        registry["token"] = None
+
+    def _has_pending_transitions() -> bool:
+        return bool(registry["releases"] or registry["emptied"] or registry["promotion"])
+
+    def _schedule_registry_drain(delay_ms: int) -> None:
+        """Arm the ONE drain timer (never a second independent one): a schedule due no earlier than
+        the armed timer is a no-op; an earlier one takes over the token, and the older timer finds
+        the token changed and does nothing."""
+        import time as _time
+
+        from PySide6.QtCore import QTimer
+
+        if _registry_closing():
+            _drop_pending_transitions()
+            return
+        due = _time.monotonic() + delay_ms / 1000
+        if registry["token"] is not None and registry["due"] <= due:
+            return
+        token = object()
+        registry["token"], registry["due"] = token, due
+        QTimer.singleShot(delay_ms, functools.partial(_drain_registry, token))
+
+    def _drain_registry(token: object) -> None:
+        if token is not registry["token"]:
+            return  # superseded by a newer schedule of the same sequence
+        registry["token"] = None
+        if _registry_closing():
+            _drop_pending_transitions()  # teardown: a pending retry is a no-op
+            return
+        try:
+            _run_registry_transitions()
+        finally:  # a failing step must not strand the rest of the sequence without a timer
+            if _has_pending_transitions():
+                _schedule_registry_drain(REGISTRY_RETRY_MS)
+
+    def _release_key(entry: tuple[str, Any]) -> Any:
+        kind, payload = entry
+        return payload["controller"] if kind == "secondary" else payload[0]
+
+    def _release_pending(entry: tuple[str, Any]) -> bool:
+        key = _release_key(entry)
+        return any(_release_key(pending) is key for pending in registry["releases"])
+
+    def _remove_secondary(context: dict[str, Any]) -> None:
+        secondaries = startup_ctx["secondary_windows"]
+        for index, ctx in enumerate(secondaries):
+            if ctx is context:
+                del secondaries[index]
+                return
+
+    def _try_release(entry: tuple[str, Any]) -> bool:
+        """Complete one pending release now; ``False`` (nothing changed) while it holds a draft."""
+        kind, payload = entry
+        if kind == "secondary":
+            controller, model = payload["controller"], payload["model"]
+        else:
+            controller, model = payload
+        if _holds_draft(controller):
+            return False
+        _release_window(controller, model)
+        if kind == "secondary":
+            _remove_secondary(payload)  # membership leaves with the release, exactly once
+        return True
+
+    def _request_release(entry: tuple[str, Any]) -> None:
+        """A close/destroyed arrived for one window: release now when nothing holds it, else queue
+        the whole transition once (repeated signals during the draft add nothing)."""
+        if _release_pending(entry):
+            return
+        if _try_release(entry):
+            return
+        registry["releases"].append(entry)
+        _schedule_registry_drain(REGISTRY_RETRY_MS)
+
+    def _discard(pending: list[Any], item: Any) -> None:
+        """Remove ``item`` by identity; an entry queued meanwhile (a nested signal) stays."""
+        for index, candidate in enumerate(pending):
+            if candidate is item:
+                del pending[index]
+                return
+
+    def _run_registry_transitions() -> None:
+        for entry in list(registry["releases"]):
+            if _try_release(entry):
+                _discard(registry["releases"], entry)
+        for source_view in list(registry["emptied"]):
+            if not _holds_draft(_controller_of(source_view)):
+                _discard(registry["emptied"], source_view)
+                _close_if_emptied_secondary(source_view)
+        if registry["promotion"] and not registry["releases"]:
+            registry["promotion"] = not _try_promote_secondary()
+        if not registry["promotion"]:
+            held, registry["forwarded"][:] = list(registry["forwarded"]), []
+            for paths in held:
+                handle_forwarded_paths(paths)
+
     def _release_window(controller: Any, model: Any) -> bool:
         """Retire one window context's background work (its search and OCR are cancelled, its
         threads stay in the worker registry until finished) and close its model, ONCE per
         controller.  Used by an accepted close, by ``destroyed`` and by a promotion, which can all
         reach the same context (a promoted window is released when it closes AND when the next
-        secondary is promoted).  ``True`` when this call released it."""
+        secondary is promoted).  ``True`` when this call released it.  ``False`` without any effect
+        while the window holds a draft: the CALLER defers its whole transition (D30), this
+        function never schedules a retry of its own."""
         if controller is not None:
             if getattr(controller, "_window_context_released", False):
                 return False
-            if controller._write_busy():  # a transaction holds the document: nothing is torn down until it ends
-                from PySide6.QtCore import QTimer
-
-                QTimer.singleShot(100, lambda: _release_window(controller, model))
+            if _holds_draft(controller):  # a transaction holds the document: nothing is torn down until it ends
                 return False
             controller._window_context_released = True
             controller.retire_background()
@@ -326,10 +465,10 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
 
         def release_context() -> None:
             # `closed`, `destroyed` and a promotion all release; the controller-keyed release is
-            # idempotent, so the context is released exactly once whichever comes first.
-            _release_window(detached_controller, detached_model)
-            if context in startup_ctx["secondary_windows"]:
-                startup_ctx["secondary_windows"].remove(context)
+            # idempotent, so the context is released exactly once whichever comes first.  While
+            # the window holds a draft the whole transition (release AND registry removal) waits
+            # in the registry sequence (D30).
+            _request_release(("secondary", context))
 
         # Views are not WA_DeleteOnClose (the tab handoff holds view references), so `destroyed`
         # does not follow a close: `closed` (accepted closes only) releases the context.
@@ -380,22 +519,35 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
     def hand_off_session(source_view: Any, payload: Any, global_pos: Any) -> bool:
         """A tab dragged out of ``source_view``: released over another editor
         window it moves there (to_Update line 25), anywhere else it opens a
-        new window. ``True`` lets the sender drop its copy of the tab."""
+        new window. ``True`` lets the sender drop its copy of the tab.
+
+        Refused (``False``, nothing created, moved or closed) while the source or the target holds
+        a draft: checked BEFORE the new-window path, so registry membership never splits (D30)."""
+        source_controller = _controller_of(source_view)
+        if _holds_draft(source_controller):
+            source_controller._refuse_busy("hand_off_session")
+            return False
         target = _drop_target_window(source_view, global_pos)
         if target is None:
             return create_detached_window(payload, global_pos)
         target_view, target_controller = target
+        if _holds_draft(target_controller):
+            target_controller._refuse_busy("hand_off_session")
+            return False
         if not target_controller.adopt_transferred_session(payload):
             return False
         if target_view.isMinimized():
             target_view.showNormal()
         target_view.raise_()
         target_view.activateWindow()
-        from PySide6.QtCore import Qt, QTimer
+        from PySide6.QtCore import Qt
 
         target_view.graphics_view.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        # After the sender has closed its copy of the session.
-        QTimer.singleShot(0, functools.partial(_close_if_emptied_secondary, source_view))
+        # After the sender has closed its copy of the session; through the registry sequence, so a
+        # draft the source begins meanwhile defers the auto-close.
+        if source_view not in registry["emptied"]:
+            registry["emptied"].append(source_view)
+        _schedule_registry_drain(0)
         return True
 
     def attach_and_activate_controller() -> Any:
@@ -413,7 +565,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         # The same idempotent release every window context uses: its accepted close, its destruction
         # and a promotion can all reach it, and only the first does the work.
         def release_primary(*_ignored: Any) -> None:
-            _release_window(controller, model)
+            _request_release(("window", (controller, model)))
 
         view.closed.connect(release_primary)
         view.destroyed.connect(release_primary)
@@ -427,6 +579,11 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         return controller
 
     def handle_forwarded_paths(paths: list[str]) -> None:
+        if registry["promotion"] and not startup_ctx["view"].isVisible():
+            # A promotion waits for a draft: the primary entry still names the closed window, so
+            # the hand-off is held and delivered to whichever window is primary once it ran (D30).
+            registry["forwarded"].append(list(paths))
+            return
         controller = startup_ctx["controller"]
         if controller is not None:
             controller.handle_forwarded_cli(paths)
@@ -438,31 +595,48 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         view.raise_()
         view.activateWindow()
 
-    def _try_promote_secondary() -> None:
+    # Additive key: the single-instance hand-off target, so a caller without the server can drive it.
+    startup_ctx["handle_forwarded_paths"] = handle_forwarded_paths
+
+    def _try_promote_secondary() -> bool:
+        """Promote ``secondaries[0]`` when the primary is gone.  ``True`` when nothing is left to do
+        (promoted, or no promotion needed); ``False`` -- nothing changed -- while the closing
+        primary or the candidate holds a draft (D30): the registry sequence tries again.  Only
+        called from that sequence, after every pending release, so a candidate closed during its
+        draft has already left ``secondary_windows``."""
         primary_view = startup_ctx["view"]
         if primary_view.isVisible():
-            return
+            return True
         secondaries = startup_ctx["secondary_windows"]
         if not secondaries:
-            return
-        promoted = secondaries.pop(0)
+            return True
+        promoted = secondaries[0]
         old_model = startup_ctx["model"]
         old_controller = startup_ctx['controller']
+        if _holds_draft(old_controller) or _holds_draft(promoted["controller"]):
+            return False
         # Its workers leave the window contexts here but stay in the worker registry until finished,
         # so the final quit still waits for them.  A no-op when its own close already released it.
+        # Released BEFORE the registry moves: a failing release leaves the registry untouched.
         _release_window(old_controller, old_model)
+        _remove_secondary(promoted)
         startup_ctx["view"] = promoted["view"]
         startup_ctx["model"] = promoted["model"]
         startup_ctx["controller"] = promoted["controller"]
         _install_close_promotion(promoted["view"])
+        return True
+
+    def _request_promotion() -> None:
+        registry["promotion"] = True
+        _schedule_registry_drain(0)  # after the close event finished: the visibility is settled
 
     def _install_close_promotion(target_view: Any) -> None:
-        from PySide6.QtCore import QEvent, QObject, QTimer
+        from PySide6.QtCore import QEvent, QObject
 
         class _CloseWatcher(QObject):
             def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802 - QObject virtual override
                 if event.type() == QEvent.Close:
-                    QTimer.singleShot(0, _try_promote_secondary)
+                    _request_promotion()
                 return False
 
         watcher = _CloseWatcher(target_view)
@@ -526,6 +700,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         app.aboutToQuit.disconnect(app._pdf_last_check)
     generation = object()
     app._pdf_shutdown_generation = generation
+    registry["generation"] = generation  # a replaced run's pending registry transitions become no-ops
     # A replacement run takes over EVERY service of the previous one that has not been shut down,
     # idle ones included: an idle render pool can still launch a child later (a queued retry).
     services = [service for service in getattr(app, '_pdf_owned_services', ())
@@ -570,6 +745,8 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
             get_worker_registry().cancel_all(repeat=True)
             return
         quit_started_at = time.monotonic()
+        registry["torn_down"] = True  # pending registry retries (D30) are cancelled from here on
+        _drop_pending_transitions()
         if server is not None:
             from utils.single_instance import release_server
 
