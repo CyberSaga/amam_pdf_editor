@@ -302,6 +302,86 @@ def test_a_forwarded_open_during_a_deferred_promotion_reaches_the_promoted_windo
     assert ctx["view"].isVisible()
 
 
+# ---- 5b: a failing transition retries a bounded number of times, with a log --------------------------------
+
+
+def test_a_transition_that_keeps_raising_stops_retrying_and_logs(windows, monkeypatch, caplog):
+    """Review 4b nit 1: a step that raises every time must not re-arm the drain every 100 ms forever, silently."""
+    make, hold = windows
+    startup = make(1)
+    ctx = startup["secondary_windows"][0]
+    lease = hold(ctx)
+    ctx["view"].closed.emit()
+    _pump(200)
+    assert ctx in startup["secondary_windows"]
+
+    monkeypatch.setattr(main_module, "REGISTRY_MAX_FAILURES", 3)
+    model = ctx["model"]
+    real_close = model.close
+    attempts = {"n": 0}
+
+    def failing_close() -> None:
+        attempts["n"] += 1
+        raise RuntimeError("injected close failure")
+
+    model.close = failing_close
+    try:
+        with caplog.at_level("ERROR", logger=main_module.__name__):
+            lease.release()
+            _pump(1500)  # 15 retry intervals: far more than the cap
+        assert attempts["n"] == 3, f"the drain retried {attempts['n']} times past a cap of 3"
+        assert any("injected close failure" in (r.exc_text or "") or r.exc_info for r in caplog.records)
+        assert any("giving up" in r.getMessage() for r in caplog.records)
+        assert ctx in startup["secondary_windows"], "a release given up must not drop the window from the registry"
+        assert not _released(ctx)
+    finally:
+        model.close = real_close
+
+
+def test_one_failing_release_does_not_block_another_windows_release(windows, monkeypatch):
+    """Carbon review 12-07 #1: a release that keeps raising must not strand a second window's deferred release."""
+    make, hold = windows
+    startup = make(2)
+    a_ctx, b_ctx = startup["secondary_windows"]
+    monkeypatch.setattr(main_module, "REGISTRY_MAX_FAILURES", 5)
+    a_lease, b_lease = hold(a_ctx), hold(b_ctx)
+    a_ctx["view"].closed.emit()
+    b_ctx["view"].closed.emit()
+    _pump(200)
+    real_close = a_ctx["model"].close
+
+    def failing_close() -> None:
+        raise RuntimeError("injected close failure")
+
+    a_ctx["model"].close = failing_close
+    try:
+        a_lease.release()
+        _pump(250)  # A fails a few times, under the cap
+        b_lease.release()
+        _pump(600)
+        assert b_ctx not in startup["secondary_windows"], "B's release was stranded behind A's failing one"
+        assert _released(b_ctx)
+        assert a_ctx in startup["secondary_windows"]
+    finally:
+        a_ctx["model"].close = real_close
+
+
+def test_a_draft_held_past_the_failure_cap_still_releases(windows, monkeypatch):
+    """The cap counts raised steps only: a draft that waits longer than cap x retry interval is not a failure."""
+    make, hold = windows
+    startup = make(1)
+    ctx = startup["secondary_windows"][0]
+    monkeypatch.setattr(main_module, "REGISTRY_MAX_FAILURES", 3)
+    lease = hold(ctx)
+    ctx["view"].closed.emit()
+    _pump(1000)  # about 10 deferred retries
+    assert ctx in startup["secondary_windows"]
+    lease.release()
+    _pump(500)
+    assert ctx not in startup["secondary_windows"]
+    assert _released(ctx)
+
+
 # ---- 6: shutdown cancels pending retries ------------------------------------------------------------------------
 
 

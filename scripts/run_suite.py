@@ -43,6 +43,7 @@ from pathlib import Path
 
 # Run as a script only scripts/ is on sys.path; the repo root makes `scripts.*` importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import suite_stamp
 from scripts._pytest_env import clean_pytest_env
 from scripts.pytest_heartbeat import HEARTBEAT_ENV, pending_culprit, read_heartbeat
 
@@ -1495,6 +1496,25 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def stamp_lanes(args: argparse.Namespace) -> tuple[str, ...]:
+    """The lanes this run may stamp (scripts/suite_stamp.py): only a whole, unfiltered lane counts."""
+    if args.files or args.marker_expr or args.passthrough:
+        return ()
+    return suite_stamp.REQUIRED_LANES if args.lane == "all" else (args.lane,)
+
+
+def _record_stamp(lanes: tuple[str, ...], tree_before: str | None, why_not: str, rc: int, line: str) -> None:
+    if not lanes:
+        return
+    tree_after, why_after = suite_stamp.clean_tree(REPO_ROOT)
+    if tree_before is None or tree_after != tree_before:
+        print(f"run_suite: no suite stamp ({why_not or why_after or 'the tree changed during the run'})", flush=True)
+        return
+    path = suite_stamp.record(REPO_ROOT, tree_before, lanes, passed=rc == 0, summary=line)
+    verdict = "passed" if rc == 0 else "FAILED"
+    print(f"run_suite: suite stamp {verdict} for tree {tree_before[:12]} lanes {', '.join(lanes)} -> {path}", flush=True)
+
+
 def _job_label(spec: JobSpec) -> str:
     if spec.lane == "qt" and len(spec.files) == 1:
         return Path(spec.files[0]).name
@@ -1625,6 +1645,8 @@ def main(argv: list[str] | None = None) -> int:
         print("run_suite: no jobs selected (check --lane / --files)", flush=True)
         return 1
 
+    lanes = stamp_lanes(args)
+    tree_before, why_not = suite_stamp.clean_tree(REPO_ROOT) if lanes else (None, "")
     base_env = clean_pytest_env()  # warns once here; run_job's own pass is then a no-op
     print(
         f"run_suite: {len(jobs)} jobs -> {_display_path(out_dir)} "
@@ -1645,6 +1667,7 @@ def main(argv: list[str] | None = None) -> int:
             rc = 1
     print(f"run_suite: merged junit {_display_path(out_junit)}", flush=True)
     print(summary_line(summary), flush=True)
+    _record_stamp(lanes, tree_before, why_not, rc, summary_line(summary))
     return rc
 
 

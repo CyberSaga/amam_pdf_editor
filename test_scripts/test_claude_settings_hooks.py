@@ -63,6 +63,7 @@ NOT_CLAUDE_HOOKS = frozenset({
     "install_git_hooks.py",  # installer
     "pre_commit_device_guard.py",  # git pre-commit
     "pre_push_checks.py",  # git pre-push
+    "pre_merge_suite_gate.py",  # git pre-merge-commit (suite stamp gate)
 })
 
 

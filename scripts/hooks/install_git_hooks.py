@@ -9,7 +9,10 @@ has none installed until this is run once:
 Installs:
   pre-commit -> scripts/hooks/pre_commit_device_guard.py (CLAUDE.md device-identity guard)
   pre-push   -> scripts/hooks/pre_push_checks.py (CI's fast gates: ruff, mypy,
-                import-linter contracts, threading and utils-QtWidgets greps; plans/CI-faster.md)
+                import-linter contracts, threading and utils-QtWidgets greps; plans/CI-faster.md;
+                a push to main also needs a suite stamp of the pushed tree, scripts/suite_stamp.py)
+  pre-merge-commit -> scripts/hooks/pre_merge_suite_gate.py (a merge commit on main needs a
+                suite stamp of the merged tree)
 
 Each hook runs on the repo's .venv interpreter when one exists (the gates need
 the pinned tool versions), else on `python` / `python3`. A hook that already
@@ -29,6 +32,7 @@ MARKER = "# installed-by: scripts/hooks/install_git_hooks.py\n"
 HOOKS: dict[str, str] = {
     "pre-commit": "pre_commit_device_guard.py",
     "pre-push": "pre_push_checks.py",
+    "pre-merge-commit": "pre_merge_suite_gate.py",
 }
 
 # git runs hooks from the top of the working tree; a linked worktree without its

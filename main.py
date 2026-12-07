@@ -117,6 +117,9 @@ def _set_windows_app_user_model_id() -> None:
 _REJECTED_CLI_FILES_SHOWN = 10
 #: Retry interval of the one window-registry drain while a draft defers a transition (D30).
 REGISTRY_RETRY_MS = 100
+#: Consecutive RAISED drain attempts before the drain stops re-arming and logs an error (a draft that
+#: merely defers a transition is not a failure and is retried for as long as it lasts).
+REGISTRY_MAX_FAILURES = 50
 
 
 def _rejected_cli_files_message(rejected: list[str]) -> str:
@@ -288,6 +291,8 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         "token": None,  # the one live drain timer; an older timer finds a different token and returns
         "due": 0.0,
         "torn_down": False,  # set by the run's first shutdown request
+        "failures": 0,  # consecutive drain runs that raised outside a release; capped at REGISTRY_MAX_FAILURES
+        "release_failures": {},  # id(release key) -> [key, raised attempts]; one failing release never blocks others
     }
 
     def _holds_draft(controller: Any) -> bool:
@@ -318,7 +323,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
     def _has_pending_transitions() -> bool:
         return bool(registry["releases"] or registry["emptied"] or registry["promotion"])
 
-    def _schedule_registry_drain(delay_ms: int) -> None:
+    def _schedule_registry_drain(delay_ms: int, *, fresh: bool = True) -> None:
         """Arm the ONE drain timer (never a second independent one): a schedule due no earlier than
         the armed timer is a no-op; an earlier one takes over the token, and the older timer finds
         the token changed and does nothing."""
@@ -329,6 +334,8 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         if _registry_closing():
             _drop_pending_transitions()
             return
+        if fresh:  # a new registry request (not the drain's own retry) gets a full failure budget again
+            registry["failures"] = 0
         due = _time.monotonic() + delay_ms / 1000
         if registry["token"] is not None and registry["due"] <= due:
             return
@@ -345,9 +352,29 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
             return
         try:
             _run_registry_transitions()
-        finally:  # a failing step must not strand the rest of the sequence without a timer
-            if _has_pending_transitions():
-                _schedule_registry_drain(REGISTRY_RETRY_MS)
+        except Exception:
+            # A failing emptied-close/promotion/forwarded step must not re-arm forever in silence: retry a
+            # bounded number of times, logging every failure (a failing RELEASE is isolated per entry in
+            # _run_registry_transitions).  At the cap the work stays queued and the drain stops until the
+            # next registry request schedules it (D31).
+            registry["failures"] += 1
+            log = logging.getLogger(__name__)
+            if registry["failures"] >= REGISTRY_MAX_FAILURES:
+                log.exception(
+                    "window registry transition failed %d times in a row; giving up retrying until the next "
+                    "registry request",
+                    registry["failures"],
+                )
+                return
+            log.exception(
+                "window registry transition failed (attempt %d of %d); retrying",
+                registry["failures"],
+                REGISTRY_MAX_FAILURES,
+            )
+        else:
+            registry["failures"] = 0
+        if _has_pending_transitions():
+            _schedule_registry_drain(REGISTRY_RETRY_MS, fresh=False)
 
     def _release_key(entry: tuple[str, Any]) -> Any:
         kind, payload = entry
@@ -395,9 +422,34 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
                 del pending[index]
                 return
 
+    def _release_failed(entry: tuple[str, Any]) -> bool:
+        """Count and log one raised release attempt; ``True`` once it reached the cap (give it up)."""
+        key = _release_key(entry)
+        slot = registry["release_failures"].get(id(key))
+        if slot is None or slot[0] is not key:
+            slot = registry["release_failures"][id(key)] = [key, 0]
+        slot[1] += 1
+        log = logging.getLogger(__name__)
+        if slot[1] >= REGISTRY_MAX_FAILURES:
+            del registry["release_failures"][id(key)]
+            log.exception(
+                "window release failed %d times in a row; giving up on it (its window context stays unreleased)",
+                slot[1],
+            )
+            return True
+        log.exception("window release failed (attempt %d of %d); retrying", slot[1], REGISTRY_MAX_FAILURES)
+        return False
+
     def _run_registry_transitions() -> None:
         for entry in list(registry["releases"]):
-            if _try_release(entry):
+            try:
+                released = _try_release(entry)
+            except Exception:
+                if _release_failed(entry):
+                    _discard(registry["releases"], entry)  # given up: the other transitions go on
+                continue  # one failing release never blocks the others in this run
+            if released:
+                registry["release_failures"].pop(id(_release_key(entry)), None)
                 _discard(registry["releases"], entry)
         for source_view in list(registry["emptied"]):
             if not _holds_draft(_controller_of(source_view)):

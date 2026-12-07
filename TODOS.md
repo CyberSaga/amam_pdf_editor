@@ -1,5 +1,10 @@
 # TODOS
 
+## 2026-12-07 Recurrence guards (suite stamp gate, bounded registry retry; plans/b7-drafts-decisions.md D31)
+- [ ] Run `python scripts/hooks/install_git_hooks.py` once on every other machine/clone (done 12-07 on the main dev machine): it adds the pre-merge-commit gate and the pre-push suite-stamp gate for main (stamps: `<git-common-dir>/suite-stamps/`).
+- [ ] 4b review nits left open: (2) `registry["generation"]` is `None` until startup finishes, so a nested event loop before then reads the registry as closing down; (3) promotion waits behind ANY pending release, including an unrelated secondary's (conservative; note it in D30 or narrow it); (4) the hand-off target-draft check has no red-first test of its own (`test_hand_off_onto_a_target_holding_a_draft_moves_nothing` passed before the check existed).
+- [ ] ARCHITECTURE lost the B7 drafts 1a-4a summaries in the 7ad848d3 merge (they sat in the pruned §1/§2); add a short §13.7 paragraph unless plans/b7-drafts.md is the agreed home.
+
 ## 2026-11-30 Owner load reduction (plans/owner-load-reduction.md)
 - [ ] Go live: ff-merge `lane/owner-ask` at the CAD session's next idle point after the clean-worktree suite passes (diff and drop the main checkout's untracked copy of the plan first); tell the owner when the Stop hook takes effect there.
 - [ ] Implementer runs (`claude -p`, not subagents) start with `OWNER_ASK_GUARD_MODE=off` so their questions come back to the orchestrator instead of the owner's queue.

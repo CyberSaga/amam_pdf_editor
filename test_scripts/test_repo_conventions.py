@@ -234,3 +234,112 @@ def test_ruff_catches_tautology_and_exception_antipatterns(tmp_path: Path) -> No
     )
     assert res.returncode == 1
     assert "B011" in res.stdout and "B015" in res.stdout
+
+
+# --- a failure path must not re-arm its own timer (B7 drafts 4b review nit 1) -------------------------------------
+# A `finally:`/`except` that schedules the enclosing function again retries forever, every tick, when the step
+# keeps raising -- and the original exception is the only trace.  Retry from the success path, and count raised
+# attempts with a cap and a log (main.py _drain_registry, REGISTRY_MAX_FAILURES).
+
+_TIMER_CALLS = ("singleShot", "callLater", "call_later")
+
+
+def _callee_name(call: ast.Call) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return func.id if isinstance(func, ast.Name) else None
+
+
+def _referenced_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            names.add(sub.id)
+        elif isinstance(sub, ast.Attribute):
+            names.add(sub.attr)
+    return names
+
+
+def _timer_targets(fn: ast.AST) -> set[str]:
+    """Names referenced by the callback argument of every timer call inside *fn*."""
+    targets: set[str] = set()
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Call) and _callee_name(sub) in _TIMER_CALLS:
+            for arg in [*sub.args[1:], *(kw.value for kw in sub.keywords)]:
+                targets |= _referenced_names(arg)
+    return targets
+
+
+def find_failure_path_self_rearms(source: str) -> list[tuple[int, str]]:
+    """(line, function) for each call in a `finally:` or `except` body that re-arms the enclosing function:
+    a timer call whose callback names it, or a call to a sibling scheduler whose timer callback names it."""
+    tree = ast.parse(source)
+    functions = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    schedulers: dict[str, set[str]] = {}
+    for fn in functions:  # same-named methods of different classes add up instead of overwriting each other
+        schedulers.setdefault(fn.name, set()).update(_timer_targets(fn))
+    hits: list[tuple[int, str]] = []
+    for fn in functions:
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Try):
+                continue
+            for body in (node.finalbody, *(handler.body for handler in node.handlers)):
+                for stmt in body:
+                    for sub in ast.walk(stmt):
+                        if not isinstance(sub, ast.Call):
+                            continue
+                        name = _callee_name(sub)
+                        callbacks = [*sub.args[1:], *(kw.value for kw in sub.keywords)]
+                        direct = name in _TIMER_CALLS and any(fn.name in _referenced_names(a) for a in callbacks)
+                        via = name in schedulers and name != fn.name and fn.name in schedulers[name]
+                        if direct or via:
+                            hits.append((sub.lineno, fn.name))
+    return sorted(set(hits))
+
+
+def test_no_failure_path_re_arms_its_own_timer() -> None:
+    offenders = []
+    for path in _prod_py_files():
+        for line, name in find_failure_path_self_rearms(path.read_text(encoding="utf-8-sig")):
+            offenders.append(f"{path.relative_to(REPO_ROOT).as_posix()}:{line} ({name})")
+    assert offenders == [], "a finally/except re-arms its own timer (unbounded silent retry): " + ", ".join(offenders)
+
+
+def test_failure_path_rearm_scan_catches_both_shapes() -> None:
+    direct = (
+        "def tick():\n"
+        "    try:\n"
+        "        step()\n"
+        "    finally:\n"
+        "        QTimer.singleShot(100, tick)\n"
+    )
+    via_scheduler = (
+        "def schedule(ms):\n"
+        "    QTimer.singleShot(ms, functools.partial(drain, object()))\n"
+        "def drain(token):\n"
+        "    try:\n"
+        "        step()\n"
+        "    except Exception:\n"
+        "        schedule(100)\n"
+    )
+    success_path = (
+        "def schedule(ms):\n"
+        "    QTimer.singleShot(ms, drain)\n"
+        "def drain():\n"
+        "    try:\n"
+        "        step()\n"
+        "    except Exception:\n"
+        "        log()\n"
+        "    schedule(100)\n"
+        "def deliver_later():\n"
+        "    try:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        QTimer.singleShot(0, other)\n"
+    )
+    keyword = direct.replace("singleShot(100, tick)", "singleShot(100, functor=tick)")
+    assert find_failure_path_self_rearms(direct) == [(5, "tick")]
+    assert find_failure_path_self_rearms(keyword) == [(5, "tick")]
+    assert find_failure_path_self_rearms(via_scheduler) == [(7, "drain")]
+    assert find_failure_path_self_rearms(success_path) == []

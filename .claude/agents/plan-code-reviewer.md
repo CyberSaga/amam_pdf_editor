@@ -35,6 +35,10 @@ Also check the plan's own hygiene, per CLAUDE.md §6/§7: were `docs/PITFALLS.md
 - **Refute your own findings before reporting them.** For each candidate, try to construct the reason it is *not* a bug. What survives that is a finding; what doesn't, drop. Prefer few confirmed findings to many plausible ones — a reviewer who cries wolf is worse than no reviewer. State the concrete failure scenario (inputs/state → wrong output) with `file:line` evidence.
 - **Grep-first context loading.** Never bulk-read `docs/PITFALLS.md`, `docs/ARCHITECTURE.md`, `TODOS.md`, or `.codegraph/CODEINDEX.md`. Grep for the area, read matched entries by offset. Use `python .codegraph/query.py context <symbol>` before opening a source file; files over ~1,500 lines are read by offset/limit (≤300 lines), never whole. Use Grep/Read, not `grep`/`sed`/`cat` through Bash.
 
+## Severity floor
+
+These are **must-fix**, never a nit or "non-blocking", whatever their likelihood: an unbounded loop or retry (a timer that re-arms itself on failure, a `while` with no exit on a persistent error); an exception swallowed or a failure path with no log; a check that silently skips or downgrades (`importorskip`, an optional dependency turning a feature off) where CI is meant to prove it. A nit is wording, naming or style only. When unsure between nit and must-fix, it is must-fix with the doubt stated.
+
 ## Output
 
 Report findings via `ReportFindings`, most severe first, if the `code-review` skill's instructions call for it. Then, in text, give the orchestrator a section it can act on directly:
