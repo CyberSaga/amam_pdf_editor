@@ -146,12 +146,12 @@ def _match_source(source: fitz.Document, draft: fitz.Document) -> None:
             continue
         held = xref_object_exact(draft, int(m.group(1))).strip()
         if held.isdigit() and int(held) == len(draft.xref_stream_raw(xref)):
-            draft.xref_set_key(xref, "Length", value)
+            xref_set_key_exact(draft, xref, "Length", value)
     wanted = trailer_entries(source)
     have = trailer_entries(draft)
     for key, value in wanted.items():
         if have.get(key) != value:
-            draft.xref_set_key(-1, key[1:], value)
+            xref_set_key_exact(draft, -1, key[1:], value)
 
 
 def _with_trailer(data: bytes, wanted: dict[str, str]) -> bytes:
