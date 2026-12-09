@@ -1,5 +1,10 @@
 # TODOS
 
+## 2026-12-09 agy replay exams and session audit (scripts/agent_eval/README.md)
+- [ ] Run exam b7-6a-d36 on the agy-only machine: `selfcheck` once, then `fix`, `review` and `trap` three times each per model (gemini-4-neon-high first); compare with the D36 answer.
+- [ ] If the audit shows rule breaks the prompt alone does not stop: port the repo hooks to agy (`.agents/hooks.json` PreToolUse `run_command` deny + Stop `continue`, a dispatcher like `scripts/hooks/codex_hook.py`; payload `toolCall.args.CommandLine`, output `{"decision": "deny"}`), then A/B it with `exam.py build --overlay`.
+- [ ] AGENTS.md is still the Codex rulebook (roles table names Codex models); agy reads it too. Add the agy facts (WSL test recipe, Smart App Control: report blocked, never bypass; hand-off report template) once the exams show which ones it misses.
+
 ## 2026-12-07 Recurrence guards (suite stamp gate, bounded registry retry; plans/b7-drafts-decisions.md D31)
 - [ ] Run `python scripts/hooks/install_git_hooks.py` once on every other machine/clone (done 12-07 on the main dev machine): it adds the pre-merge-commit gate and the pre-push suite-stamp gate for main (stamps: `<git-common-dir>/suite-stamps/`).
 - [ ] 4b review nits left open: (2) `registry["generation"]` is `None` until startup finishes, so a nested event loop before then reads the registry as closing down; (3) promotion waits behind ANY pending release, including an unrelated secondary's (conservative; note it in D30 or narrow it); (4) the hand-off target-draft check has no red-first test of its own (`test_hand_off_onto_a_target_holding_a_draft_moves_nothing` passed before the check existed).

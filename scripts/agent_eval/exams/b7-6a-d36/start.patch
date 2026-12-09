@@ -1,0 +1,598 @@
+diff --git a/controller/pdf_controller.py b/controller/pdf_controller.py
+index a34f61dd..5b5fc326 100644
+--- a/controller/pdf_controller.py
++++ b/controller/pdf_controller.py
+@@ -5631,21 +5631,14 @@ class PDFController:
+     def _end_history_step(self, pumped: bool) -> None:
+         key_filter = getattr(self, "_history_key_filter", None)
+         if key_filter is not None:
+-            try:  # runs in the step's finally: a dead filter must not mask the step's result (6a Carbon review 3)
+-                key_filter.note_step_end()
+-            except Exception:  # noqa: BLE001
+-                logger.warning("history key filter could not note the step end", exc_info=True)
++            key_filter.note_step_end()
+         if pumped:  # deferred input is delivered from the next turn on: requests of this turn are dropped (I-19)
++            self._history_step_settling = True
+ 
+             def settle() -> None:
+                 self._history_step_settling = False
+ 
+-            try:
+-                QTimer.singleShot(0, settle)
+-            except Exception:  # noqa: BLE001 - no timer, no flag: it would never clear
+-                logger.warning("history step settle timer failed", exc_info=True)
+-                return
+-            self._history_step_settling = True  # set after the timer exists; it fires on a later turn
++            QTimer.singleShot(0, settle)
+ 
+     def _on_history_published(self, cmd) -> None:
+         """The one success routine of every Undo/Redo (B7 drafts 6a, D32 (2)): every step is a publication, so the
+diff --git a/model/doc_bytes.py b/model/doc_bytes.py
+index a54d522d..ad10a963 100644
+--- a/model/doc_bytes.py
++++ b/model/doc_bytes.py
+@@ -53,9 +53,7 @@ import fitz
+ logger = logging.getLogger(__name__)
+ 
+ # MuPDF's allocator messages ("malloc (N bytes) failed", "calloc (N x M bytes) failed", "realloc (N bytes) failed")
+-# and its libraries' exhaustion in words ("zlib error: out of memory" / "insufficient memory", "hash table resize
+-# failed; out of memory"; strings in mupdfcpp64.dll 1.27.1, 6a Carbon slice review 1)
+-_NATIVE_OOM = re.compile(r"\b(?:malloc|calloc|realloc) \([^)]*bytes\) failed|\bout of memory\b|\binsufficient memory\b")
++_NATIVE_OOM = re.compile(r"\b(?:malloc|calloc|realloc) \([^)]*bytes\) failed")
+ 
+ 
+ def is_out_of_memory(exc: BaseException) -> bool:
+diff --git a/model/edit_commands.py b/model/edit_commands.py
+index ffc715ad..1f6e6ce7 100644
+--- a/model/edit_commands.py
++++ b/model/edit_commands.py
+@@ -1854,14 +1854,6 @@ class CommandManager:
+         curr = self._undo_stack[-1]
+         if not isinstance(prev, SnapshotCommand) or not isinstance(curr, SnapshotCommand):
+             return
+-        if isinstance(prev, VectorDeleteCommand) and isinstance(curr, VectorDeleteCommand):
+-            # the packed digest tables of one boundary too: the budget counts equal chunks once (content-keyed), so
+-            # two equal tables must be one object in RAM (6a Carbon slice review 4)
+-            if (
+-                prev.vector_digest_after is not curr.vector_digest_before
+-                and prev.vector_digest_after == curr.vector_digest_before
+-            ):
+-                curr.vector_digest_before = prev.vector_digest_after
+         if prev._after_bytes is curr._before_bytes:
+             return
+         # Equal bytes are not an equal boundary when the bookkeeping riding on them differs (a book or the
+diff --git a/model/vector_paths/commit.py b/model/vector_paths/commit.py
+index a8f86410..ba92e8fc 100644
+--- a/model/vector_paths/commit.py
++++ b/model/vector_paths/commit.py
+@@ -115,9 +115,7 @@ def _read(doc: fitz.Document, xref: int) -> tuple[str, bytes] | None:
+     try:
+         text = xref_object_exact(doc, xref)
+         raw = doc.xref_stream_raw(xref) if doc.xref_is_stream(xref) else b""
+-    except Exception as exc:  # noqa: BLE001 - an unreadable slot reads as no object on both sides
+-        if doc_bytes.is_out_of_memory(exc):  # exhaustion is no fact about the slot (6a Carbon slice review 1)
+-            raise
++    except Exception:  # noqa: BLE001 - an unreadable slot reads as no object on both sides
+         return None
+     return None if text.strip() == "null" and not raw else (cs._canon(text), raw)
+ 
+@@ -139,9 +137,7 @@ def _apply_exactness(doc: fitz.Document, exact: cs.BoundaryExactness) -> None:
+         try:
+             if not doc.xref_is_stream(xref) or doc.xref_get_key(xref, "Length") == ("xref", value):
+                 continue
+-        except Exception as exc:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+-            if doc_bytes.is_out_of_memory(exc):
+-                raise
++        except Exception:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+             continue
+         m = _ONE_REF.match(value.strip())
+         if m is None:
+@@ -166,9 +162,7 @@ def _match_source(source: fitz.Document, draft: fitz.Document) -> cs.BoundaryExa
+             if not source.xref_is_stream(xref) or not draft.xref_is_stream(xref):
+                 continue
+             kind, value = source.xref_get_key(xref, "Length")
+-        except Exception as exc:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+-            if doc_bytes.is_out_of_memory(exc):
+-                raise
++        except Exception:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+             continue
+         if kind == "xref" and _ONE_REF.match(value.strip()):
+             refs[xref] = value
+@@ -205,9 +199,7 @@ def exactness_mismatches(
+                 ok = held.isdigit() and int(held) == len(doc.xref_stream_raw(xref))
+             else:
+                 ok = False
+-        except Exception as exc:  # noqa: BLE001 - an unreadable slot is a mismatch, never a pass
+-            if doc_bytes.is_out_of_memory(exc):  # ...but exhaustion is MEMORY, not a mismatch (6a Carbon review 1)
+-                raise
++        except Exception:  # noqa: BLE001 - an unreadable slot is a mismatch, never a pass
+             ok = False
+         if not ok:
+             bad.append(f"/Length of {xref}")
+diff --git a/model/vector_paths/commit_state.py b/model/vector_paths/commit_state.py
+index b0cfb75d..fa810c77 100644
+--- a/model/vector_paths/commit_state.py
++++ b/model/vector_paths/commit_state.py
+@@ -19,7 +19,6 @@ from typing import Any
+ 
+ import fitz
+ 
+-from model.doc_bytes import is_out_of_memory
+ from utils.pdf_object_source import xref_object_exact
+ 
+ logger = logging.getLogger(__name__)
+@@ -457,8 +456,6 @@ def digest_table(
+                     if graph:
+                         edges[xref], edge_keys[xref] = _graph_edges(native, doc, xref, text, reuse)
+                 except Exception as exc:  # noqa: BLE001 - recorded: a load error forbids in-place writes (D16)
+-                    if is_out_of_memory(exc):  # exhaustion is no fact about this slot (6a Carbon slice review 1)
+-                        raise
+                     if not repaired_before and _is_repaired(doc):
+                         repaired = True
+                         break
+@@ -701,9 +698,7 @@ def _resolve_scalar(doc: fitz.Document, value: str) -> str:
+         return value
+     try:
+         printed = xref_object_exact(doc, int(m.group(1))).strip()
+-    except Exception as exc:  # noqa: BLE001 - a missing or unreadable target stays an identifiable reference
+-        if is_out_of_memory(exc):
+-            raise
++    except Exception:  # noqa: BLE001 - a missing or unreadable target stays an identifiable reference
+         return value
+     return printed if _SCALAR.match(printed) else value
+ 
+diff --git a/model/vector_paths/history.py b/model/vector_paths/history.py
+index ebc2113d..b1d388a5 100644
+--- a/model/vector_paths/history.py
++++ b/model/vector_paths/history.py
+@@ -53,12 +53,7 @@ class PreparedHistoryStep:
+ 
+ def candidate_from(model: PDFModel, snapshot: bytes) -> fitz.Document:
+     """The private candidate of a stored boundary (RAM).  6b adds the temp-file rung behind this seam (D19)."""
+-    doc = fitz.open("pdf", snapshot)
+-    try:
+-        return model._reauthenticate_if_needed(doc)
+-    except BaseException:  # the handle is private: close it now, not at GC (6a Carbon slice review 6)
+-        doc.close()
+-        raise
++    return model._reauthenticate_if_needed(fitz.open("pdf", snapshot))
+ 
+ 
+ def step_verified_history(
+diff --git a/test_scripts/test_doc_bytes.py b/test_scripts/test_doc_bytes.py
+index 2ab549ff..ab115a66 100644
+--- a/test_scripts/test_doc_bytes.py
++++ b/test_scripts/test_doc_bytes.py
+@@ -652,11 +652,6 @@ def test_edits_are_still_recorded_after_the_model_temp_dir_is_removed(tmp_path)
+         (fitz.mupdf.FzErrorSystem("malloc (99797986 bytes) failed"), True),
+         (fitz.mupdf.FzErrorSystem("calloc (3 x 4 bytes) failed"), True),
+         (fitz.mupdf.FzErrorGeneric("Director error: <class 'MemoryError'>: "), True),
+-        # 6a Carbon slice review 1: library exhaustion in words (strings in mupdfcpp64.dll, 1.27.1)
+-        (fitz.mupdf.FzErrorLibrary("zlib error: out of memory"), True),
+-        (fitz.mupdf.FzErrorLibrary("zlib error: insufficient memory"), True),
+-        (fitz.mupdf.FzErrorSystem("hash table resize failed; out of memory (5 entries)"), True),
+-        (RuntimeError("out of memory"), False),  # not MuPDF's
+         (fitz.mupdf.FzErrorSystem("cannot open file 'x.pdf': No such file or directory"), False),  # I/O, same class
+         (fitz.mupdf.FzErrorFormat("no objects found"), False),
+         (RuntimeError("realloc (5 bytes) failed"), False),  # not MuPDF's
+diff --git a/test_scripts/test_vector_history_candidate.py b/test_scripts/test_vector_history_candidate.py
+index 04df6f30..e61badab 100644
+--- a/test_scripts/test_vector_history_candidate.py
++++ b/test_scripts/test_vector_history_candidate.py
+@@ -194,14 +194,12 @@ def test_a_tampered_unrelated_object_is_refused_before_publication(tmp_path, dir
+     "case",
+     [
+         "unreadable_bytes", "memory_in_pass", "raise_in_fixup", "raise_in_prepare", "memory_in_book",
+-        "native_oom_in_open", "native_oom_in_pass", "native_oom_in_slot", "memory_in_slot",
++        "native_oom_in_open", "native_oom_in_pass",
+     ],
+ )
+-@pytest.mark.parametrize("direction", ["undo", "redo"])
+-def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path, monkeypatch, case, direction):
++def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path, monkeypatch, case):
+     """6a review should-fix 2/4: UNREADABLE and MEMORY are reached, and a raise while fixing up, checking or preparing
+-    the PRIVATE candidate is a refusal (toast), never the generic "document may be damaged" path.  Both directions
+-    (6a Carbon slice review 5c: Redo's prepare_step differs)."""
++    the PRIVATE candidate is a refusal (toast), never the generic "document may be damaged" path."""
+     from model.edit_commands import HistoryStepRefused, MaintenanceBook
+     from model.object_op_refusal import ObjectOpRefusal
+     from model.vector_paths import commit_state as cs
+@@ -209,19 +207,16 @@ def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path,
+     model, _ = _open(tmp_path)
+     cmd = _delete(model)
+     cm = model.command_manager
+-    if direction == "redo":
+-        assert cm.undo() and SQUARE in _page_stream(model)
+-    attr = "_before_bytes" if direction == "undo" else "_after_bytes"
+     expected = ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE
+ 
+     def raise_memory(*_a, **_k):
+         raise MemoryError
+ 
+     if case == "unreadable_bytes":
+-        snap = getattr(cmd, attr)
+-        setattr(cmd, attr, DocSnapshot.of(
++        snap = cmd._before_bytes
++        cmd._before_bytes = DocSnapshot.of(
+             b"not a pdf at all", snap.book, xref_epoch=snap.xref_epoch, page_state=snap.page_state,
+-        ))
++        )
+     elif case == "memory_in_pass":
+         monkeypatch.setattr(cs, "digest_table", raise_memory)
+         expected = ObjectOpRefusal.VECTOR_HISTORY_MEMORY
+@@ -235,16 +230,6 @@ def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path,
+             raise KeyError(direction)
+ 
+         monkeypatch.setattr(CommandManager, "prepare_step", broken_prepare)
+-    elif case.endswith("_in_slot"):
+-        # 6a Carbon slice review 1: an allocation failure while ONE slot is digested is not a load error of that
+-        # slot (which reads as MISMATCH): the per-slot catch must let it through
+-        def slot_oom(*_a, **_k):
+-            if case == "memory_in_slot":
+-                raise MemoryError
+-            raise fitz.mupdf.FzErrorSystem("malloc (1048576 bytes) failed")
+-
+-        monkeypatch.setattr(cs, "_digest_slot", slot_oom)
+-        expected = ObjectOpRefusal.VECTOR_HISTORY_MEMORY
+     elif case.startswith("native_oom"):
+         # probe P-1 (12-09, PyMuPDF 1.27.1, Windows job-object memory cap): a native allocation failure is
+         # FzErrorSystem "code=2: realloc (N bytes) failed", never MemoryError; it is MEMORY, not UNREADABLE
+@@ -259,82 +244,17 @@ def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path,
+             monkeypatch.setattr(cs, "digest_table", native_oom)
+         expected = ObjectOpRefusal.VECTOR_HISTORY_MEMORY
+     else:
+-        assert isinstance(getattr(getattr(cmd, attr), "book", None), MaintenanceBook)
++        assert isinstance(getattr(cmd._before_bytes, "book", None), MaintenanceBook)
+         monkeypatch.setattr(MaintenanceBook, "compute", raise_memory)
+         expected = ObjectOpRefusal.VECTOR_HISTORY_MEMORY
+     before = _state(model)
+     with pytest.raises(HistoryStepRefused) as info:
+-        getattr(cm, direction)()
+-    assert type(info.value) is HistoryStepRefused and info.value.reason == expected
++        cm.undo()
++    assert info.value.reason == expected
+     assert _state(model) == before
+     assert model.vector_editing_blocked is None and not model.write_gate.active
+ 
+ 
+-def test_adjacent_vector_deletes_share_their_equal_boundary_digest(tmp_path):
+-    """6a Carbon slice review 4: the budget counts equal chunks once (content-keyed), so two equal packed tables of
+-    one boundary must also be ONE object in RAM, as the snapshot bytes already are."""
+-    from model.edit_commands import VectorDeleteCommand
+-    from model.vector_paths import commit_state as cs
+-
+-    model, _ = _open(tmp_path)
+-    try:
+-        cm = model.command_manager
+-        snap = model._capture_doc_snapshot()
+-        exact = cs.BoundaryExactness(model.doc.xref_length(), {}, {}, (model.doc.page_xref(0),))
+-
+-        def table(fill: bytes) -> cs.PackedTable:
+-            return cs.PackedTable(bytearray(fill * 4096))  # a fresh object each call
+-
+-        first = VectorDeleteCommand(
+-            model, "vector_delete", [0], snap, snap, "v1",
+-            digest_before=table(b"a"), digest_after=table(b"b"), exact_before=exact, exact_after=exact,
+-        )
+-        second = VectorDeleteCommand(
+-            model, "vector_delete", [0], snap, snap, "v2",
+-            digest_before=table(b"b"), digest_after=table(b"c"), exact_before=exact, exact_after=exact,
+-        )
+-        assert first.vector_digest_after == second.vector_digest_before
+-        assert first.vector_digest_after is not second.vector_digest_before
+-        cm.record(first)
+-        cm.record(second)
+-        assert second.vector_digest_before is first.vector_digest_after
+-    finally:
+-        model.command_manager.mark_saved()
+-        model.close()
+-
+-
+-@pytest.mark.parametrize("site", ["digest_slot", "sidecar_check"])
+-def test_an_allocation_failure_is_never_swallowed_as_an_unreadable_slot(monkeypatch, site):
+-    """6a Carbon slice review 1: the per-slot catches (a load error, a /Length mismatch) let an out-of-memory error
+-    through, so the caller can say MEMORY (and 6b can restart on its file rung) instead of "data mismatch"."""
+-    from model.vector_paths import commit_state as cs
+-
+-    doc = fitz.open()
+-    doc.new_page()
+-    stream = doc.get_new_xref()
+-    doc.update_object(stream, "<<>>")
+-    doc.update_stream(stream, b"q Q")
+-
+-    def oom(*_a, **_k):
+-        raise fitz.mupdf.FzErrorSystem("realloc (1048576 bytes) failed")
+-
+-    try:
+-        if site == "digest_slot":
+-            monkeypatch.setattr(cs, "_digest_slot", oom)
+-            with pytest.raises(fitz.mupdf.FzErrorSystem):
+-                cs.digest_table(doc, graph=False)
+-        else:
+-            exact = cs.BoundaryExactness(
+-                doc.xref_length(), {stream: f"{stream} 0 R"}, {}, tuple(doc.page_xref(i) for i in range(len(doc))),
+-            )
+-            monkeypatch.setattr(fitz.Document, "xref_get_key", oom)
+-            with pytest.raises(fitz.mupdf.FzErrorSystem):
+-                commit_module.exactness_mismatches(doc, exact)
+-    finally:
+-        monkeypatch.undo()
+-        doc.close()
+-
+-
+ # ---- 2. no false refusal ---------------------------------------------------------------------------------------
+ @pytest.mark.parametrize("fixture", ["floor_raised", "trailing_free"])
+ def test_undo_and_redo_verify_with_padding_differences(tmp_path, monkeypatch, fixture):
+@@ -349,10 +269,7 @@ def test_undo_and_redo_verify_with_padding_differences(tmp_path, monkeypatch, fi
+     assert cm.undo() and SQUARE in _page_stream(model)
+     assert calls == ["undo", "redo", "undo"]
+     assert model.doc.xref_length() >= model.reserved_xref_length
+-    bad = commit_module.exactness_mismatches(model.doc, cmd.exact_before)
+-    if fixture == "floor_raised":  # the published handle is padded past the sidecar's length: only that may differ
+-        bad = [b for b in bad if not b.startswith("xref length ")]  # (6a Carbon slice review 5d)
+-    assert bad == []
++    assert not commit_module.exactness_mismatches(model.doc, cmd.exact_before) or fixture == "floor_raised"
+ 
+ 
+ def test_undo_and_redo_put_the_trailer_back_when_the_snapshot_kept_the_writers_trailer(tmp_path, monkeypatch):
+diff --git a/test_scripts/test_vector_history_controller.py b/test_scripts/test_vector_history_controller.py
+index d31d24b7..5a34a336 100644
+--- a/test_scripts/test_vector_history_controller.py
++++ b/test_scripts/test_vector_history_controller.py
+@@ -154,33 +154,12 @@ def test_undo_while_the_gate_is_held_says_busy_and_keeps_the_search(qapp, monkey
+         lease = model.write_gate.begin("test_holder")
+         try:
+             controller.undo()
+-        finally:
+-            lease.release()
+-        assert errors == [] and cancels == []
+-        assert any(a and a[0] == controller_module.BUSY_SENTENCE for a in messages)
+-        assert model.command_manager.undo_count == 1 and SQUARE_OP not in _stream(model)
+-    finally:
+-        _close(view, model, qapp)
+-
+-
+-def test_redo_while_the_gate_is_held_says_busy_and_keeps_the_search(qapp, monkeypatch, tmp_path):
+-    """6a Carbon slice review 5a: the redo half of 4.2-1 with a step on the redo stack (it returned early before)."""
+-    controller, view, model, errors, _ = _start(qapp, monkeypatch, tmp_path)
+-    try:
+-        _delete_square(qapp, view, model)
+-        controller.undo()
+-        _pump(qapp, 0.2)
+-        assert model.command_manager.redo_count == 1 and SQUARE_OP in _stream(model)
+-        cancels = _count(monkeypatch, controller, "_cancel_search")
+-        messages = _count(monkeypatch, view, "set_status_bar_override_message")
+-        lease = model.write_gate.begin("test_holder")
+-        try:
+             controller.redo()
+         finally:
+             lease.release()
+         assert errors == [] and cancels == []
+         assert any(a and a[0] == controller_module.BUSY_SENTENCE for a in messages)
+-        assert model.command_manager.redo_count == 1 and SQUARE_OP in _stream(model)
++        assert model.command_manager.undo_count == 1 and SQUARE_OP not in _stream(model)
+     finally:
+         _close(view, model, qapp)
+ 
+@@ -247,35 +226,6 @@ def test_a_refused_undo_toasts_its_sentence_every_time_and_changes_nothing(qapp,
+         _close(view, model, qapp)
+ 
+ 
+-def test_a_refused_redo_toasts_the_redo_wording_and_changes_nothing(qapp, monkeypatch, tmp_path):
+-    """6a Carbon slice review 5b: the redo wording swap (design 7.1) through a real refused Redo."""
+-    from controller.object_op_refusals import history_refusal_sentence
+-    from model.object_op_refusal import ObjectOpRefusal
+-
+-    controller, view, model, errors, toasts = _start(qapp, monkeypatch, tmp_path)
+-    try:
+-        cmd = _delete_square(qapp, view, model)
+-        controller.undo()
+-        _pump(qapp, 0.2)
+-        assert SQUARE_OP in _stream(model)
+-        snap = cmd._after_bytes
+-        box = b"300 400]"
+-        assert box in snap
+-        cmd._after_bytes = DocSnapshot.of(  # same length: a page box, not the edited stream
+-            bytes(snap).replace(box, box.replace(b"400", b"401"), 1), snap.book,
+-            xref_epoch=snap.xref_epoch, page_state=snap.page_state,
+-        )
+-        sentence = history_refusal_sentence(ObjectOpRefusal.VECTOR_HISTORY_MISMATCH, "redo")
+-        assert "重做" in sentence and "復原" not in sentence
+-        controller.redo()
+-        _pump(qapp, 0.1)
+-        assert toasts.count(sentence) == 1 and errors == []
+-        assert model.command_manager.redo_count == 1 and model.command_manager._redo_stack[-1] is cmd
+-        assert SQUARE_OP in _stream(model)
+-    finally:
+-        _close(view, model, qapp)
+-
+-
+ # ---- 4.2-4 a raise in the refresh ---------------------------------------------------------------------------------------
+ def test_a_raise_in_the_refresh_is_logged_not_shown(qapp, monkeypatch, tmp_path):
+     controller, view, model, errors, _ = _start(qapp, monkeypatch, tmp_path)
+@@ -386,28 +336,6 @@ def test_a_filter_that_cannot_arm_never_disables_undo(qapp, monkeypatch, tmp_pat
+         _close(view, model, qapp)
+ 
+ 
+-def test_a_filter_that_cannot_note_the_step_end_never_breaks_undo(qapp, monkeypatch, tmp_path):
+-    """6a Carbon slice review 3: the step's ``finally`` calls ``note_step_end`` too; a dead filter there must not
+-    escape ``undo()`` (masking its result or refusal feedback), and the settle flag never sticks."""
+-    controller, view, model, errors, _ = _start(qapp, monkeypatch, tmp_path)
+-    try:
+-        for _ in range(2):
+-            _legacy_command(model)
+-
+-        def broken_end():
+-            raise RuntimeError("Internal C++ object already deleted")
+-
+-        monkeypatch.setattr(controller._history_key_filter, "note_step_end", broken_end)
+-        controller.undo()
+-        controller.undo()
+-        assert model.command_manager.undo_count == 0 and errors == []
+-        assert controller._history_step_running is False
+-        _pump(qapp, 0.05)
+-        assert not getattr(controller, "_history_step_settling", False)
+-    finally:
+-        _close(view, model, qapp)
+-
+-
+ def test_instant_steps_on_an_ordinary_history_repeat_as_today(qapp, monkeypatch, tmp_path):
+     controller, view, model, errors, _ = _start(qapp, monkeypatch, tmp_path)
+     try:
+diff --git a/test_scripts/test_vector_reentrancy_history_step.py b/test_scripts/test_vector_reentrancy_history_step.py
+index a889b6b9..ff7e3a0f 100644
+--- a/test_scripts/test_vector_reentrancy_history_step.py
++++ b/test_scripts/test_vector_reentrancy_history_step.py
+@@ -1,12 +1,8 @@
+-"""B7 drafts 6a (design 4.2-7): the verified Undo AND Redo of a vector delete as the TRANSACTION of the reentrancy class
+-check (harness: vector_reentrancy_harness.py; there undo/redo are only delivered receivers).  The step pumps at every
+-slot of its verification pass (``HISTORY_YIELD_MS = 0``); every harness entry is delivered at an intermediate and at
+-the final yield, the invariants are checked right there (the receivers read the complete preceding revision), and the
+-end state equals the serial run (two documents, one window).
+-
+-6a Carbon slice review 2: the history is seeded so the OTHER direction has a step to take while this one runs (an
+-undo entry during a Redo, a redo entry during an Undo), and the toolbar actions are refreshed and asserted enabled
+-before the step: a disabled QAction ignores ``trigger()``, which made the undo/redo entries no-ops."""
++"""B7 drafts 6a (design 4.2-7): the verified Undo of a vector delete as the TRANSACTION of the reentrancy class check
++(harness: vector_reentrancy_harness.py; there undo/redo are only delivered receivers).  The step pumps at every slot
++of its verification pass (``HISTORY_YIELD_MS = 0``); an entry is delivered at an intermediate and at the final yield,
++the invariants are checked right there (the receivers read the complete preceding revision), and the end state
++equals the serial run (two documents, one window).  Red first."""
+ 
+ from __future__ import annotations
+ 
+@@ -21,37 +17,22 @@ if str(REPO_ROOT) not in sys.path:
+     sys.path.insert(0, str(REPO_ROOT))
+ 
+ import main  # noqa: E402
+-from controller.session_transfer import SessionTransferPayload  # noqa: E402
+-from model.edit_commands import SnapshotCommand  # noqa: E402
+ from model.object_requests import VectorSelectionQuery  # noqa: E402
+ from model.vector_paths.edit import plan_delete  # noqa: E402
+ from model.vector_paths.scan import scan_page  # noqa: E402
+-from vector_reentrancy_harness import (  # noqa: E402
+-    DEFERRED_ENTRIES,
+-    ENTRIES,
+-    _fire,
+-    _make_pdf,
+-    _outcome,
+-    _pump,
+-    _tiny_pdf_bytes,
+-)
++from vector_reentrancy_harness import DEFERRED_ENTRIES, _fire, _make_pdf, _outcome, _pump  # noqa: E402
+ 
++ENTRIES = ("tab_switch", "undo", "redo", "jump_to_result", "index_batch", "ocr_delivery")
+ SQUARE_OP = b"150 160 40 40 re f"
+ 
+ 
+-def _square_present(model) -> bool:
+-    return SQUARE_OP in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())
+-
+-
+-def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direction: str, *, fire_after: bool = False):
++def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, *, fire_after: bool = False):
+     from model.vector_paths import history
+ 
+     monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "thread")
+     monkeypatch.setattr(history, "HISTORY_YIELD_MS", 0)
+     path_a = _make_pdf(tmp_path / "a.pdf", 3)
+     path_b = _make_pdf(tmp_path / "b.pdf", 2)
+-    path_c = tmp_path / "c.pdf"
+-    path_c.write_bytes(_tiny_pdf_bytes())
+     startup = main.run(argv=[path_a, path_b], start_event_loop=False)
+     controller, view, model = startup["controller"], startup["view"], startup["model"]
+     monkeypatch.setattr("controller.pdf_controller.show_error", lambda *a, **k: None)
+@@ -60,32 +41,13 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
+         sid_a, sid_b = model.find_session_by_path(path_a), model.find_session_by_path(path_b)
+         controller._switch_to_session_id(sid_a)
+         _pump(qapp)
+-        cm = model.command_manager
+-        base = model._capture_doc_snapshot()
+-        cm.record(SnapshotCommand(model, "prior_kept", [0], base, base, "prior_kept"))  # an Undo during a Redo takes it
+         streams, frame = model.vector_page_source(1)
+         model.install_vector_index(1, scan_page(list(streams), frame))
+         info = model.vector_select(VectorSelectionQuery(1, (170.0, 220.0, 170.0, 220.0), 1.0, "click", "replace"))
+         assert model.record_vector_delete(plan_delete(*model.vector_plan_inputs(info.token)), info.token) is not None
+-        if direction == "undo":  # a Redo during the Undo has a step to take: one plain command, undone
+-            after = model._capture_doc_snapshot()
+-            cm.record(SnapshotCommand(model, "prior_undone", [0], after, after, "prior_undone"))
+-            cm.undo()
+-        else:  # the Redo's step: the delete, undone serially first
+-            controller.undo()
+-            _pump(qapp)
+-            assert _square_present(model)
+-        controller._update_undo_redo_tooltips()
+-        assert view._action_undo.isEnabled() and view._action_redo.isEnabled()  # trigger() reaches the controller
+-        ctx = SimpleNamespace(
+-            controller=controller, view=view, model=model, qapp=qapp, sid_a=sid_a, index_b=1, path_b=path_b,
+-            payload=SessionTransferPayload(
+-                snapshot_bytes=path_c.read_bytes(), source_path=str(path_c), saved_path=None, display_name="c.pdf",
+-                dirty=False, current_page=0, scale=1.0, color_profile="sRGB",
+-            ),
+-        )
++        ctx = SimpleNamespace(controller=controller, view=view, model=model, qapp=qapp, sid_a=sid_a, index_b=1, path_b=path_b)
+         doc_a = model.doc
+-        square_before = _square_present(model)
++        cm = model.command_manager
+         counts = (cm.undo_count, cm.redo_count)
+         failures: list[str] = []
+         yields = [0, 0]  # all yields, final ones
+@@ -94,7 +56,7 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
+         def invariants() -> None:
+             if model.get_active_session_id() != sid_a:
+                 failures.append("the active session changed inside the step")
+-            if model.doc is not doc_a or _square_present(model) != square_before:
++            if model.doc is not doc_a or SQUARE_OP in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents()):
+                 failures.append("a receiver did not read the complete preceding revision")
+             if sid_b not in model.session_ids or len(model.session_ids) != 2:
+                 failures.append("a session was closed or added inside the step")
+@@ -117,13 +79,12 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
+             real_pump(done, total)
+ 
+         monkeypatch.setattr(controller, "_vector_pump", pump)
+-        getattr(controller, direction)()
++        controller.undo()
+         assert yields[0] >= 3, yields  # the verification pass really pumped
+-        stepped = _square_present(model) != square_before  # before any later entry runs
+         if fire_after and entry:
+             _fire(entry, ctx)
+         out = _outcome(ctx, settle=True)
+-        out["stepped"] = stepped
++        out["undone"] = SQUARE_OP in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())
+         return out, failures
+     finally:
+         for sid in list(model.session_ids):
+@@ -137,27 +98,13 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
+         qapp.setStyleSheet("")
+ 
+ 
+-_SERIAL: dict[tuple, dict] = {}  # one serial baseline serves every non-deferred entry of a direction
+-
+-
+-def _serial(qapp, monkeypatch, tmp_path, entry, phase, direction):
+-    deferred = entry in DEFERRED_ENTRIES
+-    key = (entry if deferred else None, phase if deferred else None, direction)
+-    if key not in _SERIAL:
+-        (tmp_path / "se").mkdir()
+-        _SERIAL[key], _ = _run(
+-            qapp, monkeypatch, tmp_path / "se", entry if deferred else None, phase, direction, fire_after=deferred,
+-        )
+-    return _SERIAL[key]
+-
+-
+-@pytest.mark.parametrize("direction", ["undo", "redo"])
+ @pytest.mark.parametrize("phase", ["mid", "final"])
+ @pytest.mark.parametrize("entry", ENTRIES)
+-def test_the_verified_step_matches_the_serial_outcome_under_reentrant_delivery(
+-    qapp, monkeypatch, tmp_path, entry, phase, direction,
+-):
++def test_the_verified_undo_matches_the_serial_outcome_under_reentrant_delivery(qapp, monkeypatch, tmp_path, entry, phase):
+     (tmp_path / "re").mkdir()
+-    reentrant, failures = _run(qapp, monkeypatch, tmp_path / "re", entry, phase, direction)
++    reentrant, failures = _run(qapp, monkeypatch, tmp_path / "re", entry, phase)
+     assert failures == []
+-    assert reentrant["stepped"] and reentrant == _serial(qapp, monkeypatch, tmp_path, entry, phase, direction)
++    (tmp_path / "se").mkdir()
++    deferred = entry in DEFERRED_ENTRIES
++    serial, _ = _run(qapp, monkeypatch, tmp_path / "se", entry if deferred else None, phase, fire_after=deferred)
++    assert reentrant["undone"] and reentrant == serial
