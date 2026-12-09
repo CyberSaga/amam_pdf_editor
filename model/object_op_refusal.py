@@ -49,6 +49,13 @@ class ObjectOpRefusal(str, enum.Enum):
     VECTOR_NOTHING_EDITABLE = "vector_nothing_editable"
     # The commit changed something it did not declare (rule B) or could not be verified; the document was restored.
     VECTOR_COMMIT_REJECTED = "vector_commit_rejected"
+    # Undo/Redo of a vector delete (B7 drafts 6a): the stored step reopened differently from what was recorded
+    # (digest or sidecar mismatch; repeats on every try), could not be opened or was repaired, the document or the
+    # history moved while it was checked (retryable), or there was not enough memory to check it.
+    VECTOR_HISTORY_MISMATCH = "vector_history_mismatch"
+    VECTOR_HISTORY_UNREADABLE = "vector_history_unreadable"
+    VECTOR_HISTORY_STALE = "vector_history_stale"
+    VECTOR_HISTORY_MEMORY = "vector_history_memory"
 
 
 @dataclass(frozen=True)

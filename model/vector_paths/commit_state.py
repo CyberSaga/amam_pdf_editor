@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import struct
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from typing import Any
 
 import fitz
 
+from model.doc_bytes import is_out_of_memory
 from utils.pdf_object_source import xref_object_exact
 
 logger = logging.getLogger(__name__)
@@ -43,7 +45,8 @@ class DigestTable:
     MuPDF rebuilt the xref table during the pass (the walk stops there: slot numbers are no longer
     authoritative).  ``edges`` (only with ``graph=True``, B7 D16): per live xref, and ``TRAILER_KEY`` for the
     trailer, the object numbers of its indirect references read from MuPDF's parsed object (unresolved; one
-    entry per edge; compressed objects included).
+    entry per edge; compressed objects included).  ``edge_keys``: per xref in ``edges`` (the trailer excluded),
+    the hash of the printed object the edges were read for, so a later pass may reuse them (D33).
     """
 
     entries: dict[int, bytes]
@@ -56,6 +59,7 @@ class DigestTable:
     edges: Mapping[int, tuple[int, ...]] = field(default_factory=dict, compare=False)
     load_errors: frozenset[int] = field(default=frozenset(), compare=False)
     repaired: bool = field(default=False, compare=False)
+    edge_keys: Mapping[int, bytes] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -403,12 +407,15 @@ def digest_table(
     on_yield: Callable[[int, int], None] | None = None,
     yield_every_ms: int = 50,
     graph: bool = False,
+    reuse: DigestTable | None = None,
 ) -> DigestTable:
     """One pass over every object of ``doc``.
 
     With ``on_yield`` the pass runs in slices: ``on_yield(done, total)`` is called every
     ``yield_every_ms`` of work (H22).  ``elapsed_ms`` is the work time, without the callbacks.
     With ``graph`` the same pass records the parsed object graph (``DigestTable.edges``, B7 D16).
+    ``reuse``: an earlier graph pass over the SAME document handle; an object whose printed text is
+    unchanged keeps that pass's edges instead of being walked again (D33).
     Free and unlisted slots are null slots; a listed object that fails to load is recorded, not raised.
     """
     native = _Native(doc)
@@ -422,6 +429,7 @@ def digest_table(
     refs: set[tuple[int, int]] = set()
     nulls: set[int] = set()  # free, unlisted or ``null`` slots
     edges: dict[int, tuple[int, ...]] = {}
+    edge_keys: dict[int, bytes] = {}
     load_errors: set[int] = set()
     repaired = False
     trailer = b""
@@ -443,10 +451,14 @@ def digest_table(
                 entries[xref] = _NULL_DIGEST
             else:
                 try:
-                    _digest_slot(doc, xref, xref in page_xrefs, total, entries, pages, containers, refs, dangling, nulls)
+                    text = _digest_slot(
+                        doc, xref, xref in page_xrefs, total, entries, pages, containers, refs, dangling, nulls
+                    )
                     if graph:
-                        edges[xref] = native.edges(xref)
+                        edges[xref], edge_keys[xref] = _graph_edges(native, doc, xref, text, reuse)
                 except Exception as exc:  # noqa: BLE001 - recorded: a load error forbids in-place writes (D16)
+                    if is_out_of_memory(exc):  # exhaustion is no fact about this slot (6a Carbon slice review 1)
+                        raise
                     if not repaired_before and _is_repaired(doc):
                         repaired = True
                         break
@@ -479,6 +491,7 @@ def digest_table(
         edges,
         frozenset(load_errors),
         repaired or (not repaired_before and _is_repaired(doc)),
+        edge_keys,
     )
 
 
@@ -493,7 +506,8 @@ def _digest_slot(
     refs: set[tuple[int, int]],
     dangling: set[tuple[int, int]],
     nulls: set[int],
-) -> None:
+) -> str | None:
+    """Digest one listed slot; returns the printed object it read (``None`` for a container, which is not read)."""
     if is_page:
         page_text = xref_object_exact(doc, xref)
         _note_dangling(xref, page_text, total, refs, dangling)
@@ -502,17 +516,42 @@ def _digest_slot(
             _h(contents.encode("utf-8", "replace")),
             _key_digest(doc, xref, frozenset({"Contents"})),
         )
-        return
+        return page_text
     type_kind, type_value = doc.xref_get_key(xref, "Type")
     # a container is a real stream whose /Type is a NAME; a string or a plain dictionary is not
     if type_kind == "name" and type_value in _CONTAINER_TYPES and doc.xref_is_stream(xref):
         containers.add(xref)
-        return
+        return None
     text = xref_object_exact(doc, xref)
     _note_dangling(xref, text, total, refs, dangling)
     if text.strip() == "null":
         nulls.add(xref)
     entries[xref] = _object_digest(doc, xref, text)
+    return text
+
+
+# Every indirect reference MuPDF prints is ``<num> <gen> R``: a printed object without this shape holds none (D33).
+_REF_SHAPE = re.compile(r"\d\s+R")
+
+
+def _graph_edges(
+    native: _Native, doc: fitz.Document, xref: int, text: str | None, reuse: DigestTable | None
+) -> tuple[tuple[int, ...], bytes]:
+    """The parsed-graph edges of ``xref`` and the key of the printed object they belong to (B7 D16, D33).
+
+    MuPDF's parsed object stays the only source of edges.  Two shortcuts skip the walk, never replace it:
+    a printed object identical to the one ``reuse`` walked has the same references, and a printed object
+    with no ``<num> <gen> R`` shape has none."""
+    if native.pdf is None:
+        return native.edges(xref), b""  # raises: no parsed graph, the caller refuses
+    if text is None:
+        text = xref_object_exact(doc, xref)
+    key = _h(text.encode("utf-8", "surrogatepass"))
+    if reuse is not None and reuse.edge_keys.get(xref) == key and xref in reuse.edges:
+        return reuse.edges[xref], key
+    if _REF_SHAPE.search(text) is None:
+        return (), key
+    return native.edges(xref), key
 
 
 def undeclared(before: DigestTable, after: DigestTable, write_set: WriteSet) -> list[int]:
@@ -662,7 +701,9 @@ def _resolve_scalar(doc: fitz.Document, value: str) -> str:
         return value
     try:
         printed = xref_object_exact(doc, int(m.group(1))).strip()
-    except Exception:  # noqa: BLE001 - a missing or unreadable target stays an identifiable reference
+    except Exception as exc:  # noqa: BLE001 - a missing or unreadable target stays an identifiable reference
+        if is_out_of_memory(exc):
+            raise
         return value
     return printed if _SCALAR.match(printed) else value
 
@@ -687,21 +728,166 @@ def vector_page_prestate(doc: fitz.Document, page: fitz.Page) -> PagePrestate:
     return PagePrestate(contents, tuple(streams))
 
 
-def equivalent(a: DigestTable, b: DigestTable) -> bool:
+_PACK_MAGIC = b"VDT1"
+_ENTRY = struct.Struct("<I16s")
+_PAGE = struct.Struct("<I16s16s")
+_U32 = struct.Struct("<I")
+_EDGE = struct.Struct("<iI")
+
+
+class PackedTable(bytes):
+    """A :class:`DigestTable` in the form a history command stores it (B7 drafts 6a, design 2.7, I-15): one bytes
+    blob, ``xref_length`` first, then the sorted ``(xref uint32, 16-byte digest)`` entries (about 20 B per xref), the
+    pages, containers, trailer and dangling pairs.  No ``edges`` / ``edge_keys``: equivalence does not read them.
+    Plain ``bytes`` to everything else, so the undo budget counts it (``_snapshot_chunks``)."""
+
+    @property
+    def xref_length(self) -> int:
+        return int(_U32.unpack_from(self, len(_PACK_MAGIC))[0])
+
+
+def pack_table(table: DigestTable) -> PackedTable:
+    """The stored form of ``table`` (see :class:`PackedTable`); the same packer serves the stored and the fresh side."""
+    out = bytearray(_PACK_MAGIC)
+    out += _U32.pack(table.xref_length)
+    out += _U32.pack(len(table.entries))
+    for xref in sorted(table.entries):
+        out += _ENTRY.pack(xref, table.entries[xref])
+    out += _U32.pack(len(table.pages))
+    for xref in sorted(table.pages):
+        rest, contents = table.pages[xref][1], table.pages[xref][0]
+        out += _PAGE.pack(xref, contents, rest)
+    out += _U32.pack(len(table.containers))
+    for xref in sorted(table.containers):
+        out += _U32.pack(xref)
+    out += _U32.pack(len(table.trailer)) + table.trailer
+    out += _U32.pack(len(table.dangling))
+    for source, target in sorted(table.dangling):
+        out += _EDGE.pack(source, target)
+    return PackedTable(bytes(out))
+
+
+@dataclass(frozen=True)
+class _Sections:
+    xref_length: int
+    entries: memoryview
+    pages: memoryview
+    containers: frozenset[int]
+    trailer: bytes
+    dangling: memoryview
+
+
+def _sections(blob: bytes) -> _Sections:
+    """Views into a packed table (no copy of the entries; the containers are a handful of numbers)."""
+    view = memoryview(blob)
+    if bytes(view[: len(_PACK_MAGIC)]) != _PACK_MAGIC:
+        raise ValueError("not a packed digest table")
+    at = len(_PACK_MAGIC)
+    (length,) = _U32.unpack_from(view, at)
+    at += 4
+
+    def block(size: int) -> memoryview:
+        nonlocal at
+        (count,) = _U32.unpack_from(view, at)
+        at += 4
+        part = view[at : at + count * size]
+        at += count * size
+        return part
+
+    entries = block(_ENTRY.size)
+    pages = block(_PAGE.size)
+    held = block(_U32.size)
+    containers = frozenset(int(_U32.unpack_from(held, i)[0]) for i in range(0, len(held), _U32.size))
+    (size,) = _U32.unpack_from(view, at)
+    trailer = bytes(view[at + 4 : at + 4 + size])
+    at += 4 + size
+    dangling = block(_EDGE.size)
+    return _Sections(int(length), entries, pages, containers, trailer, dangling)
+
+
+def _as_packed(table: DigestTable | bytes) -> bytes:
+    return pack_table(table) if isinstance(table, DigestTable) else table
+
+
+def _without_moved_nulls(entries: memoryview, moved: frozenset[int]) -> bytes | memoryview:
+    """``entries`` without the records of ``moved`` xrefs whose digest is the null slot's (the moved-container rule)."""
+    if not moved:
+        return entries
+    count = len(entries) // _ENTRY.size
+    cut: list[int] = []
+    for xref in moved:
+        lo, hi = 0, count
+        while lo < hi:  # binary search: the records are sorted by xref
+            mid = (lo + hi) // 2
+            if _ENTRY.unpack_from(entries, mid * _ENTRY.size)[0] < xref:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < count:
+            found, digest = _ENTRY.unpack_from(entries, lo * _ENTRY.size)
+            if found == xref and digest == _NULL_DIGEST:
+                cut.append(lo)
+    if not cut:
+        return entries
+    parts: list[bytes] = []
+    last = 0
+    for index in sorted(cut):
+        parts.append(bytes(entries[last * _ENTRY.size : index * _ENTRY.size]))
+        last = index + 1
+    parts.append(bytes(entries[last * _ENTRY.size :]))
+    return b"".join(parts)
+
+
+def equivalent(a: DigestTable | bytes, b: DigestTable | bytes) -> bool:
     """Equality that survives a save.  A save may drop or add object-stream and xref-stream CONTAINER slots (after a
     garbage=0 save they are free ``null`` slots); a container slot that is a free slot in the other table is the same
     state.  Everything else must be equal.  Used to verify a restore and an undo/redo; rule B (``undeclared``)
-    between T0 and T1 inside one live document stays strict about containers."""
-    null = _h(b"null", b"")
-    moved = a.containers ^ b.containers
+    between T0 and T1 inside one live document stays strict about containers.
 
-    def without_moved(t: DigestTable) -> dict[int, bytes]:
-        return {k: v for k, v in t.entries.items() if not (k in moved and v == null)}
+    One implementation over the PACKED form (B7 drafts 6a): either side may be a :class:`DigestTable` (packed here)
+    or a stored :class:`PackedTable`; a stored blob is never unpacked into a dict (peak memory, design 2.7)."""
+    sa, sb = _sections(_as_packed(a)), _sections(_as_packed(b))
+    if (
+        sa.xref_length != sb.xref_length
+        or sa.pages != sb.pages
+        or sa.trailer != sb.trailer
+        or sa.dangling != sb.dangling
+    ):
+        return False
+    moved = sa.containers ^ sb.containers
+    return _without_moved_nulls(sa.entries, moved) == _without_moved_nulls(sb.entries, moved)
 
-    return (
-        without_moved(a) == without_moved(b)
-        and a.pages == b.pages
-        and a.trailer == b.trailer
-        and a.xref_length == b.xref_length
-        and a.dangling == b.dangling
-    )
+
+def differing_xrefs(table: DigestTable, stored: bytes, limit: int = 20) -> list[int]:
+    """Up to ``limit`` xrefs whose entry differs between a fresh ``table`` and a stored packed one (for the log of a
+    refused Undo/Redo; only called after a mismatch)."""
+    entries = _sections(stored).entries
+    out: list[int] = []
+    seen: set[int] = set()
+    for at in range(0, len(entries), _ENTRY.size):
+        xref, digest = _ENTRY.unpack_from(entries, at)
+        seen.add(xref)
+        if table.entries.get(xref) != digest:
+            out.append(int(xref))
+    out.extend(x for x in table.entries if x not in seen)
+    return sorted(out)[:limit]
+
+
+@dataclass(frozen=True)
+class BoundaryExactness:
+    """What a vector delete's draft was made exact with (``commit._match_source``), stored with its history command
+    so an Undo/Redo candidate gets the same put-back (B7 drafts 6a, design 2.2): the table length the digest table
+    was taken at, the indirect ``/Length`` references that were put back (``{stream xref: "N G R"}``), the trailer's
+    document entries (exact text) and the page object list."""
+
+    xref_length: int
+    length_refs: Mapping[int, str]
+    trailer: Mapping[str, str]
+    page_xrefs: tuple[int, ...]
+
+    def to_bytes(self) -> bytes:
+        """A deterministic serialisation, counted by the undo budget (``VectorDeleteCommand._snapshot_chunks``)."""
+        refs = ";".join(f"{x}={v}" for x, v in sorted(self.length_refs.items()))
+        trailer = ";".join(f"{k}={v}" for k, v in sorted(self.trailer.items()))
+        pages = ",".join(str(x) for x in self.page_xrefs)
+        return f"{self.xref_length}|{refs}|{trailer}|{pages}".encode("utf-8", "surrogatepass")

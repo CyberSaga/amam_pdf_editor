@@ -1026,17 +1026,31 @@ class MaintenanceBook:
             return None
         return cls(entries, protected, wanted)
 
-    def restore(self, model: Any) -> None:
+    def compute(self, model: Any) -> tuple[list, set]:
+        """The ``(pending_edits, fidelity_protected_pages)`` this book restores, computed without assigning (B7
+        drafts 6a: a verified history step prepares it before admission and assigns it in its swap)."""
         restored = [{"page_idx": p, "rect": fitz.Rect(r)} for p, r in self.entries]
         wanted = self.pages
         if wanted is None:
-            model.pending_edits = restored
-            model.fidelity_protected_pages.clear()
+            pending = restored
+            protected: set = set()
         else:
-            kept = [e for e in model.pending_edits if e.get("page_idx") not in wanted]
-            model.pending_edits = kept + restored
-            model.fidelity_protected_pages.difference_update(wanted)
-        model.fidelity_protected_pages.update(self.protected)
+            pending = [e for e in model.pending_edits if e.get("page_idx") not in wanted] + restored
+            protected = set(model.fidelity_protected_pages) - wanted
+        protected.update(self.protected)
+        return pending, protected
+
+    @staticmethod
+    def assign(model: Any, computed: tuple[list, set]) -> None:
+        """Plain assignments of a :meth:`compute` result (the protected set keeps its identity, as before the split)."""
+        pending, protected = computed
+        model.pending_edits = pending
+        live = model.fidelity_protected_pages
+        live.clear()
+        live.update(protected)
+
+    def restore(self, model: Any) -> None:
+        self.assign(model, self.compute(model))
 
 
 class DocSnapshot(bytes):
@@ -1263,9 +1277,10 @@ class SnapshotCommand(EditCommand):
         "straighten_pages",
     })
 
-    # Vector delete (card B6): the controller sets the DigestTable of the document before and after the commit;
-    # after an undo or redo it calls PDFModel.verify_vector_digest with the matching one (a mismatch latches
-    # vector editing off for the session).
+    # Vector delete (card B6): the digest tables of the document before and after the commit.  Only
+    # :class:`VectorDeleteCommand` (built by model/vector_paths/commit.py) carries them for production; its undo/redo
+    # are verified on a private candidate BEFORE publication (B7 drafts 6a, ``model.vector_paths.history``).  On a
+    # plain SnapshotCommand they are inert (a hand-built command with digests stays on the legacy path, I-1).
     vector_digest_before: Any = None
     vector_digest_after: Any = None
 
@@ -1340,6 +1355,72 @@ class SnapshotCommand(EditCommand):
         logger.debug(f"SnapshotCommand.undo(): {self._description}")
 
 
+class UnverifiedHistoryStep(RuntimeError):
+    """A :class:`VectorDeleteCommand` was asked to restore itself without the verified history step (B7 drafts 6a,
+    I-2): there is no unverified route to its snapshots."""
+
+
+class HistoryStepRefused(Exception):
+    """A verified Undo/Redo refused before publication (B7 drafts 6a): nothing was assigned, no revision moved, the
+    command stays on its stack.  ``reason`` is an ``ObjectOpRefusal`` the controller turns into a sentence."""
+
+    def __init__(self, reason: Any, detail: str = "") -> None:
+        super().__init__(detail or str(getattr(reason, "value", reason)))
+        self.reason = reason
+
+
+class HistoryStepStale(HistoryStepRefused):
+    """The published document or the history moved while the candidate was verified (refused at admission;
+    retryable)."""
+
+    def __init__(self, detail: str = "") -> None:
+        from model.object_op_refusal import ObjectOpRefusal
+
+        super().__init__(ObjectOpRefusal.VECTOR_HISTORY_STALE, detail)
+
+
+class VectorDeleteCommand(SnapshotCommand):
+    """The history record of a vector delete (B7 drafts 6a).  Its boundaries are restored only through
+    ``CommandManager.history_executor`` (``PDFModel._step_verified_history``): a private candidate is opened from the
+    snapshot, made exact with the boundary's sidecar (``exact_before`` / ``exact_after``) and verified against the
+    stored packed digest table (``vector_digest_before`` / ``vector_digest_after``) before one swap publishes it.
+    ``undo()`` / ``execute()`` raise.  Built only by model/vector_paths/commit.py."""
+
+    def __init__(
+        self,
+        model: Any,
+        command_type: str,
+        affected_pages: list,
+        before_bytes: bytes,
+        after_bytes: bytes,
+        description: str,
+        *,
+        digest_before: bytes,
+        digest_after: bytes,
+        exact_before: Any,
+        exact_after: Any,
+    ) -> None:
+        super().__init__(model, command_type, affected_pages, before_bytes, after_bytes, description)
+        self.vector_digest_before = digest_before
+        self.vector_digest_after = digest_after
+        self.exact_before = exact_before
+        self.exact_after = exact_after
+        self._sidecar_blob = exact_before.to_bytes() + b"\x00" + exact_after.to_bytes()
+
+    def _byte_size(self) -> int:
+        return sum(len(c) for c in self._snapshot_chunks())
+
+    def _snapshot_chunks(self) -> tuple[bytes, ...]:
+        # the packed tables and the sidecar are history memory too: eviction counts only chunks (design 2.7, I-15)
+        return (self._before_bytes, self._after_bytes, self.vector_digest_before, self.vector_digest_after, self._sidecar_blob)
+
+    def execute(self) -> None:
+        raise UnverifiedHistoryStep("a vector delete is redone only through the verified history step")
+
+    def undo(self) -> None:
+        raise UnverifiedHistoryStep("a vector delete is undone only through the verified history step")
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # CommandManager
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1363,6 +1444,7 @@ class PreparedHistory:
     redo: list
     saved_marker: object | None
     revision: int
+    rewound_since_saved: bool | None = None  # a prepared history step sets it (CF17); None = leave it as it is
 
 
 def _snapshot_metadata(snapshot: object) -> tuple:
@@ -1585,79 +1667,126 @@ class CommandManager:
         self._redo_stack = prepared.redo
         self._saved_marker = prepared.saved_marker
         self.revision = prepared.revision
+        if prepared.rewound_since_saved is not None:
+            self._rewound_since_saved = prepared.rewound_since_saved
 
-    def undo(self, lease: Any = None) -> bool:
+    # The verified history step for a VectorDeleteCommand (B7 drafts 6a): bound by PDFModel.command_manager next to
+    # ``active_owner``; called as ``history_executor(manager, cmd, direction, on_yield, on_published)`` and only from
+    # this class (pinned by test_vector_history_candidate.py).  A class attribute: a scratch manager never inherits it.
+    history_executor: Callable[..., Any] | None = None
+
+    def prepare_step(self, direction: str) -> PreparedHistory:
+        """The undo (``"undo"``) or redo (``"redo"``) stack move applied to private copies of the stacks, for a
+        verified step that installs it in its publish swap (B7 drafts 6a, I-3).  Hand-written: it never calls the
+        command (a scratch manager's undo/redo would, and a vector command's undo/execute raise).  Redo runs the same
+        dedup and trim the live ``redo()`` runs, on the copies; dedup may re-point the command's own before-image to
+        an equal neighbour (same precedent as :meth:`prepare_record`)."""
+        self._check_owner()
+        draft = CommandManager()
+        draft._undo_stack = list(self._undo_stack)
+        draft._redo_stack = list(self._redo_stack)
+        draft._saved_marker = self._saved_marker
+        draft._rewound_since_saved = self._rewound_since_saved
+        draft.owner_id = self.owner_id
+        draft.MAX_UNDO_STACK_SIZE = self.MAX_UNDO_STACK_SIZE
+        draft.MAX_UNDO_STACK_BYTES = self.MAX_UNDO_STACK_BYTES
+        for name in ("_dedup_top_snapshot_pair", "_trim_undo_stack_if_needed", "_discard_redo_stack"):
+            if name in self.__dict__:
+                setattr(draft, name, self.__dict__[name])
+        if direction == "undo":
+            if not draft._undo_stack:
+                raise RuntimeError("nothing to undo")
+            draft._redo_stack.append(draft._undo_stack.pop())
+        elif direction == "redo":
+            if not draft._redo_stack:
+                raise RuntimeError("nothing to redo")
+            draft._undo_stack.append(draft._redo_stack.pop())
+            draft._dedup_top_snapshot_pair()
+            draft._trim_undo_stack_if_needed()
+        else:
+            raise ValueError(direction)
+        draft._rewound_since_saved = True  # today's rule: every successful undo/redo (CF17)
+        return PreparedHistory(
+            self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, next_revision(), True,
+        )
+
+    def _step(self, direction: str, lease: Any, on_yield: Any, on_published: Any) -> bool:
+        self._check_gate(lease)
+        stack = self._undo_stack if direction == "undo" else self._redo_stack
+        if not stack:
+            logger.debug("CommandManager.%s(): stack empty", direction)
+            return False
+        cmd = stack[-1]
+        self._check_owner(cmd)
+        if isinstance(cmd, VectorDeleteCommand):
+            if self.history_executor is None:
+                raise UnverifiedHistoryStep("no verified history step is bound to this history")
+            # the executor publishes document, stacks and revision in one swap and runs on_published itself; the
+            # manager moves nothing and bumps nothing afterwards (design 2.3 step 13)
+            self.history_executor(self, cmd, direction, on_yield, on_published)
+            try:
+                self._note_verified_step(cmd, direction)
+            except Exception:  # noqa: BLE001 - published and complete: never raised after the swap (I-14)
+                logger.exception("after a published %s: the history's own tail failed", direction)
+            return True
+        try:
+            done = cmd.undo() if direction == "undo" else cmd.execute()
+        finally:
+            self.revision = next_revision()
+        if done is False:
+            logger.debug("CommandManager.%s(): command skipped: %s", direction, cmd.description)
+            return False
+        if direction == "undo":
+            self._undo_stack.pop()
+            self._redo_stack.append(cmd)
+            self._rewound_since_saved = True
+        else:
+            self._redo_stack.pop()
+            self._undo_stack.append(cmd)
+            self._rewound_since_saved = True
+            self._dedup_top_snapshot_pair()
+            self._trim_undo_stack_if_needed()
+        logger.debug(
+            f"CommandManager.{direction}(): {cmd.description}，"
+            f"undo 堆疊大小={len(self._undo_stack)}，"
+            f"redo 堆疊大小={len(self._redo_stack)}"
+        )
+        if on_published is not None:  # one success routine for every step (design 2.4), after the stack move
+            try:
+                on_published(cmd)
+            except Exception:  # noqa: BLE001 - the step is done; a failed refresh is logged, never a modal
+                logger.exception("the refresh after a %s failed", direction)
+        return True
+
+    def _note_verified_step(self, cmd: EditCommand, direction: str) -> None:
+        logger.debug(
+            f"CommandManager.{direction}() [verified]: {cmd.description}，"
+            f"undo 堆疊大小={len(self._undo_stack)}，"
+            f"redo 堆疊大小={len(self._redo_stack)}"
+        )
+
+    def undo(self, lease: Any = None, *, on_yield: Any = None, on_published: Any = None) -> bool:
         """
         撤銷最近一次操作。
+
+        ``on_yield(done, total)`` pumps a long verified step; ``on_published(cmd)`` is the caller's one success
+        routine, run once after the step published (B7 drafts 6a).
 
         Returns:
             True 若成功撤銷，False 若 undo 堆疊為空，或 the command refused
             (e.g. high-fidelity STALE_UNDO — command retained on the stack).
+            A verified step that refuses raises ``HistoryStepRefused`` (nothing moved, no revision bump).
         """
-        self._check_gate(lease)
-        if not self._undo_stack:
-            logger.debug("CommandManager.undo(): undo 堆疊為空，無可撤銷")
-            return False
+        return self._step("undo", lease, on_yield, on_published)
 
-        cmd = self._undo_stack[-1]
-        self._check_owner(cmd)
-        try:
-            undone = cmd.undo()
-        finally:
-            self.revision = next_revision()
-        if undone is False:
-            logger.debug(
-                "CommandManager.undo(): command undo skipped: %s",
-                cmd.description,
-            )
-            return False
-        self._undo_stack.pop()
-        self._redo_stack.append(cmd)
-        self._rewound_since_saved = True
-
-        logger.debug(
-            f"CommandManager.undo(): {cmd.description}，"
-            f"undo 堆疊大小={len(self._undo_stack)}，"
-            f"redo 堆疊大小={len(self._redo_stack)}"
-        )
-        return True
-
-    def redo(self, lease: Any = None) -> bool:
+    def redo(self, lease: Any = None, *, on_yield: Any = None, on_published: Any = None) -> bool:
         """
         重做最近一次被撤銷的操作。
 
         Returns:
-            True 若成功重做，False 若 redo 堆疊為空。
+            True 若成功重做，False 若 redo 堆疊為空。  See :meth:`undo` for the keywords and the refusal.
         """
-        self._check_gate(lease)
-        if not self._redo_stack:
-            logger.debug("CommandManager.redo(): redo 堆疊為空，無可重做")
-            return False
-
-        cmd = self._redo_stack[-1]
-        self._check_owner(cmd)
-        try:
-            executed = cmd.execute()
-        finally:
-            self.revision = next_revision()
-        if executed is False:
-            logger.debug(
-                "CommandManager.redo(): command redo skipped: %s",
-                cmd.description,
-            )
-            return False
-        self._redo_stack.pop()
-        self._undo_stack.append(cmd)
-        self._rewound_since_saved = True
-        self._dedup_top_snapshot_pair()
-        self._trim_undo_stack_if_needed()
-
-        logger.debug(
-            f"CommandManager.redo(): {cmd.description}，"
-            f"undo 堆疊大小={len(self._undo_stack)}，"
-            f"redo 堆疊大小={len(self._redo_stack)}"
-        )
-        return True
+        return self._step("redo", lease, on_yield, on_published)
 
     def mark_saved(self) -> None:
         """
@@ -1725,6 +1854,14 @@ class CommandManager:
         curr = self._undo_stack[-1]
         if not isinstance(prev, SnapshotCommand) or not isinstance(curr, SnapshotCommand):
             return
+        if isinstance(prev, VectorDeleteCommand) and isinstance(curr, VectorDeleteCommand):
+            # the packed digest tables of one boundary too: the budget counts equal chunks once (content-keyed), so
+            # two equal tables must be one object in RAM (6a Carbon slice review 4)
+            if (
+                prev.vector_digest_after is not curr.vector_digest_before
+                and prev.vector_digest_after == curr.vector_digest_before
+            ):
+                curr.vector_digest_before = prev.vector_digest_after
         if prev._after_bytes is curr._before_bytes:
             return
         # Equal bytes are not an equal boundary when the bookkeeping riding on them differs (a book or the

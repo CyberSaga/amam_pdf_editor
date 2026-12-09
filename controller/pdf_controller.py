@@ -457,6 +457,7 @@ class PDFController:
         if not self._signals_connected:
             self._connect_signals()
             self._signals_connected = True
+        self._install_history_key_filter()
         self._activated = True
         self._refresh_ocr_availability()
         # An argv/forwarded open usually follows and changes the history: its own refresh requests
@@ -1927,6 +1928,9 @@ class PDFController:
             return
         self._clear_lost_session_notice()
         self.view.ensure_heavy_panels_initialized()
+        # B7 drafts 5 (D32): the scene is rebuilt for the session that is active now; a vector selection it held
+        # (kept per session in the model) is not redrawn, so it is dropped in model and view.
+        self._invalidate_vector_selection()
 
         state = self._get_ui_state(sid)
         profile = self._resolve_session_profile(sid)
@@ -2053,6 +2057,9 @@ class PDFController:
             self._refresh_document_tabs()
             return
         self._finalize_inline_editor_before_session_change()
+        # B7 drafts 5 (D32): a session switch is a vector intent (the pending scan is cancelled) and drops the
+        # departing session's selection; the arriving one's is dropped by _render_active_session.
+        self._invalidate_vector_selection()
         # In-flight readers are bound to the departing session.
         self._thumbnail_coordinator.cancel(active)
         self._cancel_page_render_for_session(active)
@@ -5268,12 +5275,19 @@ class PDFController:
         escape them.  A command's own undo/redo can still raise -- for
         example a coded ``TextEditRefused`` (a redo re-ran ``model.edit_text``
         under the legacy engine option, retired in 2026-11).  ``CommandManager``
-        moves a command between its stacks only AFTER the step returns, so a
-        raise leaves both stacks exactly as they were and the command stays
-        retryable.  Same contract as a refused first edit: the technical
-        detail goes to the log, the user gets one plain zh-TW dialog (modal on
-        purpose: ``ROLLBACK_FAILED`` tells the user not to save).  A
-        non-text-edit failure gets a neutral sentence, never the text-edit one."""
+        moves a command between its stacks only AFTER the step returns, so the
+        stacks are as they were and the command stays on its stack; but the
+        DOCUMENT is not guaranteed: a legacy snapshot restore that raised after
+        it closed the old handle (``_restore_doc_from_snapshot``, the setter's
+        retire calls, the book, ``refresh_structural_indexes``) may have left
+        the session on the restored or a half-restored document while history
+        still says the step is applied (B7 drafts 6a, F2).  A verified vector
+        step never lands here with a half state: it refuses before its swap
+        (``HistoryStepRefused``, a toast) and never raises after it.  Same
+        contract as a refused first edit: the technical detail goes to the log,
+        the user gets one plain zh-TW dialog (modal on purpose:
+        ``ROLLBACK_FAILED`` tells the user not to save).  A non-text-edit
+        failure gets a neutral sentence, never the text-edit one."""
         log_edit_failure(f"{verb}失敗", exc)
         show_error(self.view, user_message_for_history_failure(verb, exc))
         self._update_undo_redo_tooltips()
@@ -5316,11 +5330,65 @@ class PDFController:
             coordinator._b7_wired = True
         return coordinator
 
-    def _on_vector_select(self, page_num: int, x: float, y: float, tolerance: float, combine: str) -> None:
+    def _advance_vector_intent(self) -> int:
+        """B7 drafts 5 (D18/D32): every vector intent (click, cache hit included; Clear; session and mode switch)
+        advances one sequence and cancels the pending scan, whose "analysing" message goes with it.  A scan answer
+        is accepted only for the latest intent (``_on_vector_index_done``)."""
+        seq = int(getattr(self, "_vector_intent_seq", 0)) + 1
+        self._vector_intent_seq = seq
+        pending = getattr(self, "_vector_pending", None)
+        self._vector_pending = None
+        if pending is not None:
+            coordinator = getattr(self, "_vector_edit_coordinator", None)  # never built just to cancel
+            if coordinator is not None:
+                coordinator.cancel()
+            self.view.set_status_bar_override_message(None)
+        return seq
+
+    def _invalidate_vector_selection(self) -> None:
+        """The scene render of a session and a session switch drop the vector selection in the model (active
+        session) and in the view, and are an intent boundary: the pending scan is cancelled with its "analysing"
+        message, so a click made before (in another tab, or before the round trip) is never applied after it (D32).
+        A zoom does NOT come here: it keeps and redraws the selection (``_redraw_vector_selection``)."""
+        self._advance_vector_intent()
+        self.model.clear_vector_selection()
+        clear_view = getattr(self.view, "clear_vector_selection", None)
+        if callable(clear_view):
+            clear_view()
+
+    def _redraw_vector_selection(self) -> None:
+        """After a zoom (OA-20261201-01 = A, owner 12-08): draw the model's live selection again in the rebuilt
+        scene at the new scale, or clear the view when none is live.  The pending scan is kept (a zoom is not an
+        intent).  The view's drawn-token gate stays the defence for every rebuild that does not redraw."""
+        show = getattr(self.view, "show_vector_selection", None)
+        clear = getattr(self.view, "clear_vector_selection", None)
+        if not callable(show) or not callable(clear):
+            return
+        presentation = self.model.vector_selection_presentation() if self.model.doc else None
+        if presentation is None or presentation.count == 0:
+            clear()
+            return
+        if not self._vector_page_on_screen(presentation.page_num):
+            clear()  # single page showing another page: nothing to draw it on (the drawn-token gate holds)
+            return
+        show(presentation.page_num, presentation.token, presentation.visual_bbox, presentation.count,
+             presentation.supports_delete)
+
+    def _vector_page_on_screen(self, page_num: int) -> bool:
+        """``page_num`` (1-based) can carry a drawn selection now: any page in continuous mode, only the shown page
+        in single-page mode (D32: a selection follows its page)."""
+        return bool(self.view.continuous_pages) or int(page_num) - 1 == int(self.view.current_page)
+
+    def _on_vector_select(
+        self, page_num: int, x: float, y: float, tolerance: float, combine: str, drawn_token: int = 0,
+    ) -> None:
+        """A vector click.  ``drawn_token`` is the token the view had DRAWN (0 = none): a combining click extends the
+        live selection only when it is that one, else it starts from nothing (D32: a lost highlight is never revived)."""
         from utils.feature_flags import vector_edit_enabled
 
         if not vector_edit_enabled():
             return
+        intent = self._advance_vector_intent()
         model = self.model
         if not model.doc or not 1 <= int(page_num) <= len(model.doc):
             return
@@ -5328,17 +5396,23 @@ class PDFController:
             self._vector_toast(str(model.vector_editing_blocked))
             return
         if model.vector_index(int(page_num)) is None:
-            # keep only the latest click; it is answered when the index of that page arrives (same session and handle)
-            self._vector_pending = (int(page_num), x, y, tolerance, combine, model.get_active_session_id(), model.handle_generation)
+            # keep only the latest click; it is answered when the index of that page arrives for this intent and
+            # this published revision (a newer intent or any publication in between drops it)
+            self._vector_pending = (
+                intent, model.published_revision(), int(page_num), x, y, tolerance, combine, int(drawn_token),
+            )
             self.view.set_status_bar_override_message("正在分析此頁向量物件…")
             self._vector_edit().ensure_index(int(page_num))
             return
-        self._vector_apply_query(int(page_num), x, y, tolerance, combine)
+        self._vector_apply_query(int(page_num), x, y, tolerance, combine, int(drawn_token))
 
-    def _vector_apply_query(self, page_num: int, x: float, y: float, tolerance: float, combine: str) -> None:
+    def _vector_apply_query(
+        self, page_num: int, x: float, y: float, tolerance: float, combine: str, drawn_token: int = 0,
+    ) -> None:
         from model.object_requests import VectorSelectionQuery
 
-        info = self.model.vector_select(VectorSelectionQuery(page_num, (x, y, x, y), tolerance, "click", combine))
+        query = VectorSelectionQuery(page_num, (x, y, x, y), tolerance, "click", combine, base_token=int(drawn_token))
+        info = self.model.vector_select(query)
         if info is not None and info.no_pick_reason is not None:
             # nothing picked for a reason (D9 / D11): unlike a blank click, the displayed selection stays
             self._vector_toast(_VECTOR_NO_PICK_MESSAGES.get(info.no_pick_reason, "此處沒有可編輯的向量路徑"))
@@ -5351,25 +5425,50 @@ class PDFController:
             return
         self.view.show_vector_selection(info.page_num, info.token, info.bbox, info.count, info.supports_delete)
 
-    def _on_vector_index_done(self, page_num: int, index) -> None:
+    def _latest_vector_request(self, page_num: int):
+        """The pending scan request when it is the latest intent's and asks for ``page_num``; else None."""
         pending = getattr(self, "_vector_pending", None)
+        if pending is None or pending[0] != getattr(self, "_vector_intent_seq", 0) or pending[2] != int(page_num):
+            return None
+        return pending
+
+    def _on_vector_index_done(self, page_num: int, index) -> None:
+        pending = self._latest_vector_request(page_num)
+        if pending is None:
+            return  # an older intent's answer: never installed, never applied, the newer request's message stays
         self._vector_pending = None
         self.view.set_status_bar_override_message(None)
         model = self.model
-        if pending is None or pending[0] != page_num:
+        if pending[1] != model.published_revision():
+            return  # an edit, swap or session switch landed during the scan: the index describes a revision that is gone
+        if not model.install_vector_index(page_num, index, expected_revision=pending[1]):
             return
-        if pending[5] != model.get_active_session_id() or pending[6] != model.handle_generation:
-            return  # another document or a replaced handle: the click belongs to a state that is gone
-        model.install_vector_index(page_num, index)
-        self._vector_apply_query(*pending[:5])
+        if not self._vector_page_on_screen(page_num):
+            return  # single page turned to another page meanwhile: the index stays, the click is dropped (D32)
+        self._vector_apply_query(*pending[2:])
 
     def _on_vector_index_refused(self, page_num: int, code: str) -> None:
+        if self._latest_vector_request(page_num) is None:
+            return  # an older intent's refusal: no toast, the newer request's message stays
         self._vector_pending = None
         self.view.set_status_bar_override_message(None)
+        if not self._vector_page_on_screen(page_num):
+            return  # about a page no longer shown (single page): no toast (D32)
         self._vector_toast("此頁的向量物件無法編輯（" + str(code) + "）")
 
-    def _on_vector_clear(self) -> None:
-        self._vector_pending = None
+    def _on_vector_clear(self, token: int = 0) -> None:
+        """Clear from the view: ``token`` is the displayed selection's (menu), 0 an unconditional Clear (mode
+        switch).  A Clear whose token is no longer the live one is ignored whole (D32): the newer selection stays
+        and its pending scan, if any, keeps running."""
+        model = self.model
+        token = int(token)
+        if token and not model.clear_vector_selection(token):
+            if model.live_vector_selection_token() is None:
+                self.view.clear_vector_selection()  # nothing live behind the shown box: hide it
+            return
+        if not token:
+            model.clear_vector_selection()
+        self._advance_vector_intent()
         self.view.clear_vector_selection()
 
     def _vector_pump(self, done: int, total: int) -> None:
@@ -5395,7 +5494,10 @@ class PDFController:
         page_num = model.vector_selection_page(token)
         inputs = model.vector_plan_inputs(token) if page_num is not None else None
         if page_num is None or inputs is None:  # the selection was replaced or its index is gone: act on nothing
-            self._vector_toast("選取已過期，請重新選取")
+            from controller.object_op_refusals import REASON_SENTENCES
+            from model.object_op_refusal import ObjectOpRefusal
+
+            self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
             return
         try:
             plan = plan_delete(*inputs)
@@ -5422,8 +5524,15 @@ class PDFController:
             # (B7 drafts 3), and a hidden model selection would be extended by the next Shift-click.
             if model.vector_selection_presentation() is None:
                 self.view.clear_vector_selection()
+            # the recorded reason's sentence (acceptance row 加密檔: an encrypted PDF shows the VECTOR_PAGE_UNSUPPORTED
+            # sentence); no enum value in user text.  ObjectOpRefused.reason is typed ObjectOpRefusal.
+            from controller.object_op_refusals import REASON_SENTENCES
+
             refusal = getattr(model, "last_object_op_refusal", None)
-            self._vector_toast("無法刪除這個選取" + (f"（{refusal.reason.value}）" if refusal is not None else ""))
+            sentence = REASON_SENTENCES.get(refusal.reason) if refusal is not None else None
+            if sentence is None:
+                logger.warning("vector delete refused without a known reason: %r", refusal)
+            self._vector_toast(sentence or "無法刪除這個選取")
 
     def undo(self):
         """
@@ -5431,49 +5540,122 @@ class PDFController:
         SnapshotCommand（結構性操作，或 rotate/straighten 等改變頁面尺寸的操作，
         見 ``_command_changes_page_layout``）→ 丟棄頁面尺寸快取並重建縮圖與場景。
         EditTextCommand / 其餘 SnapshotCommand → 僅刷新受影響頁面。
+        A vector delete's undo is verified before publication (B7 drafts 6a): ``_history_step``.
         """
-        if not self.model.command_manager.can_undo():
-            return
-        self._cancel_search()
-        last_cmd = self.model.command_manager._undo_stack[-1]
-        try:
-            undone = self.model.command_manager.undo()
-        except Exception as e:
-            self._report_history_step_failure("復原", e)
-            return
-        if undone is False:
-            # Task 16 T16-3 review round 2: a refused undo (STALE_UNDO on a
-            # high-fidelity command) mutates nothing and stays on the stack,
-            # so there is nothing to refresh -- but the user pressed Ctrl+Z
-            # and must be told why the document did not move.
-            self._show_command_refusal_feedback(last_cmd, self._UNDO_REFUSED_FALLBACK)
-            self._update_undo_redo_tooltips()
-            return
-        self._invalidate_active_render_state(clear_page_sizes=self._command_changes_page_layout(last_cmd))
-        self._drop_object_selection()
-        self._refresh_after_command(last_cmd)
-        self._update_undo_redo_tooltips()
+        self._history_step("undo")
 
     def redo(self):
-        """Phase 6: 統一使用 CommandManager。"""
-        if not self.model.command_manager.can_redo():
+        """Phase 6: 統一使用 CommandManager。  See ``undo`` and ``_history_step``."""
+        self._history_step("redo")
+
+    def _install_history_key_filter(self) -> None:
+        """I-19 (B7 drafts 6a): the filter that drops Undo/Redo keys stamped before the last history step ended
+        (made in ``activate()``; it sits on the application only around a step, ``HistoryKeyFilter.arm``)."""
+        if getattr(self, "_history_key_filter", None) is not None:
             return
-        self._cancel_search()
-        next_cmd = self.model.command_manager._redo_stack[-1]
+        from PySide6.QtWidgets import QWidget
+
+        from controller.history_key_filter import HistoryKeyFilter
+
+        if QApplication.instance() is None or not isinstance(self.view, QWidget):
+            return
+        self._history_key_filter = HistoryKeyFilter(self.view)
+
+    def _history_step(self, direction: str) -> None:
+        """One Undo (``"undo"``) or Redo through the history (B7 drafts 6a, design 2.4).
+
+        Ignored while a step of this controller runs, and in the same event-loop turn after a step that pumped
+        (I-19: requests deferred during the pump are dropped, not replayed).  The success routine
+        (``_on_history_published``) runs exactly once, as the manager's ``on_published`` (inside the verified step's
+        transaction, or after a legacy step's stack move).  A busy gate says the busy sentence; a refused verified step
+        toasts its reason; anything else keeps the modal failure dialog.  Search is cancelled only by a step that
+        changed the document (I-20)."""
+        from controller.object_op_refusals import history_refusal_sentence
+        from model.edit_commands import HistoryStepRefused
+        from model.write_gate import WriteGateBusy
+
+        if getattr(self, "_history_step_running", False) or getattr(self, "_history_step_settling", False):
+            logger.info("%s ignored: a history step is running or has just ended (I-19)", direction)
+            return
+        undo = direction == "undo"
+        manager = self.model.command_manager
+        if not (manager.can_undo() if undo else manager.can_redo()):
+            return
+        cmd = (manager._undo_stack if undo else manager._redo_stack)[-1]
+        ran: list = []
+        pumped: list = []
+
+        def on_published(command) -> None:
+            ran.append(command)
+            self._on_history_published(command)
+
+        def on_yield(done: int, total: int) -> None:
+            pumped.append(done)
+            self._vector_pump(done, total)
+
+        self._history_step_running = True
         try:
-            redone = self.model.command_manager.redo()
-        except Exception as e:
-            self._report_history_step_failure("重做", e)
+            key_filter = getattr(self, "_history_key_filter", None)
+            if key_filter is not None:
+                try:  # a dead filter must never disable undo/redo (the flag above is reset in the finally)
+                    key_filter.arm()
+                except Exception:  # noqa: BLE001
+                    logger.warning("history key filter could not arm", exc_info=True)
+            step = manager.undo if undo else manager.redo
+            done = step(on_yield=on_yield, on_published=on_published)
+        except WriteGateBusy:
+            self._refuse_busy(direction)
             return
-        if redone is False:
-            # Same refusal contract as undo() above: STALE_PLAN keeps the
-            # command on the redo stack with zero mutation.
-            self._show_command_refusal_feedback(next_cmd, self._REDO_REFUSED_FALLBACK)
+        except HistoryStepRefused as exc:
+            logger.info("%s refused before publication: %s", direction, exc)
+            self._vector_toast(history_refusal_sentence(exc.reason, direction))
             self._update_undo_redo_tooltips()
             return
-        self._invalidate_active_render_state(clear_page_sizes=self._command_changes_page_layout(next_cmd))
+        except Exception as e:
+            self._cancel_search()  # a legacy restore that raised may have left a half-restored document (F2)
+            self._report_history_step_failure("復原" if undo else "重做", e)
+            return
+        finally:
+            self._history_step_running = False
+            self._end_history_step(bool(pumped))
+        if done is False:
+            # Task 16 T16-3 review round 2: a refused undo (STALE_UNDO / STALE_PLAN on a high-fidelity command)
+            # mutates nothing and stays on the stack, so there is nothing to refresh -- but the user pressed the key
+            # and must be told why the document did not move.
+            self._show_command_refusal_feedback(cmd, self._UNDO_REFUSED_FALLBACK if undo else self._REDO_REFUSED_FALLBACK)
+            self._update_undo_redo_tooltips()
+            return
+        if not ran:  # a history that did not call back (a test double): the routine still runs once
+            self._on_history_published(cmd)
+
+    def _end_history_step(self, pumped: bool) -> None:
+        key_filter = getattr(self, "_history_key_filter", None)
+        if key_filter is not None:
+            try:  # runs in the step's finally: a dead filter must not mask the step's result (6a Carbon review 3)
+                key_filter.note_step_end()
+            except Exception:  # noqa: BLE001
+                logger.warning("history key filter could not note the step end", exc_info=True)
+        if pumped:  # deferred input is delivered from the next turn on: requests of this turn are dropped (I-19)
+
+            def settle() -> None:
+                self._history_step_settling = False
+
+            try:
+                QTimer.singleShot(0, settle)
+            except Exception:  # noqa: BLE001 - no timer, no flag: it would never clear
+                logger.warning("history step settle timer failed", exc_info=True)
+                return
+            self._history_step_settling = True  # set after the timer exists; it fires on a later turn
+
+    def _on_history_published(self, cmd) -> None:
+        """The one success routine of every Undo/Redo (B7 drafts 6a, D32 (2)): every step is a publication, so the
+        search is cancelled, the vector selection is invalidated (model, view box, intent advance), then the render
+        state, object selection, refresh and tooltips as before."""
+        self._cancel_search()
+        self._invalidate_vector_selection()
+        self._invalidate_active_render_state(clear_page_sizes=self._command_changes_page_layout(cmd))
         self._drop_object_selection()
-        self._refresh_after_command(next_cmd)
+        self._refresh_after_command(cmd)
         self._update_undo_redo_tooltips()
 
     @staticmethod
@@ -5551,6 +5733,12 @@ class PDFController:
         sid = self.model.get_active_session_id()
         if sid:
             self._get_ui_state(sid).scale = scale
+        self._apply_scale(page_idx, scale)
+        # B7 drafts 5 (D32; OA-20261201-01 = A, owner 12-08): a zoom keeps the vector selection and redraws it at the
+        # new scale, whatever path the page took (continuous rebuild, single-page render or quarantine).
+        self._redraw_vector_selection()
+
+    def _apply_scale(self, page_idx: int, scale: float) -> None:
         if self.view.continuous_pages:
             # A zoom cannot change the outline: skip the bookmark reload.
             self._rebuild_continuous_scene(page_idx, reload_toc=False, keep_pending_object_click=True)
@@ -5812,6 +6000,8 @@ class PDFController:
             return
         # a debounced wheel zoom: like change_scale, it keeps a click awaiting its page analysis
         self._rebuild_continuous_scene(self.view.current_page, reload_toc=False, keep_pending_object_click=True)
+        # B7 drafts 5 (D32; OA-20261201-01 = A): like change_scale, the vector selection is kept and redrawn
+        self._redraw_vector_selection()
 
     def _release_inline_editor_for_rescale(self) -> bool:
         """Finalize policy completion (defect 1): the zoom chokepoint (wheel,

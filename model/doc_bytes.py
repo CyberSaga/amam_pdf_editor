@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -50,6 +51,28 @@ from pathlib import Path
 import fitz
 
 logger = logging.getLogger(__name__)
+
+# MuPDF's allocator messages ("malloc (N bytes) failed", "calloc (N x M bytes) failed", "realloc (N bytes) failed")
+# and its libraries' exhaustion in words ("zlib error: out of memory" / "insufficient memory", "hash table resize
+# failed; out of memory"; strings in mupdfcpp64.dll 1.27.1, 6a Carbon slice review 1)
+_NATIVE_OOM = re.compile(r"\b(?:malloc|calloc|realloc) \([^)]*bytes\) failed|\bout of memory\b|\binsufficient memory\b")
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """True for a Python ``MemoryError`` AND for MuPDF's own allocation failure.
+
+    Probe P-1 (B7 drafts 6b, 12-09, PyMuPDF 1.27.1, Windows job-object memory cap): a native allocation failure in
+    ``fitz.open``'s reads, a stream decode or the native serializer raises ``FzErrorSystem`` ("code=2: realloc
+    (N bytes) failed"), never ``MemoryError``; through a Python output callback it is ``FzErrorGeneric`` carrying
+    "<class 'MemoryError'>".  ``FzErrorSystem`` also covers I/O errors, so the message decides.
+    """
+    if isinstance(exc, MemoryError):
+        return True
+    base = getattr(getattr(fitz, "mupdf", None), "FzErrorBase", None)
+    if base is None or not isinstance(exc, base):
+        return False
+    text = str(exc)
+    return bool(_NATIVE_OOM.search(text)) or "<class 'MemoryError'>" in text
 
 # A whole-document ``encryption=KEEP`` snapshot of a live document.  The model owns
 # the real one (``PDFModel.serialize_document_bytes``: its private temp dir, and

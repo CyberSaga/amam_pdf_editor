@@ -113,6 +113,10 @@ class VectorSelectionQuery:
     tolerance: float
     mode: str
     combine: str = "replace"
+    # B7 drafts 5 (D32): the token the view has DRAWN when the click was made (0 = nothing drawn).  "add"/"toggle"
+    # extend the live selection only when its token equals this; otherwise they start from an empty mask, so a
+    # selection whose highlight was lost (scene rebuild) is never revived.  None = no view (model callers, tests).
+    base_token: int | None = None
 
 
 @dataclass(frozen=True)

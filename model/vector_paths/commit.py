@@ -8,7 +8,7 @@ object by object against the source.  On the draft: capture T0, declare (in plac
 otherwise a copy), write, verify (planned digest, filter keys, retained dictionary, Rule B, D16 reach), then the
 outcome check against the published handle (``_source_mismatches``: every object outside the write set identical,
 written ``/Length`` exact, trailer identical).  The history record and the index are prepared privately; one swap
-(``PDFModel._publish_vector_draft``) publishes handle, history and index together.  Any failure before the swap
+(``PDFModel._publish_candidate``, shared with Undo/Redo since B7 drafts 6a) publishes handle, history and index together.  Any failure before the swap
 discards the draft: the published document, history and index were never touched, so there is nothing to restore.
 """
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -114,7 +115,9 @@ def _read(doc: fitz.Document, xref: int) -> tuple[str, bytes] | None:
     try:
         text = xref_object_exact(doc, xref)
         raw = doc.xref_stream_raw(xref) if doc.xref_is_stream(xref) else b""
-    except Exception:  # noqa: BLE001 - an unreadable slot reads as no object on both sides
+    except Exception as exc:  # noqa: BLE001 - an unreadable slot reads as no object on both sides
+        if doc_bytes.is_out_of_memory(exc):  # exhaustion is no fact about the slot (6a Carbon slice review 1)
+            raise
         return None
     return None if text.strip() == "null" and not raw else (cs._canon(text), raw)
 
@@ -124,34 +127,102 @@ def _is_storage(entry: tuple[str, bytes] | None) -> bool:
     return entry is not None and bool(entry[1]) and _STORAGE_TYPE.search(entry[0]) is not None
 
 
-def _match_source(source: fitz.Document, draft: fitz.Document) -> None:
-    """Put back on the private draft what MuPDF's full write normalised (measured 1.27.1, plans/b7-drafts.md D23):
-    an indirect ``/Length`` becomes a direct number and unknown trailer keys are not written.  A reference is put
-    back only where the object it names still holds the draft's raw length (a repaired source already carries the
-    direct, recomputed value).  The draft table is padded to the source's length (reserved numbers, R8-SIG-B).
-    Reads ``source`` only."""
-    while draft.xref_length() < source.xref_length():
-        draft.get_new_xref()
+def _apply_exactness(doc: fitz.Document, exact: cs.BoundaryExactness) -> None:
+    """Put back on a PRIVATE handle (a delete's draft, an Undo/Redo candidate) what MuPDF's full write normalised
+    (measured 1.27.1, plans/b7-drafts.md D23): pad the table to ``exact.xref_length`` (reserved numbers, R8-SIG-B),
+    set each indirect ``/Length`` of ``exact.length_refs`` only where the object it names holds the stream's raw
+    length (otherwise it is left as written, and a later check refuses: never a silent fix), set the trailer's
+    document entries that differ.  The one implementation delete and history share (B7 drafts 6a, I-5)."""
+    while doc.xref_length() < exact.xref_length:
+        doc.get_new_xref()
+    for xref, value in exact.length_refs.items():
+        try:
+            if not doc.xref_is_stream(xref) or doc.xref_get_key(xref, "Length") == ("xref", value):
+                continue
+        except Exception as exc:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+            if doc_bytes.is_out_of_memory(exc):
+                raise
+            continue
+        m = _ONE_REF.match(value.strip())
+        if m is None:
+            continue
+        held = xref_object_exact(doc, int(m.group(1))).strip()
+        if held.isdigit() and int(held) == len(doc.xref_stream_raw(xref)):
+            xref_set_key_exact(doc, xref, "Length", value)
+    have = trailer_entries(doc)
+    for key, value in exact.trailer.items():
+        if have.get(key) != value:
+            xref_set_key_exact(doc, -1, key[1:], value)
+
+
+def _match_source(source: fitz.Document, draft: fitz.Document) -> cs.BoundaryExactness:
+    """Make the private draft exact against the published ``source`` (``_apply_exactness``: indirect ``/Length``
+    references a repaired source no longer carries are not put back, the trailer's document entries, the padding).
+    Returns what was put back (the history sidecar, B7 drafts 6a design 2.2): only the references the draft holds
+    afterwards.  Reads ``source`` only."""
+    refs: dict[int, str] = {}
     for xref in range(1, source.xref_length()):
         try:
             if not source.xref_is_stream(xref) or not draft.xref_is_stream(xref):
                 continue
             kind, value = source.xref_get_key(xref, "Length")
-        except Exception:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+        except Exception as exc:  # noqa: BLE001 - an unreadable slot is left as the writer made it
+            if doc_bytes.is_out_of_memory(exc):
+                raise
             continue
-        if kind != "xref" or draft.xref_get_key(xref, "Length") == (kind, value):
-            continue
-        m = _ONE_REF.match(value.strip())
-        if m is None:
-            continue
-        held = xref_object_exact(draft, int(m.group(1))).strip()
-        if held.isdigit() and int(held) == len(draft.xref_stream_raw(xref)):
-            xref_set_key_exact(draft, xref, "Length", value)
-    wanted = trailer_entries(source)
-    have = trailer_entries(draft)
-    for key, value in wanted.items():
-        if have.get(key) != value:
-            xref_set_key_exact(draft, -1, key[1:], value)
+        if kind == "xref" and _ONE_REF.match(value.strip()):
+            refs[xref] = value
+    wanted = cs.BoundaryExactness(
+        source.xref_length(), refs, trailer_entries(source), tuple(source.page_xref(i) for i in range(len(source))),
+    )
+    _apply_exactness(draft, wanted)
+    kept = {x: v for x, v in refs.items() if draft.xref_get_key(x, "Length") == ("xref", v)}
+    return cs.BoundaryExactness(draft.xref_length(), kept, wanted.trailer, wanted.page_xrefs)
+
+
+def exactness_mismatches(
+    doc: fitz.Document, exact: cs.BoundaryExactness, on_yield: Callable[[int, int], None] | None = None,
+    yield_every_ms: float = 50.0,
+) -> list[str]:
+    """The sidecar check of a history candidate (B7 drafts 6a, B-lite, design 2.3 step 5): the table length and the
+    page list are the stored ones, every ``length_refs`` entry is exactly that reference and the object it names holds
+    the raw length, the trailer's document entries are equal (canonical), the handle was not repaired.  Only the
+    sidecar's entries are read (no second full stream walk); ``on_yield(done, total)`` every ``yield_every_ms``."""
+    bad: list[str] = []
+    if doc.xref_length() != exact.xref_length:
+        bad.append(f"xref length {doc.xref_length()} != {exact.xref_length}")
+    if tuple(doc.page_xref(i) for i in range(len(doc))) != tuple(exact.page_xrefs):
+        bad.append("page list")
+    items = sorted(exact.length_refs.items())
+    total = len(items)
+    slice_start = time.perf_counter()
+    for done, (xref, value) in enumerate(items, 1):
+        try:
+            ok = doc.xref_get_key(xref, "Length") == ("xref", value)
+            m = _ONE_REF.match(value.strip())
+            if ok and m is not None:
+                held = xref_object_exact(doc, int(m.group(1))).strip()
+                ok = held.isdigit() and int(held) == len(doc.xref_stream_raw(xref))
+            else:
+                ok = False
+        except Exception as exc:  # noqa: BLE001 - an unreadable slot is a mismatch, never a pass
+            if doc_bytes.is_out_of_memory(exc):  # ...but exhaustion is MEMORY, not a mismatch (6a Carbon review 1)
+                raise
+            ok = False
+        if not ok:
+            bad.append(f"/Length of {xref}")
+        if on_yield is not None and (time.perf_counter() - slice_start) * 1000.0 >= yield_every_ms:
+            on_yield(done, total)
+            slice_start = time.perf_counter()
+    try:
+        trailer = {k: cs._canon(v) for k, v in trailer_entries(doc).items()}
+    except _Refused:
+        trailer = None
+    if trailer != {k: cs._canon(v) for k, v in exact.trailer.items()}:
+        bad.append("trailer")
+    if _repaired(doc):
+        bad.append("repaired")
+    return bad
 
 
 def _with_trailer(data: bytes, wanted: dict[str, str]) -> bytes:
@@ -235,7 +306,7 @@ def commit_delete(
         return None
     except Exception:
         logger.exception("vector commit failed outside the draft (gate or capture)")
-        model.__dict__["_vector_selection"] = None
+        model.clear_vector_selection()
         _fail(model, ObjectOpRefusal.OPERATION_FAILED)
         return None
 
@@ -246,20 +317,20 @@ def _run(
 ) -> VectorCommitResult | None:
     from model.pdf_content_ops import page_user_space_matrix
 
-    state = model.__dict__.get("_vector_selection")
-    if state is None or state[1] != token or state[4] != model.handle_generation:
+    state = model._stored_vector_selection()
+    if state is None or state.token != token or state.handle_generation != model.handle_generation:
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
-    page_num = int(state[0])
+    page_num = int(state.page_num)
     if model.vector_editing_blocked is not None or plan.kind != "delete" or not model.doc:
         _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
         return None
-    if model.vector_index(page_num) is not state[3]:
+    if model._live_vector_selection() is not state:  # revision, session and installed index (D32)
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
     from model.vector_paths.edit import selection_digest
 
-    if plan.selection_digest != selection_digest(state[2]):  # the plan was computed from another selection than the live one
+    if plan.selection_digest != selection_digest(state.mask):  # the plan was computed from another selection than the live one
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
     source = model.doc
@@ -298,7 +369,7 @@ def _run(
     draft, base = doc_bytes.open_isolated_copy_with_bytes(source, model.password_for_handle(source))
     published = False
     try:
-        _match_source(source, draft)
+        exact = _match_source(source, draft)
         wanted_trailer = trailer_entries(source)
         before = DocSnapshot.of(_with_trailer(base, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
         doc = draft
@@ -390,7 +461,7 @@ def _run(
                     raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
             elif new != old:
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
+        t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True, reuse=t0)  # D33
         model.vector_last_pass_ms = t1.elapsed_ms
         if t1.repaired or t1.load_errors != t0.load_errors:
             raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
@@ -418,13 +489,20 @@ def _run(
         command = None
         history = None
         if record:
-            from model.edit_commands import SnapshotCommand
+            from dataclasses import replace
+
+            from model.edit_commands import VectorDeleteCommand
 
             after_data = doc_bytes.serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
             after = DocSnapshot.of(_with_trailer(after_data, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
-            command = SnapshotCommand(model, "vector_delete", [page_num], before, after, "刪除向量物件")
-            command.vector_digest_before = t0
-            command.vector_digest_after = t1
+            # B7 drafts 6a: the stored tables are packed (no edges) and the sidecar names what was put back; the
+            # history step verifies a candidate against them before it publishes (``model.vector_paths.history``)
+            command = VectorDeleteCommand(
+                model, "vector_delete", [page_num], before, after, "刪除向量物件",
+                digest_before=cs.pack_table(t0), digest_after=cs.pack_table(t1),
+                exact_before=replace(exact, xref_length=t0.xref_length),
+                exact_after=replace(exact, xref_length=t1.xref_length),
+            )
             history = model.command_manager.prepare_record(command, lease)
         from model.vector_paths import index as vector_queries
 
@@ -433,12 +511,12 @@ def _run(
         prepared = PreparedDraft(
             session_id, source, generation, revision, token, page_num, draft, plan.derived, history,
         )
-        model._publish_vector_draft(prepared, lease)
+        model._publish_candidate(prepared, lease)
         published = True
         model.last_object_op_refusal = None
         return VectorCommitResult(before, t0, t1, command)
     except _Refused as exc:
-        model.__dict__["_vector_selection"] = None
+        model.clear_vector_selection()
         _fail(model, exc.reason)
         return None
     finally:

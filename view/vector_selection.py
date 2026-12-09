@@ -2,9 +2,10 @@
 "vector" mode, and the highlight of what the controller reports as selected.
 
 The view never calls the model.  It emits primitive-typed signals; the controller answers with
-show_vector_selection / clear_vector_selection.  Every delete intent carries the token of the selection
-that was DISPLAYED when the key was pressed or the menu was opened, so an intent built on an older selection is
-recognised as stale by the controller instead of acting on whatever is selected now.
+show_vector_selection / clear_vector_selection.  Every delete or Clear intent carries the token of the selection
+that was DISPLAYED (drawn in the current scene, ``_displayed_token``) when the key was pressed or the menu was opened,
+so an intent built on an older selection is recognised as stale by the controller instead of acting on whatever is
+selected now.  ``sig_vector_clear(0)`` is an unconditional Clear (leaving the vector mode).
 """
 
 from __future__ import annotations
@@ -53,6 +54,10 @@ class VectorSelectionManager:
         view = self._view
         if self._bbox is None or getattr(view, "scene", None) is None or self.page_num <= 0:
             return
+        if not getattr(view, "continuous_pages", True) and self.page_num - 1 != getattr(view, "current_page", -1):
+            # single page (D32): the scene holds only the shown page (its offsets are 0), so a box of another page
+            # would land on the wrong page; nothing is drawn and _displayed_token stays None (Del/menu act on nothing)
+            return
         scene_rect = view._doc_rect_to_scene_rect(self.page_num - 1, fitz.Rect(*self._bbox))
         pen = QPen(QColor(220, 38, 38, 230), 2)
         pen.setCosmetic(True)
@@ -88,29 +93,47 @@ class VectorSelectionManager:
         page_idx, point = self._view._scene_pos_to_page_and_doc_point(end)
         scale = self._view._render_scale if self._view._render_scale > 0 else 1.0
         combine = "toggle" if event.modifiers() & Qt.ShiftModifier else "replace"
-        self._view.sig_vector_select.emit(page_idx + 1, float(point.x), float(point.y), _HIT_TOLERANCE_PX / scale, combine)
+        # the drawn token (0: nothing drawn) lets a Shift-click extend only the selection the user can see (D32)
+        drawn = self._displayed_token() or 0
+        self._view.sig_vector_select.emit(
+            page_idx + 1, float(point.x), float(point.y), _HIT_TOLERANCE_PX / scale, combine, int(drawn),
+        )
         return True
+
+    def _displayed_token(self) -> int | None:
+        """The token of the selection DRAWN in the current scene, else None (B7 drafts 5, D32): a token whose
+        highlight a scene rebuild deleted, or that was never drawn, is not one the user can see and act on."""
+        item = self._rect_item
+        if self.token is None or item is None or not shiboken6.isValid(item):
+            return None
+        scene = getattr(self._view, "scene", None)
+        if scene is None or item.scene() is not scene:
+            return None
+        return int(self.token)
 
     def delete_pressed(self) -> bool:
         """Del / Backspace in the vector mode.  True (the key is consumed) whenever a vector selection is displayed,
-        even if the controller refuses the delete: it must never fall through to the object delete."""
-        if self.token is None:
+        even if the controller refuses the delete: it must never fall through to the object delete.  A selection
+        that is not drawn in the current scene fires nothing."""
+        token = self._displayed_token()
+        if token is None:
             return False
-        self._view.sig_vector_delete.emit(int(self.token))
+        self._view.sig_vector_delete.emit(token)
         return True
 
     # ------------------------------------------------------------------ right-click menu
 
     def build_menu(self) -> QMenu:
-        """The menu for the selection displayed NOW; its actions keep this token."""
-        token = self.token
+        """The menu for the selection displayed NOW; its actions keep this token (Clear too: a stale menu's Clear
+        must not clear a newer selection)."""
+        token = self._displayed_token()
         menu = QMenu()
         delete = menu.addAction("刪除")
         delete.setEnabled(token is not None and self.supports_delete)
         delete.triggered.connect(lambda _checked=False, t=token: self._view.sig_vector_delete.emit(int(t)) if t is not None else None)
         clear = menu.addAction("取消選取")
         clear.setEnabled(token is not None)
-        clear.triggered.connect(lambda _checked=False: self._view.sig_vector_clear.emit())
+        clear.triggered.connect(lambda _checked=False, t=token: self._view.sig_vector_clear.emit(int(t)) if t is not None else None)
         return menu
 
     def show_menu(self, pos) -> None:

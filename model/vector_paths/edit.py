@@ -67,13 +67,19 @@ def plan_delete(
     *,
     cancel: Callable[[], bool] | None = None,
 ) -> VectorPlan:
-    if cancel is not None and cancel():
-        raise VectorScanCancelled()
     paths = index.paths
+    # D18/D32: validate and freeze the mask BEFORE the first callback; afterwards only the private read-only copy is
+    # read (ranges and digest), so a callback that mutates the caller's array cannot change what is deleted.
+    if not isinstance(mask, np.ndarray):
+        raise TypeError("the selection mask must be a numpy array")
     if mask.dtype != np.bool_:
-        raise ValueError("the selection mask must be boolean")  # one reading of the mask for the ranges and the digest
+        raise ValueError("the selection mask must be boolean")
     if mask.shape != (len(paths),):
         raise ValueError("mask length does not match the index")
+    mask = mask.copy()
+    mask.flags.writeable = False
+    if cancel is not None and cancel():
+        raise VectorScanCancelled()
     if len(streams) != len(index.streams):
         raise ValueError("stream count differs from the index")
     source_digests = tuple(hashlib.sha256(s).digest() for s in streams)

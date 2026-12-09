@@ -598,3 +598,95 @@ def test_the_byte_regex_reference_counter_is_gone():
     commit_src = (model_dir / "vector_paths" / "commit.py").read_text(encoding="utf-8")
     assert '"/ObjStm" in' not in commit_src  # no byte search of a snapshot gates the write either
     assert "serialize_document_bytes" not in commit_src  # the post-copy check reads the graph, not a re-serialisation
+
+
+# --------------------------------------------------------------------------- (f) D33: shortcuts skip the walk, never replace it
+
+
+def _native_edges(doc: fitz.Document) -> dict[int, tuple[int, ...]]:
+    """The full D16 walk: MuPDF's parsed edges of every live slot that loads, and of the trailer."""
+    native = cs._Native(doc)
+    out: dict[int, tuple[int, ...]] = {}
+    for x in range(1, doc.xref_length()):
+        if native.slot_kind(x) in cs._LIVE_SLOTS:
+            try:
+                out[x] = native.edges(x)
+            except Exception:  # noqa: BLE001 - a load error has no edges in the table either
+                pass
+    out[cs.TRAILER_KEY] = native.edges(cs.TRAILER_KEY)
+    return out
+
+
+def _hostile() -> fitz.Document:
+    """Real references beside look-alikes: inside a string, names ending in R, an escaped-space name, a gen that is
+    not 0, nested arrays and dictionaries, a hex string."""
+    doc = _base(2)
+    s = doc[0].get_contents()[0]
+    x = doc.get_new_xref()
+    doc.update_object(
+        x,
+        f"<< /A ({s} 0 R) /B <414243> /C /R /D [[{s} 0 R] << /E {s} 0 R >>] /F#20R 1 /G [1 0 R 2 0 R] /H {s} 5 R >>",
+    )
+    y = doc.get_new_xref()
+    doc.update_object(y, "<< /OnlyLookalikes (9 0 R) /R /R >>")
+    return doc
+
+
+@pytest.mark.parametrize("build", [*SHARING_BUILDERS, _hostile], ids=[*SHARING_IDS, "hostile"])
+@pytest.mark.parametrize("storage", ["plain", "objstm"])
+def test_the_graph_pass_edges_equal_the_full_native_walk(build, storage):
+    doc = build()
+    data = doc.tobytes(garbage=0) if storage == "plain" else _objstm_bytes(doc)
+    doc = fitz.open("pdf", data)
+    assert cs.digest_table(doc, graph=True).edges == _native_edges(doc)
+
+
+def test_the_graph_pass_edges_equal_the_full_native_walk_on_a_cad_sample():
+    path = REPO_ROOT / "test_files" / "hvac-dwg.pdf"
+    if not path.exists():
+        pytest.skip("hvac-dwg.pdf sample not present")
+    doc = fitz.open(path)
+    assert cs.digest_table(doc, graph=True).edges == _native_edges(doc)
+
+
+def test_a_reused_pass_walks_only_changed_objects_and_matches_the_full_walk(monkeypatch):
+    doc = fitz.open("pdf", _shared_direct().tobytes(garbage=0))
+    t0 = cs.digest_table(doc, graph=True)
+    s, other = doc[0].get_contents()[0], doc[1].xref
+    doc.xref_set_key(other, "Foo", f"{s} 0 R")  # one object gains a reference
+    expected = _native_edges(doc)
+    walked: list[int] = []
+    real = cs._Native.edges
+
+    def spy(self, xref):
+        walked.append(xref)
+        return real(self, xref)
+
+    monkeypatch.setattr(cs._Native, "edges", spy)
+    t1 = cs.digest_table(doc, graph=True, reuse=t0)
+    assert t1.edges == expected
+    assert other in walked and set(walked) <= {other, cs.TRAILER_KEY}
+
+
+def test_reuse_is_keyed_on_the_printed_object_not_on_its_digest():
+    """The digest drops /Length, so a stream whose /Length goes from a reference to a number keeps its digest; its
+    edges must still be re-read."""
+    doc = _base(1)
+    s = doc[0].get_contents()[0]
+    n = doc.get_new_xref()
+    doc.update_object(n, str(len(BODY)))
+    doc.xref_set_key(s, "Length", f"{n} 0 R")
+    t0 = cs.digest_table(doc, graph=True)
+    assert n in t0.edges[s]
+    doc.xref_set_key(s, "Length", str(len(BODY)))
+    t1 = cs.digest_table(doc, graph=True, reuse=t0)
+    assert t1.entries[s] == t0.entries[s]  # the trap: same digest
+    assert n not in t1.edges[s] and t1.edges == _native_edges(doc)
+
+
+def test_without_parsed_objects_the_graph_pass_still_refuses(monkeypatch):
+    """No low-level bindings: the shortcuts must not turn the refusal into an empty graph."""
+    monkeypatch.setattr(cs._Native, "__init__", lambda self, doc: setattr(self, "pdf", None) or None)
+    doc = _base(1)
+    with pytest.raises(RuntimeError):
+        cs.digest_table(doc, graph=True)

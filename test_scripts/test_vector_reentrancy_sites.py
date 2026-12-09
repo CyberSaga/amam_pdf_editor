@@ -52,6 +52,10 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/page_render_coordinator.py", "PageRenderCoordinator._consume_process_reply"),
     ("controller/scan_verifier.py", "ScanVerifier.request"),
     ("controller/worker_registry.py", "WorkerRegistry._connect_reaper._Reaper.sweep"),
+    # D34 (6a): clears the same-turn settle flag after a pumped history step; writes nothing
+    ("controller/pdf_controller.py", "PDFController._end_history_step"),
+    # D34 (6a, I-19): removes the Undo/Redo key filter from the application 1 s after a step; writes nothing
+    ("controller/history_key_filter.py", "HistoryKeyFilter.note_step_end"),
     ("main.py", "_ForwardedPaths.bind"),
     ("main.py", "run.finish_owned_shutdown"),
     }

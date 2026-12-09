@@ -57,11 +57,11 @@ def test_the_product_delete_passes_every_oracle(tmp_path, label, scene, op):
     editable = (index.paths["flags"].astype(int) & 1) != 0
     if not (mask & editable).any():
         pytest.skip("nothing editable in this selection")
-    model.__dict__["_vector_selection"] = (page_num, 1, mask, index, model.handle_generation)
-    inputs = model.vector_plan_inputs(1)
+    token = model._set_vector_selection(page_num, mask, index)  # B7 drafts 5: the session owns the selection state
+    inputs = model.vector_plan_inputs(token)
     assert inputs is not None
     plan = plan_delete(*inputs)
-    result = model.commit_vector_plan(plan, 1)
+    result = model.commit_vector_plan(plan, token)
     assert result is not None, model.last_object_op_refusal
     after = bytes(model.serialize_document_bytes(model.doc))
     expected_data, facts = vfb.expected(scene, op)

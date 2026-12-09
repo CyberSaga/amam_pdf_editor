@@ -643,10 +643,11 @@ class PDFView(QMainWindow):
     sig_delete_object = Signal(object)  # DeleteObjectRequest
     sig_rotate_object = Signal(object)  # RotateObjectRequest
     sig_resize_object = Signal(object)  # ResizeObjectRequest
-    # internal vector delete (card B7): page_num, x, y (visual page coordinates), tolerance, combine ("replace" | "toggle")
-    sig_vector_select = Signal(int, float, float, float, str)
+    # internal vector delete (card B7): page_num, x, y (visual page coordinates), tolerance, combine ("replace" | "toggle"),
+    # and the token DRAWN in the current scene when the click was made (0 = none; B7 drafts 5, D32)
+    sig_vector_select = Signal(int, float, float, float, str, int)
     sig_vector_delete = Signal(int)  # the token of the selection that was displayed when the intent was made
-    sig_vector_clear = Signal()
+    sig_vector_clear = Signal(int)  # the displayed token the Clear was made on; 0 = unconditional (mode switch)
     sig_jump_to_result = Signal(int, object)
     sig_search = Signal(str)
     sig_start_ocr = Signal(object)  # OcrRequest
@@ -2947,7 +2948,7 @@ class PDFView(QMainWindow):
             self._clear_text_selection()
         if self.current_mode == "vector" and mode != "vector":
             self._ensure_vector_selection_manager().clear()
-            self.sig_vector_clear.emit()
+            self.sig_vector_clear.emit(0)
         if self.current_mode != mode:
             # Object selection (frame, rotate handle, resize handles) is
             # mode-specific; carrying it across a mode switch leaves orphan

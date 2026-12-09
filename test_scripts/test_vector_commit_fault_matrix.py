@@ -97,13 +97,13 @@ def _commit(model: PDFModel, counter: _Counter, mp: pytest.MonkeyPatch):
     plan = plan_delete(*inputs)
     gc.collect()
     gc.disable()  # finalisers (Document.close, _reset_page_refs) would move the call numbers between runs
-    real_publish = model._publish_vector_draft
+    real_publish = model._publish_candidate
 
     def publish(*a, **k):  # B7 drafts 3: calls counted after this point run after the one publish swap
         counter.swap_at = counter.n
         return real_publish(*a, **k)
 
-    mp.setattr(model, "_publish_vector_draft", publish)
+    mp.setattr(model, "_publish_candidate", publish)
     counter.install(mp)
     try:
         return model.commit_vector_plan(plan, info.token)

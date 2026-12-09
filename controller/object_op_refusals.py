@@ -33,7 +33,22 @@ REASON_SENTENCES: dict[ObjectOpRefusal, str] = {
     ObjectOpRefusal.VECTOR_SELECTION_STALE: "選取的內容已經過時，請重新選取後再試。",
     ObjectOpRefusal.VECTOR_NOTHING_EDITABLE: "選取的線條都無法編輯。",
     ObjectOpRefusal.VECTOR_COMMIT_REJECTED: "編輯已取消：文件的其他部分發生了預期外的變更",
+    # B7 drafts 6a, U-6a-1 (OA-20261208-01 = A): Claude's draft sentences, shown to the owner in the acceptance
+    # contract before the flag goes on.  Undo wording here; ``history_refusal_sentence`` gives the redo wording.
+    ObjectOpRefusal.VECTOR_HISTORY_MISMATCH: "無法復原這一步：保存的復原資料檢查不一致，文件沒有變更。",
+    ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE: "無法復原這一步：保存的復原資料無法開啟，文件沒有變更。",
+    ObjectOpRefusal.VECTOR_HISTORY_STALE: "文件剛有變動，這一步沒有執行，請再按一次。",
+    ObjectOpRefusal.VECTOR_HISTORY_MEMORY: "記憶體不足，這一步沒有執行，文件沒有變更。",
 }
+
+
+def history_refusal_sentence(reason: ObjectOpRefusal, direction: str) -> str:
+    """The sentence for a refused verified Undo (``direction="undo"``) or Redo (B7 drafts 6a): the redo wording of
+    the mismatch / unreadable sentences says 重做 where the undo wording says 復原 (design 7.1)."""
+    sentence = REASON_SENTENCES.get(reason, REASON_SENTENCES[ObjectOpRefusal.OPERATION_FAILED])
+    if direction == "redo" and reason in (ObjectOpRefusal.VECTOR_HISTORY_MISMATCH, ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE):
+        sentence = sentence.replace("復原", "重做")
+    return sentence
 
 _VERBS: dict[str, str] = {
     "move": "移動",

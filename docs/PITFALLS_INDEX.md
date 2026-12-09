@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 247 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 250 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -252,3 +252,6 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 2108 | A render-process source keyed by the render revision serves a newer revision under the older key (B7 drafts 4a, D17) |  |
 | 2115 | A reply dropped because only its source went stale stalls the render batch and the thumbnail pass (B7 drafts 4a, D29) |  |
 | 2122 | A retry of the window release could not repair an earlier registry pop (B7 drafts 4b, D30) |  |
+| 2129 | A scene rebuild drops the vector highlight while the model selection stays live (B7 drafts 5, D32) |  |
+| 2136 | Undo of a vector delete published bytes nobody checked, and a raise mid-restore split document and history (B7 drafts 6a, D34) |  |
+| 2143 | Undo/Redo keys deferred during a pumped step replay after it, and a 0 ms timer does not stop them (B7 drafts 6a, D34) |  |

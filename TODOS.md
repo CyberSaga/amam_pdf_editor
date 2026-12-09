@@ -449,6 +449,15 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   overlay print input have widgets with no `/P` (the live document is no longer affected). Pinned as absent in
   `test_live_handle_isolation.py::_assert_grafted_widget`; restoring it (set each grafted annotation's `/P` to its
   new page) changes exported file content, so it waits for the owner.
+- [ ] **Pages grafted from a password-protected PDF may reach the temp dir unencrypted (found 2026-12-09 by the
+  Carbon review of the 6b design; plausible from the code, NOT reproduced).** `insert_pages_from_file` / merge accept
+  an encrypted source with its password (`_guard_foreign_doc`) and set no mark on the session (the secure latch is
+  not set there), so the next ordinary snapshot of that plain document goes through the model temp dir
+  (`serialize_doc`'s default file sink) with the grafted pages decrypted, against the owner rule (11-28) that
+  encrypted content never reaches disk unencrypted. Proposed fix (6b design 2.4): a session taint
+  `holds_encrypted_content` set by every graft that needed a password, and every snapshot of a tainted session
+  `in_memory=True`. First a red test: graft from an AES-256 fixture, take a snapshot, scan the temp dir for a
+  plaintext canary.
 - [x] **Readers still rewrite the live trailer `/ID` (B7 drafts 1b, found by review r1 of 1a, 2026-12-01).** Measured:
   `compose_merged_document` with a "current" source (`_capture_doc_snapshot`, plain), `build_pdf_audit_report` (plain +
   AES), `capture_optimize_source` and `save_optimized_copy` (AES) change the second `/ID` string of the live handle
@@ -478,7 +487,7 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
 - [x] **B7 drafts 3 (D23-D26): vector commits write a private RAM draft published by one swap (2026-12-03, flag off, WSL PyMuPDF 1.27.1).**
   `commit_delete` writes on `open_isolated_copy_with_bytes`, restores indirect `/Length` and trailer keys on the draft,
   checks every untouched object against the published handle, prepares history privately, then
-  `PDFModel._publish_vector_draft` swaps; history carries its session owner (`HistoryOwnerMismatch`); vector index cache
+  `PDFModel._publish_vector_draft` (renamed `_publish_candidate` in 6a) swaps; history carries its session owner (`HistoryOwnerMismatch`); vector index cache
   per session under one budget. `test_vector_owner_draft.py`.
 - [x] **B7 drafts 4a (D17, D27, D28): readers read one published revision (2026-12-05, flag off, WSL PyMuPDF 1.27.1).**
   `PDFModel.published_revision()` / `capture_published_snapshot()`; worker snapshot cache, render-process `DocSource`
@@ -493,11 +502,12 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
 - [ ] **U (owner): search results after a publish (B7 drafts 4a, 2026-12-05).** A search started before a vector
   delete keeps its hits listed after the swap (as on HEAD); `SearchCoordinator.search_revision` records the revision
   the hits came from, but nothing drops or reruns them. Dropping or rerunning is a visible change: owner call.
-- [ ] **Residuals of B7 drafts 3 (2026-12-03).** (a) Undo/redo snapshot bytes of a vector delete carry direct
-  `/Length` (the full writer normalises them; trailer keys are kept) - undo fidelity is step 6a. (b) After a vector
-  delete the session's handle is opened from bytes (stream-backed); save goes through the secure latch to a full
-  rewrite, as on HEAD. (c) The controller does not verify the document after undo/redo of a vector delete
-  (`verify_vector_digest` exists; wiring belongs to 6a).
+- [ ] **Residuals of B7 drafts 3 (2026-12-03).** (a) CLOSED 2026-12-08 by step 6a (D34): undo/redo of a vector
+  delete put the indirect `/Length` references and the trailer back on a private candidate (the delete's sidecar)
+  before publication. (b) After a vector delete the session's handle is opened from bytes (stream-backed); save goes
+  through the secure latch to a full rewrite, as on HEAD. (c) CLOSED 2026-12-08 by step 6a (D34): the candidate is
+  verified against the stored packed digest table and the sidecar BEFORE it is published; a mismatch refuses with a
+  toast and keeps the step (OA-20261208-01 = A), no latch.
 - [x] **B7 drafts 2 (D16): in-place vector stream writes admitted on the parsed object graph only. Written 2026-12-02, committed 2026-12-03, flag off; tested under WSL with PyMuPDF 1.27.1 because Smart App Control blocks the venv's `_mupdf.pyd` since 12-02 23:26; the 2 child-process test files and the clean suite are owed on Windows (plans/b7-drafts.md).**
   `commit_state.reference_counts` (byte regex over the `garbage=0` snapshot) and the dead `b"/ObjStm" in before` guard
   are removed; `digest_table(..., graph=True)` + `sole_page_streams` admit, `other_pages_reach` verifies after the write;
@@ -507,8 +517,9 @@ Fixed: page snapshots are page-object-graph snapshots restored in place by xref 
   S2: the T0/T1 `repaired`, T1 load-error and copy-referrer branches are pinned (each killed by a mutant); U1: one
   `is_repaired` check from before the undo snapshot to the end of T1. Class check: the admit-everything outcome test
   over 7 sharing builders x plain/objstm.
-- [ ] **U (owner-visible cost): the D16 graph pass adds up to +22 % to the pre-delete digest (B7 drafts 2, measured
-  2026-12-03).** `digest_table(graph=True)` vs plain, min of 2: 5.6 s -> 6.9 s on the 21,648-object slow sample, and it
+- [x] **U (owner-visible cost): the D16 graph pass adds up to +22 % to the pre-delete digest (B7 drafts 2, measured
+  2026-12-03).** Owner 12-08: keep the check (OA-20261203-01 = A); cut by D33 (no-reference skip + T1 reuse, MuPDF stays
+  the edge source): per delete ~3 s -> 0.52 s on the slow sample, hvac-dwg ~0.5 -> 0.26 s. `digest_table(graph=True)` vs plain, min of 2: 5.6 s -> 6.9 s on the 21,648-object slow sample, and it
   runs twice per commit (T0, T1), so about +2.5 s per vector delete there; per delete (two passes) +0.12-0.43 s on the
   other samples (hvac-dwg 1608 -> 1825 ms per pass, 20260129 1530 -> 1716, test-large-file 1818 -> 1880).
   Owner call whether this needs work (for example one graph pass reused for T1's unchanged objects) before the flag.

@@ -520,6 +520,26 @@ def _next_handle_generation() -> int:
     return next(_HANDLE_GENERATIONS)
 
 
+_VECTOR_SELECTION_TOKENS = itertools.count(1)  # process-wide: a token of one tab never equals another tab's
+
+
+@dataclass(frozen=True, eq=False)  # identity equality: the mask is an array (no elementwise __eq__/__hash__)
+class VectorSelectionState:
+    """One vector selection (B7 drafts 5, D18/D32), owned by its session and never changed in place: a new click,
+    Clear or publication replaces or drops it.  Live only while ``published_revision()`` still equals
+    ``(session_id, handle_generation, content_revision)`` and ``index`` is still the installed index of ``page_num``.
+    ``mask`` is a private read-only bool array."""
+
+    session_id: str | None
+    handle_generation: int
+    content_revision: tuple[int, int]
+    page_num: int
+    token: int
+    index: Any
+    mask: Any
+    skipped: int = 0
+
+
 @dataclass
 class DocumentSession:
     session_id: str
@@ -631,6 +651,8 @@ class DocumentSession:
     # Scanned vector indexes of this session's pages: {page_num: (handle_generation, content_revision, index)}
     # (``PDFModel.install_vector_index``; B7 drafts 3: one cache per session, one byte budget for the model).
     vector_indexes: dict[int, tuple[int, tuple[int, int], Any]] = field(default_factory=dict)
+    # The vector selection of this session (B7 drafts 5, D18/D32): one immutable ``VectorSelectionState`` or None.
+    vector_selection: VectorSelectionState | None = None
 
     def __post_init__(self) -> None:
         # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
@@ -1495,6 +1517,7 @@ class PDFModel:
         session = self._active_session()
         manager = session.command_manager if session else self._legacy_command_manager
         manager.write_gate = self.write_gate
+        manager.history_executor = self._step_verified_history  # B7 drafts 6a: the verified vector undo/redo
         if session is not None:
             manager.owner_id = session.session_id
             manager.active_owner = self.get_active_session_id
@@ -4439,15 +4462,13 @@ class PDFModel:
     # ----- vector path selection (card B5) and delete commit (card B6) --------------------------------
     def vector_plan_inputs(self, token: int) -> tuple[Any, Any, tuple[bytes, ...]] | None:
         """(index, mask, decoded streams) for planning a delete of the selection ``token``; ``None`` when stale."""
-        state = self.__dict__.get("_vector_selection")
-        if state is None or state[1] != token or state[4] != self.handle_generation or not self.doc:
+        state = self._live_vector_selection()
+        if state is None or state.token != token:
             return None
-        if self.vector_index(state[0]) is not state[3]:
-            return None
-        streams, _frame = self.vector_page_source(state[0])
-        mask = state[2].copy()  # never the live array: a planner cannot change what the user selected
+        streams, _frame = self.vector_page_source(state.page_num)
+        mask = state.mask.copy()  # never the live array: a planner cannot change what the user selected
         mask.flags.writeable = False
-        return state[3], mask, streams
+        return state.index, mask, streams
 
     def commit_vector_plan(
         self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None,
@@ -4489,17 +4510,33 @@ class PDFModel:
                 command.append(result.command)
         return command[0] if command else None
 
-    def _publish_vector_draft(self, prepared: Any, lease: Any) -> None:
-        """The one publish swap of a vector draft (``model.vector_paths.commit.PreparedDraft``).
+    def _step_verified_history(
+        self, manager: Any, cmd: Any, direction: str, on_yield: Callable[[int, int], None] | None = None,
+        on_published: Callable[[Any], None] | None = None,
+    ) -> None:
+        """``CommandManager.history_executor`` of this model (B7 drafts 6a): the verified Undo/Redo of a vector
+        delete (``model.vector_paths.history``)."""
+        from model.vector_paths.history import step_verified_history
+
+        step_verified_history(self, manager, cmd, direction, on_yield, on_published)
+
+    def _publish_candidate(self, prepared: Any, lease: Any) -> None:
+        """The one publish swap of a private candidate: a vector draft (``commit.PreparedDraft``, delete) or a
+        verified history step (``history.PreparedHistoryStep``, Undo/Redo, B7 drafts 6a).
 
         Admission first, with nothing assigned: the lease is live, the active session and handle are the ones the
-        draft was made from, the content revision and the history did not move, the selection is still the one the
-        plan was made for (raises ``VectorDraftStale``).  Then only plain assignments (handle, generation, history
-        stacks, edit count, index cache), so the swap cannot stop half-way.  Afterwards, outside the swap, the
-        replaced handle is closed and the per-handle stores retired; a failure there is logged (the successor is
-        complete and published)."""
+        candidate was made from, the content revision and the history did not move, and for a draft the selection is
+        still the one the plan was made for (raises ``VectorDraftStale`` / ``HistoryStepStale``; a
+        ``HistoryOwnerMismatch`` propagates as itself).  Then only plain assignments (handle, generation, history
+        stacks, bookkeeping, index cache), so the swap cannot stop half-way; it bypasses the ``doc`` setter, whose
+        retire calls run before its assignment.  Afterwards every duty is guarded and logged, never raised (I-14):
+        the successor is complete and published."""
+        from model.edit_commands import HistoryOwnerMismatch, HistoryStepStale
         from model.vector_paths.commit import VectorDraftStale
+        from model.vector_paths.history import PreparedHistoryStep
 
+        step = isinstance(prepared, PreparedHistoryStep)
+        stale: type[Exception] = HistoryStepStale if step else VectorDraftStale
         session = self._active_session()
         if (
             not self.write_gate.holds(lease)
@@ -4508,59 +4545,105 @@ class PDFModel:
             or self.handle_generation != prepared.generation
             or self.content_revision != prepared.revision
         ):
-            raise VectorDraftStale("the published document changed while the draft was prepared")
-        if self.vector_selection_page(prepared.token) != prepared.page_num:
-            raise VectorDraftStale("the selection changed while the draft was prepared")
+            raise stale("the published document changed while the candidate was prepared")
+        if not step and self.vector_selection_page(prepared.token) != prepared.page_num:
+            raise stale("the selection changed while the draft was prepared")
         history = self.command_manager
         if prepared.history is not None:
             try:
                 history.check_prepared(prepared.history)
+            except HistoryOwnerMismatch:
+                raise
             except RuntimeError as exc:
-                raise VectorDraftStale(str(exc)) from exc
+                raise stale(str(exc)) from exc
         generation = _next_handle_generation()
         edit_revision = next_revision()
         history_revision = prepared.history.revision if prepared.history is not None else history.revision
-        entry = (generation, (edit_revision, history_revision), prepared.index)
+        if step:
+            indexes: dict[int, Any] = {}  # I-11: the handle changed; the scan re-derives an index on the next click
+            epoch = prepared.xref_epoch if prepared.xref_epoch is not None else _next_xref_epoch()
+        else:
+            indexes = {prepared.page_num: (generation, (edit_revision, history_revision), prepared.index)}
+        book = prepared.book if step else None
         # ---- the swap: plain assignments only
         if session is not None:
             session.doc = prepared.draft
             session.handle_generation = generation
             session.tiered_commit_engine = None
             session.persisted_xref_length = None
-            session.edit_count = session.edit_count + 1
+            if step:
+                session.xref_epoch = epoch  # undo/redo never change edit_count (I-13) or the secure latch (I-12)
+            else:
+                session.edit_count = session.edit_count + 1
+                session.secure_save_required = True
             session.edit_revision = edit_revision
-            session.secure_save_required = True
-            session.vector_indexes = {prepared.page_num: entry}
+            session.vector_indexes = indexes
+            if book is not None:
+                session.pending_edits = book[0]
+                session.fidelity_protected_pages.clear()
+                session.fidelity_protected_pages.update(book[1])
         else:
             self._legacy_doc = prepared.draft
             self._legacy_handle_generation = generation
             self._legacy_tiered_commit_engine = None
             self._legacy_persisted_xref_length = None
-            self._legacy_edit_count = self._legacy_edit_count + 1
+            if step:
+                self._legacy_xref_epoch = epoch
+            else:
+                self._legacy_edit_count = self._legacy_edit_count + 1
+                self._legacy_secure_save_required = True
             self._legacy_edit_revision = edit_revision
-            self._legacy_secure_save_required = True
-            self.__dict__["_legacy_vector_indexes"] = {prepared.page_num: entry}
+            self.__dict__["_legacy_vector_indexes"] = indexes
+            if book is not None:
+                self._legacy_pending_edits = book[0]
+                self._legacy_fidelity_protected_pages.clear()
+                self._legacy_fidelity_protected_pages.update(book[1])
         if prepared.history is not None:
             history.install_prepared(prepared.history)
-        self.__dict__["_vector_selection"] = None
+        if session is not None:
+            session.vector_selection = None  # D32: a publication clears that session's selection
+        else:
+            self.__dict__["_legacy_vector_selection_state"] = None
         lease.published = True
-        # ---- after the swap: retire what read the replaced handle
-        try:
-            self.block_manager.mark_page_stale(prepared.page_num - 1)
-            resolver = getattr(self, "_source_run_resolver", None)
-            if resolver is not None and hasattr(resolver, "invalidate"):
-                resolver.invalidate(prepared.page_num - 1)
-            self._retire_replaced_handle(prepared.source, prepared.draft)
-            self._retire_dead_handle_results()
-            self._trim_vector_cache()
-        except Exception:  # noqa: BLE001 - published and complete; a stale cache entry is keyed off by generation
-            logger.exception("vector revision published; retiring the replaced handle's caches failed")
+        # ---- after the swap: every duty guarded, never raised (I-14)
+        pages = [p - 1 for p in prepared.affected_pages] if step else [prepared.page_num - 1]
+        duties: list[tuple[str, Callable[[], Any]]] = [
+            ("retire the replaced handle", lambda: self._retire_replaced_handle(prepared.source, prepared.draft)),
+            ("invalidate the source-run resolver", lambda: self._invalidate_source_runs(pages)),
+        ]
+        if step:
+            duties += [
+                ("restore the tools' page state", lambda: self._restore_tool_page_state(prepared.page_state)),
+                ("refresh the structural indexes", lambda: self.refresh_structural_indexes(prepared.affected_pages)),
+                ("note the pass time", lambda: setattr(self, "vector_last_pass_ms", prepared.elapsed_ms)),
+            ]
+        else:
+            duties.append(("mark the page stale", lambda: self.block_manager.mark_page_stale(prepared.page_num - 1)))
         replaced: fitz.Document = prepared.source
-        try:
-            replaced.close()
-            self._sweep_retired_live_copies(collect=True)
-        except Exception:  # noqa: BLE001
-            logger.exception("vector revision published; closing the replaced handle failed")
+        duties += [
+            ("retire per-handle results", self._retire_dead_handle_results),
+            ("close the replaced handle", replaced.close),
+            ("sweep retired live copies", lambda: self._sweep_retired_live_copies(collect=True)),
+            ("trim the vector cache", self._trim_vector_cache),
+        ]
+        for name, duty in duties:
+            try:
+                duty()
+            except Exception:  # noqa: BLE001 - published and complete; a stale cache entry is keyed off by generation
+                logger.exception("vector revision published; %s failed", name)
+
+    def _invalidate_source_runs(self, pages: list[int]) -> None:
+        resolver = getattr(self, "_source_run_resolver", None)
+        if resolver is not None and hasattr(resolver, "invalidate"):
+            for page_idx in pages:
+                resolver.invalidate(page_idx)
+
+    def _restore_tool_page_state(self, page_state: dict | None) -> None:
+        """The tools' page identity of a restored snapshot, ALWAYS restored (as ``_restore_doc_from_snapshot`` does):
+        a capture mutates tool state, so a "only when it differs" shortcut would skip the materialisation (6a 2.3)."""
+        session_id = self.get_active_session_id()
+        if isinstance(page_state, dict) and session_id:
+            self.tools.restore_page_state(session_id, page_state)
 
     @contextmanager
     def write_transaction(self, kind: str, *, on_published: Callable[[], None] | None = None) -> Iterator[Any]:
@@ -4752,7 +4835,9 @@ class PDFModel:
             raise
 
     def verify_vector_digest(self, table: Any) -> bool:
-        """A fresh whole-document pass equals ``table``; a mismatch latches vector editing off."""
+        """A fresh whole-document pass equals ``table`` (a ``DigestTable`` or a stored ``PackedTable``); a mismatch
+        latches vector editing off.  A check of the PUBLISHED document: Undo/Redo verify their candidate before
+        publication instead (B7 drafts 6a, ``model.vector_paths.history``)."""
         from model.vector_paths import commit_state
         from model.vector_paths.commit import LATCH_RESTORE_MISMATCH
 
@@ -4771,18 +4856,25 @@ class PDFModel:
     _VECTOR_CACHE_BYTES = 256 * 1024 * 1024
     vector_last_click_probe_count = 0  # distinct probe renders the last click made (bounded by the click deadline, D9)
 
-    def install_vector_index(self, page_num: int, index: Any) -> None:
+    def install_vector_index(self, page_num: int, index: Any, *, expected_revision: tuple | None = None) -> bool:
         """Keep the scanned index of ``page_num`` (1-based) for queries.  LRU by ``index.nbytes`` (256 MB).
         Valid only for the handle and content revision it was installed under (H3).  The cache is the active
-        session's (B7 drafts 3); the byte budget spans every session (``_trim_vector_cache``)."""
+        session's (B7 drafts 3); the byte budget spans every session (``_trim_vector_cache``).
+
+        ``expected_revision`` (B7 drafts 5): the ``published_revision()`` the scanned streams were read under; when it
+        is given and differs from the current one (an edit, swap or session switch landed during the scan) nothing is
+        installed and False is returned, so an old index is never stamped with the current revision."""
         from model.vector_paths import index as vector_queries
 
+        if expected_revision is not None and self.published_revision() != expected_revision:
+            return False
         cache = self._vector_index_cache()
         cache.pop(page_num, None)
         if hasattr(index, "paths"):
             vector_queries.warm(index)  # the first click pays no array build (50 ms gate)
         cache[page_num] = (self.handle_generation, self.content_revision, index)
         self._trim_vector_cache()
+        return True
 
     def _vector_index_cache(self) -> dict[int, tuple[int, tuple[int, int], Any]]:
         """The active session's vector index cache (the model's own dict without a session)."""
@@ -4825,23 +4917,72 @@ class PDFModel:
             return None
         return entry[2]
 
-    def _live_vector_selection(self) -> Any:
-        """The selection state when its index is still the installed one for this handle; else None."""
-        state = self.__dict__.get("_vector_selection")
-        if state is None or not self.doc or state[4] != self.handle_generation or self.vector_index(state[0]) is not state[3]:
+    def _stored_vector_selection(self) -> VectorSelectionState | None:
+        """The active session's selection as stored (live or not); the model's own slot without a session."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_selection
+        return self.__dict__.get("_legacy_vector_selection_state")
+
+    def _store_vector_selection(self, state: VectorSelectionState | None) -> None:
+        session = self._active_session()
+        if session is not None:
+            session.vector_selection = state
+        else:
+            self.__dict__["_legacy_vector_selection_state"] = state
+
+    def _set_vector_selection(self, page_num: int, mask: Any, index: Any, skipped: int = 0) -> int:
+        """Store a new selection of the active session under a fresh token (``vector_select``; tests that need an
+        exact mask).  The mask is copied and frozen; the state carries the current published revision."""
+        import numpy as np
+
+        frozen = np.array(mask, dtype=bool, copy=True)
+        frozen.flags.writeable = False
+        token = next(_VECTOR_SELECTION_TOKENS)
+        revision = self.published_revision()
+        session_id, generation, content = revision if revision is not None else (None, self.handle_generation, self.content_revision)
+        self._store_vector_selection(VectorSelectionState(
+            session_id, generation, content, int(page_num), token, index, frozen, int(skipped),
+        ))
+        return token
+
+    def _live_vector_selection(self) -> VectorSelectionState | None:
+        """The active session's selection while the published revision it was made on is still the published one
+        and its index is still the installed index of its page; else None."""
+        state = self._stored_vector_selection()
+        if state is None or not self.doc:
+            return None
+        if (state.session_id, state.handle_generation, state.content_revision) != self.published_revision():
+            return None
+        if self.vector_index(state.page_num) is not state.index:
             return None
         return state
+
+    def live_vector_selection_token(self) -> int | None:
+        state = self._live_vector_selection()
+        return state.token if state is not None else None
+
+    def clear_vector_selection(self, token: int | None = None) -> bool:
+        """Drop the active session's selection.  ``None``: unconditionally (True when one was stored).  A token:
+        only when it is the live selection's token (a stale Clear keeps the newer selection, False)."""
+        state = self._stored_vector_selection()
+        if token is not None:
+            live = self._live_vector_selection()
+            if live is None or live.token != token:
+                return False
+        self._store_vector_selection(None)
+        return state is not None
 
     def vector_selection_page(self, token: int) -> int | None:
         """The page of the live selection ``token``; None when that token is not the live selection any more."""
         state = self._live_vector_selection()
-        return int(state[0]) if state is not None and state[1] == token else None
+        return int(state.page_num) if state is not None and state.token == token else None
 
     def vector_selection_mask(self) -> Any:
         state = self._live_vector_selection()
         if state is None:
             return None
-        copy = state[2].copy()  # a view would leave the live array writable through .base
+        copy = state.mask.copy()  # never the stored array itself
         copy.flags.writeable = False
         return copy
 
@@ -4916,17 +5057,18 @@ class PDFModel:
             if reason is not None:  # timed out or unresolved: not a blank click, the live selection stays as it is
                 live = self._live_vector_selection()  # the token says whether it still is (0: an eviction killed it)
                 return VectorSelectionInfo(
-                    query.page_num, int(live[1]) if live is not None else 0, b"", 0, 0, None,
+                    query.page_num, int(live.token) if live is not None else 0, b"", 0, 0, None,
                     supports_move=False, supports_delete=False, no_pick_reason=reason,
                 )
             how = query.combine
-        state = self.__dict__.get("_vector_selection")
-        same_index = state is not None and state[0] == query.page_num and state[3] is index and state[4] == self.handle_generation
-        old = state[2] if same_index and state is not None and len(state[2]) == n else np.zeros(n, dtype=bool)  # never lent across indexes
+        state = self._live_vector_selection()  # only a live selection of this session, page and index combines
+        same_index = (
+            state is not None and state.page_num == query.page_num and state.index is index
+            and (query.base_token is None or state.token == query.base_token)  # only the selection the view shows (D32)
+        )
+        old = state.mask if same_index and state is not None and len(state.mask) == n else np.zeros(n, dtype=bool)  # never lent across indexes
         mask = vector_queries.combine(old, fresh, how)  # type: ignore[arg-type]
-        token = int(self.__dict__.get("_vector_token", 0)) + 1
-        self.__dict__["_vector_token"] = token
-        self.__dict__["_vector_selection"] = (query.page_num, token, mask, index, self.handle_generation, skipped)
+        token = self._set_vector_selection(query.page_num, mask, index, skipped)
         count, _, bbox = vector_queries.summary(index, mask)
         visual_bbox = None
         if bbox is not None:
@@ -4953,10 +5095,10 @@ class PDFModel:
         state = self._live_vector_selection()
         if state is None:
             return np.zeros((0, 4), dtype=np.float32)
-        index = state[3]
-        seg = vector_queries.selected_segments(index, state[2]).astype(np.float64)
+        index = state.index
+        seg = vector_queries.selected_segments(index, state.mask).astype(np.float64)
         assert self.doc is not None  # _live_vector_selection checked it
-        a, b, c, d, e, f = self._vector_visual_affine(self.doc[state[0] - 1])
+        a, b, c, d, e, f = self._vector_visual_affine(self.doc[state.page_num - 1])
         out = np.empty_like(seg)
         for k in (0, 2):
             out[:, k] = a * seg[:, k] + c * seg[:, k + 1] + e
@@ -4975,16 +5117,16 @@ class PDFModel:
         state = self._live_vector_selection()
         if state is None:
             return None
-        index = state[3]
-        mask = state[2]
+        index = state.index
+        mask = state.mask
         flags = index.paths["flags"].astype(np.int64)
         selected = mask & ((flags & int(PathFlag.EDITABLE)) != 0)
         count, _skipped, bbox = vector_queries.summary(index, mask)
-        skipped = int(state[5]) if len(state) > 5 else 0
+        skipped = int(state.skipped)
         blocked = (flags & (int(PathFlag.CLIPPED) | int(PathFlag.PAGE_ANCHORED))) != 0
         movable, fixed = selected & ~blocked, selected & blocked
         assert self.doc is not None  # _live_vector_selection checked it
-        page = self.doc[state[0] - 1]
+        page = self.doc[state.page_num - 1]
         a, b, c, d, e, f = self._vector_visual_affine(page)
 
         def geometry(rows: Any) -> Any:
@@ -5004,7 +5146,7 @@ class PDFModel:
             vr = unrotated_to_visual_rect(page, fitz.Rect(*bbox))
             visual_bbox = (vr.x0, vr.y0, vr.x1, vr.y1)
         return VectorSelectionPresentation(
-            state[0], state[1], count, int(np.count_nonzero(movable)), skipped, visual_bbox,
+            state.page_num, state.token, count, int(np.count_nonzero(movable)), skipped, visual_bbox,
             supports_move=bool(movable.any()), supports_delete=count > 0,
             movable_geometry=geometry(movable), fixed_geometry=geometry(fixed),
         )

@@ -10,11 +10,11 @@ Approved by the owner: not yet（草稿 11-30，12-01 送出）
 - **文字：** 頁面上可搜尋的文字、OCR 層不變。證據：文字抽取前後比對。
 - **註解、連結、表單欄位：** 全部保留。證據：前後清單。
 - **加密檔：** 加密 PDF 按 Delete 時拒絕，顯示「這一頁或這份文件目前無法用這種方式編輯向量線條。」（owner 11-28 範圍決定）；磁碟上不出現未加密副本。證據：測試與暫存目錄掃描。
-- **復原／重做：** Undo 回到刪除前，Redo 回到刪除後。證據：內容雜湊比對。
+- **復原／重做（6a）：** Undo 回到刪除前，Redo 回到刪除後，每一步都先在私有副本上檢查通過才換上。hvac-dwg 與 334k-xref 樣本各做兩輪「刪除→復原→重做→存檔→重開」，每一步雜湊與附檔（間接長度、trailer）檢查一致；記錄每一步時間、最長未讓出畫面的時間（上限 1 秒）、與 HEAD 復原相比的記憶體峰值，Windows 數據。實機按住 Ctrl+Z：334k-xref 樣本每完成一次檢查才復原一步，放開後不再補做；一般歷史按住照舊連續復原。/verify：另一頁有選取時刪除、Ctrl+Z、Ctrl+Y；注入損毀的測試版顯示拒絕訊息且文件不變。拒絕訊息（Claude 草稿，待 owner 看過）：「無法復原這一步：保存的復原資料檢查不一致，文件沒有變更。」（重做：「無法重做這一步：保存的重做資料檢查不一致，文件沒有變更。」）、「無法復原這一步：保存的復原資料無法開啟，文件沒有變更。」、「文件剛有變動，這一步沒有執行，請再按一次。」、「記憶體不足，這一步沒有執行，文件沒有變更。」。證據：內容雜湊比對、測試、量測紀錄與 /verify 截圖。
 - **縮放：** 選取後放大或縮小，選取框跟著重畫；Delete 刪的永遠是畫面上標示的那條，畫面上沒有選取框時 Delete 不刪任何東西。證據：測試與 /verify 截圖。
 - **太密的點選：** 一次點選的判定最多 0.2 秒（第一次點某一頁時準備該頁的時間另計）；超過時不選任何東西、保留原本的選取，並顯示「這裡線條太密，請放大後再點」（介面目前沒有框選）。證據：測試。
 - **無法判定的點選：** 點到裁切過的圓點（程式無法確定它是否看得見）時不選任何東西、保留原本的選取，並顯示「無法判定這裡點到哪條線，請換個位置點選」。證據：測試。
 - **點空白處：** 頁面上沒有墨跡的地方點不到東西。證據：測試。
 - **失敗：** 刪除被拒或中途失敗時檔案不變，並顯示看得懂的訊息。證據：故障注入測試。
 
-Verification review (writing slices, §3.4): done 12-01 for the click slice (plans/vector-delete-ui-verification-r1.md, 8 of 8 injected defects caught); the flag-on slice gets its own.
+Verification review (writing slices, §3.4): done 12-01 for the click slice (plans/vector-delete-ui-verification-r1.md, 8 of 8 injected defects caught); the flag-on slice gets its own. Carbon slice review (D21) covers 6a with steps 3-5 at the end. 6b row (added 12-08, measured in 6b): how many vector deletes fit in the 512 MiB undo budget on the 334k-xref sample.
