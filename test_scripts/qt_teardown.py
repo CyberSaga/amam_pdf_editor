@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import gc
 import time
+import warnings
 import weakref
 from typing import Any
 
@@ -77,17 +78,63 @@ def dispose_pdf_view(view: Any, controller: Any = None, model: Any = None) -> No
         model.close()
     try:
         view.close()
-        # Let queued zero-delay callbacks that were bound to the view (``QTimer.singleShot(0, self.method)``
-        # in ``PDFView.__init__`` and the like) run while the C++ view still exists: PySide gives a plain bound
-        # method no receiver context, so one delivered after the delete raises "Internal C++ object already
-        # deleted" (GATE15-3).  One ``processEvents()`` is not enough for a callback that a queued signal posts
-        # (a joined coordinator thread's ``finished``): pump for a short while (GATE16-1b).
+    except RuntimeError:  # already destroyed
+        flush_deferred_deletes()
+        return
+    destroy_closed_view(view)
+
+
+def destroy_closed_view(view: Any, *, thread_wait_ms: int = 5000) -> bool:
+    """Destroy a harness ``PDFView`` whose own teardown already ran (closed, or never shown).
+
+    ``close()`` only hides the window: the view, its timers and its children stay alive for the rest of the
+    process and every later ``processEvents`` services them, so a ``main.run`` harness that only closed its view
+    made each later test of its file slower than the one before (12-09 suite audit:
+    ``test_text_commit_finalize_policy.py`` went from 2 s to 50 s per test along the file).  Never calls
+    ``close()`` again: that would re-enter ``handle_app_close`` (a real prompt once the test's monkeypatch is
+    undone).
+
+    Queued zero-delay callbacks that were bound to the view (``QTimer.singleShot(0, self.method)`` in
+    ``PDFView.__init__`` and the like) run first, while the C++ view still exists: PySide gives a plain bound
+    method no receiver context, so one delivered after the delete raises "Internal C++ object already deleted"
+    (GATE15-3).  One ``processEvents()`` is not enough for a callback that a queued signal posts (a joined
+    coordinator thread's ``finished``): pump for a short while (GATE16-1b).  A view with a ``QThread`` child that
+    still runs after ``thread_wait_ms`` is only hidden, never deleted (``~QThread`` on a running thread aborts the
+    process).  Returns ``True`` once the view is gone."""
+    try:
         _settle_zero_delay_callbacks()
         view.hide()  # a vetoed close (see the module docstring) leaves the window visible
+        running = _running_child_threads(view, thread_wait_ms)
+        if running:
+            warnings.warn(
+                f"destroy_closed_view: QThread child(ren) {', '.join(running)} still running after {thread_wait_ms} ms; "
+                "the view is only hidden, not deleted (~QThread on a running thread aborts the process)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return False
         view.deleteLater()
     except RuntimeError:  # already destroyed
-        pass
+        return True
     flush_deferred_deletes()
+    return True
+
+
+def _running_child_threads(view: Any, wait_ms: int) -> list[str]:
+    """Pump until no ``QThread`` child of ``view`` runs, for at most ``wait_ms``; the names (object name, else
+    class) of those still running then, ``[]`` when none is."""
+    from PySide6.QtCore import QThread
+
+    app = QApplication.instance()
+    deadline = time.monotonic() + wait_ms / 1000.0
+    while True:
+        running = [thread for thread in view.findChildren(QThread) if thread.isRunning()]
+        if not running:
+            return []
+        if app is None or time.monotonic() >= deadline:
+            return [thread.objectName() or type(thread).__name__ for thread in running]
+        app.processEvents()
+        time.sleep(0.005)
 
 
 def _visible_gui_toplevels() -> list[Any]:

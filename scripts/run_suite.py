@@ -16,7 +16,8 @@ only an external kill ends such a process every time.
 
 Usage (from anywhere; paths derive from this file)::
 
-    python scripts/run_suite.py                       # whole suite, both lanes
+    python scripts/run_suite.py                       # whole suite, both lanes (see "needs_fixtures tier")
+    python scripts/run_suite.py --full                # ... with the needs_fixtures tests whatever the tier says
     python scripts/run_suite.py --files test_scripts/test_x.py --stall-seconds 120
     python scripts/run_suite.py -m "not local_only" --junit report.xml --cov
     python scripts/run_suite.py --lane pure -- -x     # args after -- go to pytest
@@ -24,7 +25,9 @@ Usage (from anywhere; paths derive from this file)::
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -39,7 +42,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Run as a script only scripts/ is on sys.path; the repo root makes `scripts.*` importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1485,6 +1488,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-rerun", action="store_true", help="do not rerun a hung/crashed job without its culprit")
     parser.add_argument("--durations", type=int, metavar="N", help="pass --durations=N to every child")
     parser.add_argument(
+        "--full",
+        action="store_true",
+        help=f"run the {FIXTURE_MARKER} tests whatever the tier rule says (a push to main needs a whole run with them)",
+    )
+    parser.add_argument(
         "--parallel-lanes",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1494,6 +1502,201 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     args.passthrough = passthrough
     return args
+
+
+# --------------------------------------------------------------------------- needs_fixtures tier
+
+# The fixture-PDF tests (marker needs_fixtures: gitignored test_files/, deselected on CI anyway) hold the slowest
+# Qt files (12-09 suite audit: test_text_commit_ui_real_corpus.py alone ~1,260 s).  A local run that names no -m
+# and no --files deselects them unless one of these holds, and prints which one decided:
+#   * --full;
+#   * a changed path -- this branch against its merge bases with origin/main and main, staged, unstaged or
+#     untracked -- is a test file that names the marker, a repository module such a file imports directly or
+#     through other repository modules (the fixture tests drive the real app: most product code), or the test
+#     configuration every test runs under (fixture_trigger_paths);
+#   * no whole run that included them passed in the last FIXTURE_MAX_AGE_HOURS (the daily run: the first run of
+#     a day takes them along, no scheduler needed).
+# A run without them records no suite stamp (stamp_lanes sees the composed -m), so the push gate still needs a
+# whole run that included them.
+FIXTURE_MARKER = "needs_fixtures"
+FIXTURE_MAX_AGE_HOURS = 24.0
+FIXTURE_RECORD = Path(".run_suite") / "fixture_tier.json"  # machine-local: .run_suite/ is gitignored
+
+
+def _module_paths(root: Path, dotted: str) -> list[str]:
+    """The repo file (posix, relative) of an absolute module name -- a module, else a package's __init__.py --
+    looked up from the repo root, then from test_scripts/ (its helpers import each other bare).  A name that
+    resolves to no file still counts where it would live (a module the change deleted or renamed away must
+    bring the fixture tests back too): both spellings under a repository package, or a bare test_scripts/
+    helper.  Unused guesses (third-party names, imported symbols) are harmless: no change ever lists them."""
+    parts = [part for part in dotted.split(".") if part]
+    if not parts:
+        return []
+    for base in (root, root / "test_scripts"):
+        target = base.joinpath(*parts)
+        for candidate in (target.with_suffix(".py"), target / "__init__.py"):
+            if candidate.is_file():
+                return [candidate.relative_to(root).as_posix()]
+    if (root / parts[0]).is_dir():
+        target = root.joinpath(*parts)
+        return [target.with_suffix(".py").relative_to(root).as_posix(), (target / "__init__.py").relative_to(root).as_posix()]
+    return [f"test_scripts/{parts[0]}.py"] if len(parts) == 1 else []
+
+
+# What every test runs under: a change to one of these brings the fixture tests back whatever imports what.
+_FIXTURE_CONFIG_GLOBS = (
+    "pyproject.toml",
+    "requirements*.txt",
+    "constraints*.txt",
+    "conftest.py",
+    "test_scripts/conftest.py",
+    "scripts/pytest_*.py",
+)
+
+
+def _imported_names(path: str, tree: ast.AST) -> list[str]:
+    """Absolute module names an import statement of the module at *path* (posix, relative) may name: relative
+    imports are resolved against its package, and "from pkg import sub" names a submodule when pkg/sub.py exists,
+    else a symbol of pkg itself (both are listed; _module_paths keeps what resolves)."""
+    package = PurePosixPath(path).parent.parts
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            parts = list(package[: len(package) - (node.level - 1)]) if node.level else []
+            module = ".".join([*parts, *([node.module] if node.module else [])])
+            if module:
+                names.append(module)
+                names.extend(f"{module}.{alias.name}" for alias in node.names)
+    return names
+
+
+def fixture_trigger_paths(root: Path | None = None) -> set[str]:
+    """Posix paths relative to the repo whose change brings the fixture tests back: every test file that names the
+    marker, every repository module those import (module level or inside a function), directly or through other
+    repository modules, the would-be path of an import that resolves to no file, and _FIXTURE_CONFIG_GLOBS."""
+    root = REPO_ROOT if root is None else root
+    queue = [
+        test_file.relative_to(root).as_posix()
+        for test_file in sorted((root / "test_scripts").glob("*.py"))
+        if FIXTURE_MARKER in test_file.read_text(encoding="utf-8-sig", errors="replace")
+    ]
+    triggers: set[str] = set()
+    while queue:
+        path = queue.pop()
+        if path in triggers:
+            continue
+        triggers.add(path)
+        source_file = root / path
+        if not source_file.is_file():
+            continue  # deleted or renamed away: the path itself is the trigger
+        try:  # utf-8-sig: several modules start with a BOM, which ast.parse rejects
+            tree = ast.parse(source_file.read_text(encoding="utf-8-sig", errors="replace"), filename=str(source_file))
+        except SyntaxError:
+            continue
+        for dotted in _imported_names(path, tree):
+            queue.extend(found for found in _module_paths(root, dotted) if found not in triggers)
+    for pattern in _FIXTURE_CONFIG_GLOBS:
+        triggers.update(match.relative_to(root).as_posix() for match in root.glob(pattern) if match.is_file())
+    return triggers
+
+
+def _git_z(root: Path, *args: str) -> list[str] | None:
+    """The NUL-separated entries a git command prints (*args* carry -z), or None when git fails."""
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=str(root), capture_output=True, encoding="utf-8", errors="replace", check=False
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return [entry for entry in result.stdout.split("\0") if entry]
+
+
+def changed_paths(root: Path | None = None) -> list[str] | None:
+    """What this checkout changed: its commits since the merge base with origin/main and with main (so unpushed
+    commits on main count too), staged, unstaged and untracked-not-ignored paths.  Renames are listed as the
+    deletion plus the addition.  None when git cannot tell -- including a checkout with neither ref, whose own
+    commits could not be seen."""
+    root = REPO_ROOT if root is None else root
+    paths: set[str] = set()
+    bases: set[str] = set()
+    for ref in ("origin/main", "main"):
+        if _git_z(root, "rev-parse", "--verify", "--quiet", ref) is None:
+            continue
+        base = _git_z(root, "merge-base", "HEAD", ref)
+        if not base:
+            return None
+        bases.add(base[0].strip())
+    if not bases:
+        return None
+    for base in sorted(bases):
+        on_branch = _git_z(root, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+        if on_branch is None:
+            return None
+        paths.update(on_branch)
+    for args in (
+        ("diff", "--name-only", "--no-renames", "-z", "HEAD"),
+        ("ls-files", "-z", "--others", "--exclude-standard"),
+    ):
+        listed = _git_z(root, *args)
+        if listed is None:
+            return None
+        paths.update(listed)
+    return sorted(paths)
+
+
+def last_fixture_pass(root: Path | None = None) -> datetime | None:
+    root = REPO_ROOT if root is None else root
+    try:
+        when = datetime.fromisoformat(json.loads((root / FIXTURE_RECORD).read_text(encoding="utf-8"))["passed_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def record_fixture_pass(root: Path | None = None, when: datetime | None = None) -> None:
+    path = (REPO_ROOT if root is None else root) / FIXTURE_RECORD
+    stamp = (when or datetime.now(timezone.utc)).isoformat()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"passed_at": stamp}) + "\n", encoding="utf-8")
+    except OSError:
+        logger.warning("could not record the %s pass in %s", FIXTURE_MARKER, path, exc_info=True)
+
+
+def fixture_tier(
+    args: argparse.Namespace, *, root: Path | None = None, now: datetime | None = None
+) -> tuple[bool, str]:
+    """(run the needs_fixtures tests?, why) for this run -- the rule is above FIXTURE_MARKER."""
+    if args.marker_expr is not None or any(
+        arg == "-m" or (arg.startswith("-m") and not arg.startswith("--")) for arg in args.passthrough
+    ):
+        return True, "-m given: the expression decides"
+    if args.files:
+        return True, "--files given"
+    if args.full:
+        return True, "--full"
+    root = REPO_ROOT if root is None else root
+    changed = changed_paths(root)
+    if changed is None:
+        return True, "git could not list the changed paths (no main / origin/main ref, or git failed)"
+    triggers = fixture_trigger_paths(root)
+    hits = [path for path in changed if path in triggers]
+    if hits:
+        more = f" and {len(hits) - 1} more" if len(hits) > 1 else ""
+        return True, f"{hits[0]}{more} changed"
+    last = last_fixture_pass(root)
+    if last is None:
+        return True, "no whole run with them has passed here yet"
+    age_hours = ((now or datetime.now(timezone.utc)) - last).total_seconds() / 3600.0
+    if age_hours < 0:
+        return True, "the recorded pass is dated in the future (clock change?)"
+    if age_hours >= FIXTURE_MAX_AGE_HOURS:
+        return True, f"the last whole run with them passed {age_hours:.0f} h ago"
+    return False, f"the last whole run with them passed {age_hours:.1f} h ago and no trigger path changed"
 
 
 def stamp_lanes(args: argparse.Namespace) -> tuple[str, ...]:
@@ -1640,6 +1843,16 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print(f"run_suite: no such test file: {', '.join(str(p) for p in missing)}", flush=True)
         return 1
+    with_fixtures, fixture_why = fixture_tier(args)
+    if not with_fixtures:
+        args.marker_expr = f"not {FIXTURE_MARKER}"
+        print(
+            f"run_suite: {FIXTURE_MARKER} tests deselected ({fixture_why}); this run records no suite stamp "
+            "-- --full runs them too",
+            flush=True,
+        )
+    elif args.marker_expr is None and not args.files:
+        print(f"run_suite: {FIXTURE_MARKER} tests included ({fixture_why})", flush=True)
     jobs = build_jobs(files, args.lane, args.marker_expr, passthrough)
     if not jobs:
         print("run_suite: no jobs selected (check --lane / --files)", flush=True)
@@ -1668,6 +1881,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"run_suite: merged junit {_display_path(out_junit)}", flush=True)
     print(summary_line(summary), flush=True)
     _record_stamp(lanes, tree_before, why_not, rc, summary_line(summary))
+    if with_fixtures and lanes == suite_stamp.REQUIRED_LANES and rc == 0:
+        record_fixture_pass()  # a whole, unfiltered pass that included them: the daily rule restarts
     return rc
 
 

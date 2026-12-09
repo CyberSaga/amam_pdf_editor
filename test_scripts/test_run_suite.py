@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import time
 import types
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -3625,3 +3628,166 @@ def test_job_hard_kill_of_the_supervisor_ends_the_whole_tree(fake_script: Path, 
     finally:
         _end(driver)
         _reap(pidfile)
+
+
+# --------------------------------------------------------------------------- needs_fixtures tier (12-10)
+
+
+def _tier_repo(root: Path) -> Path:
+    """A fake repo: test_fx.py is marked and imports helper / model.a / (in a function) model.c; test_plain.py
+    imports model.b."""
+    (root / "model").mkdir()
+    for name in ("__init__", "a", "b", "c"):
+        (root / "model" / f"{name}.py").write_text("", encoding="utf-8")
+    tdir = root / "test_scripts"
+    tdir.mkdir()
+    (tdir / "helper.py").write_text("", encoding="utf-8")
+    (tdir / "test_fx.py").write_text(
+        "import pytest\nimport helper\nfrom model import a\n\npytestmark = pytest.mark.needs_fixtures\n\n\n"
+        "def test_x():\n    import model.c\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_plain.py").write_text("from model.b import thing\n", encoding="utf-8")
+    return root
+
+
+def test_fixture_trigger_paths_are_the_marked_tests_and_what_they_import(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    triggers = run_suite.fixture_trigger_paths(root)
+    assert {
+        "test_scripts/test_fx.py",
+        "test_scripts/helper.py",
+        "model/__init__.py",
+        "model/a.py",
+        "model/c.py",
+    } <= triggers
+    assert "model/b.py" not in triggers and "test_scripts/test_plain.py" not in triggers
+    (root / "model" / "c.py").unlink()  # deleted (or renamed away): still where the import points
+    assert "model/c.py" in run_suite.fixture_trigger_paths(root)
+
+
+def test_fixture_triggers_follow_imports_through_modules_and_take_the_test_configuration(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    # model/a.py (imported by the marked test) starts with a BOM and reaches d relatively, e absolutely.
+    (root / "model" / "a.py").write_text("\ufefffrom . import d\nfrom model.e import thing\n", encoding="utf-8")
+    for name in ("d", "e"):
+        (root / "model" / f"{name}.py").write_text("", encoding="utf-8")
+    (root / "pyproject.toml").write_text("", encoding="utf-8")
+    (root / "test_scripts" / "conftest.py").write_text("", encoding="utf-8")
+    triggers = run_suite.fixture_trigger_paths(root)
+    assert {"model/d.py", "model/e.py", "pyproject.toml", "test_scripts/conftest.py"} <= triggers
+    assert "model/b.py" not in triggers
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+        cwd=str(root),
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_changed_paths_reads_branch_commits_staged_deleted_and_untracked_paths(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--no-verify", "-m", "base")
+    assert run_suite.changed_paths(root) == []
+    _git(root, "checkout", "-q", "-b", "lane")
+    (root / "model" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(root, "commit", "-q", "--no-verify", "-am", "branch edit")
+    _git(root, "mv", "model/b.py", "model/b2.py")  # a rename is the deletion plus the addition
+    _git(root, "rm", "-q", "model/c.py")
+    (root / "notes.md").write_text("", encoding="utf-8")
+    assert run_suite.changed_paths(root) == ["model/a.py", "model/b.py", "model/b2.py", "model/c.py", "notes.md"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_changed_paths_without_a_main_ref_cannot_tell(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    _git(root, "init", "-q", "-b", "trunk")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--no-verify", "-m", "base")
+    assert run_suite.changed_paths(root) is None
+
+
+def test_fixture_tier_explicit_choices_never_ask_git(tmp_path: Path, monkeypatch) -> None:
+    def no_git(root=None):
+        raise AssertionError("an explicit choice must not look at the changed paths")
+
+    monkeypatch.setattr(run_suite, "changed_paths", no_git)
+    for argv in (["-m", "not slow"], ["--files", "test_scripts/test_x.py"], ["--full"], ["--", "-m", "slow"]):
+        include, why = run_suite.fixture_tier(run_suite._parse_args(argv), root=tmp_path)
+        assert include is True, argv
+        assert why
+
+
+def _tier(monkeypatch, root: Path, changed, *, last_pass_hours_ago: float | None):
+    monkeypatch.setattr(run_suite, "changed_paths", lambda root=None: changed)
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    if last_pass_hours_ago is not None:
+        run_suite.record_fixture_pass(root, now - timedelta(hours=last_pass_hours_ago))
+    return run_suite.fixture_tier(run_suite._parse_args([]), root=root, now=now)
+
+
+def test_fixture_tier_includes_them_when_a_trigger_path_changed(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    include, why = _tier(monkeypatch, root, ["docs/x.md", "model/a.py"], last_pass_hours_ago=1)
+    assert include is True
+    assert "model/a.py" in why
+
+
+def test_fixture_tier_deselects_them_after_a_recent_pass_and_no_trigger(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    include, why = _tier(monkeypatch, root, ["docs/x.md", "model/b.py"], last_pass_hours_ago=2)
+    assert include is False
+    assert "2.0 h ago" in why
+
+
+def test_fixture_tier_daily_rule_and_missing_record(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    assert _tier(monkeypatch, root, [], last_pass_hours_ago=25)[0] is True
+    (root / run_suite.FIXTURE_RECORD).unlink()
+    assert _tier(monkeypatch, root, [], last_pass_hours_ago=None) == (
+        True,
+        "no whole run with them has passed here yet",
+    )
+
+
+def test_fixture_tier_runs_everything_when_git_cannot_tell(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    assert _tier(monkeypatch, root, None, last_pass_hours_ago=1)[0] is True
+
+
+def test_fixture_tier_takes_a_pass_dated_in_the_future_for_no_record(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    include, why = _tier(monkeypatch, root, [], last_pass_hours_ago=-7 * 24)
+    assert include is True
+    assert "future" in why
+
+
+def test_main_without_fixture_tests_composes_the_marker_and_records_no_stamp(main_env, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
+    monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (False, "nothing changed"))
+    monkeypatch.setattr(
+        run_suite.suite_stamp, "clean_tree", lambda root: pytest.fail("a run without the fixture tests stamped")
+    )
+    recorded: list = []
+    monkeypatch.setattr(run_suite, "record_fixture_pass", lambda *a, **k: recorded.append(a))
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    assert {spec.marker_expr for spec, _kw in main_env["jobs"]} == {"not needs_fixtures"}
+    assert recorded == []
+    assert "needs_fixtures tests deselected (nothing changed)" in capsys.readouterr().out
+
+
+def test_main_with_fixture_tests_records_a_whole_passing_run(main_env, monkeypatch) -> None:
+    monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
+    monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (True, "--full"))
+    monkeypatch.setattr(run_suite.suite_stamp, "clean_tree", lambda root: (None, "not a git tree"))
+    recorded: list = []
+    monkeypatch.setattr(run_suite, "record_fixture_pass", lambda *a, **k: recorded.append(a))
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    assert {spec.marker_expr for spec, _kw in main_env["jobs"]} == {None}
+    assert len(recorded) == 1

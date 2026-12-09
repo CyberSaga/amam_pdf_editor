@@ -3,6 +3,9 @@
 A pending text-edit press may replay only for the exact moment of the press.  Instead of listing
 every interaction that ends that moment, one application-level event filter, scoped to the
 view's window, bumps the epoch on ANY user input that is not part of the pressing gesture itself.
+The view installs it only while its window is shown (``PDFView._arm_interaction_epoch_filter``):
+an application filter runs for every event of every window, so a closed or never-shown view must
+not keep one installed.
 ``view.bump_interaction_epoch()`` is the only thing it calls.
 
 Bumps: any mouse press / double click (any button, any widget of the window), key press, context

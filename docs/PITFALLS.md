@@ -5,6 +5,13 @@
 
 > Note: Entries already guarded by named regression tests were pruned on 2026-12-05 (preserved in git history); only untested/irreducible pitfalls remain here.
 
+## close() only hides a PDFView; an application event filter makes every hidden one cost per event
+- Area: test harnesses that launch `main.run` / build a `PDFView`; A6.5 interaction epoch
+- Symptom: each test of a Qt file slower than the one before (12-09: `test_text_commit_finalize_policy.py` 2 s -> 50 s per test, 282 s -> 2,170 s per file) with no failure anywhere.
+- Cause: views are not WA_DeleteOnClose and something keeps every closed one alive; A6.5 installed an application-level event filter per view in `__init__` and never removed it, so every later event of the process ran through every leaked view's filter (WSL: 3.7 k -> 318 k filter calls per launch over ten launches).
+- Fix: the view arms the filter only while shown (`_arm_interaction_epoch_filter`: showEvent / accepted close); harnesses destroy their view (`qt_teardown.destroy_closed_view`, never `close()` twice, never under a running QThread); the report-only `view` leak guard names the next leaker.  An A6.5 test that drives input must show its view.
+- File: `view/pdf_view.py`, `test_scripts/qt_teardown.py`, `scripts/pytest_leak_guards.py`
+
 ## Cancelling a page render restarted its worker and selected in-App fallback
 - Area: process raster lifecycle and performance measurement
 - Symptom: rapid navigation reloads a healthy document; requests arriving during startup rasterize in an App thread; GUI cancellation waits for the old child.
