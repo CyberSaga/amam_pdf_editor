@@ -43,15 +43,13 @@ def _make_pdf(path: Path, pages: int = 2) -> str:
 
 
 def _pump(qapp, seconds: float = 0.2) -> None:
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
+    for _ in range(max(1, round(seconds / 0.005))):  # counted ticks: a pump length, not a wall-clock bound
         qapp.processEvents()
         time.sleep(0.005)
 
 
 def _wait(qapp, predicate, seconds: float = 6.0) -> bool:
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
+    for _ in range(max(1, round(seconds / 0.01))):  # counted ticks: stretches under CPU load, never shortens
         qapp.processEvents()
         if predicate():
             return True
