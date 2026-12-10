@@ -100,22 +100,27 @@ def destroy_closed_view(view: Any, *, thread_wait_ms: int = 5000) -> bool:
     (GATE15-3).  One ``processEvents()`` is not enough for a callback that a queued signal posts (a joined
     coordinator thread's ``finished``): pump for a short while (GATE16-1b).  A view with a ``QThread`` child that
     still runs after ``thread_wait_ms`` is only hidden, never deleted (``~QThread`` on a running thread aborts the
-    process).  Returns ``True`` once the view is gone."""
+    process).  A view that stays (hidden) has its interaction-epoch filter disarmed: a vetoed close keeps it armed,
+    and an armed filter of a view nobody shows again would see every later event of the process.  Returns ``True``
+    once the view is gone."""
     try:
         _settle_zero_delay_callbacks()
         view.hide()  # a vetoed close (see the module docstring) leaves the window visible
-        running = _running_child_threads(view, thread_wait_ms)
-        if running:
-            warnings.warn(
-                f"destroy_closed_view: QThread child(ren) {', '.join(running)} still running after {thread_wait_ms} ms; "
-                "the view is only hidden, not deleted (~QThread on a running thread aborts the process)",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return False
-        view.deleteLater()
     except RuntimeError:  # already destroyed
         return True
+    disarm = getattr(view, "_arm_interaction_epoch_filter", None)
+    if callable(disarm):
+        disarm(False)
+    running = _running_child_threads(view, thread_wait_ms)
+    if running:
+        warnings.warn(
+            f"destroy_closed_view: QThread child(ren) {', '.join(running)} still running after {thread_wait_ms} ms; "
+            "the view is only hidden, not deleted (~QThread on a running thread aborts the process)",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return False
+    view.deleteLater()
     flush_deferred_deletes()
     return True
 
@@ -123,12 +128,16 @@ def destroy_closed_view(view: Any, *, thread_wait_ms: int = 5000) -> bool:
 def _running_child_threads(view: Any, wait_ms: int) -> list[str]:
     """Pump until no ``QThread`` child of ``view`` runs, for at most ``wait_ms``; the names (object name, else
     class) of those still running then, ``[]`` when none is."""
+    import shiboken6
     from PySide6.QtCore import QThread
 
     app = QApplication.instance()
     deadline = time.monotonic() + wait_ms / 1000.0
     while True:
-        running = [thread for thread in view.findChildren(QThread) if thread.isRunning()]
+        # A child deleted on the C++ side under its wrapper is gone, not running.
+        running = [
+            thread for thread in view.findChildren(QThread) if shiboken6.isValid(thread) and thread.isRunning()
+        ]
         if not running:
             return []
         if app is None or time.monotonic() >= deadline:

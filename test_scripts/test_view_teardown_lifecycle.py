@@ -91,6 +91,50 @@ def test_a_vetoed_close_keeps_the_filter_armed(qapp, filter_calls) -> None:
         assert destroy_closed_view(view)
 
 
+def test_destroy_closed_view_disarms_a_view_it_cannot_delete(qapp, filter_calls) -> None:
+    """A vetoed close leaves the filter armed; a view destroy_closed_view only hides must not keep filtering."""
+    view = PDFView()
+    release = threading.Event()
+
+    class _Blocked(QThread):
+        def run(self) -> None:
+            release.wait(10)
+
+    view.show()
+    qapp.processEvents()
+    view.controller = _VetoingController()
+    assert view.close() is False
+    assert _seen_after_one_event(filter_calls, view) == 1
+    thread = _Blocked(view)
+    thread.start()
+    try:
+        with pytest.warns(RuntimeWarning, match="_Blocked still running"):
+            assert destroy_closed_view(view, thread_wait_ms=50) is False
+        assert _seen_after_one_event(filter_calls, view) == 0, "a hidden leftover view must not filter the app"
+    finally:
+        release.set()
+        assert thread.wait(10000)
+        view.controller = None
+    assert destroy_closed_view(view) is True
+
+
+def test_destroy_closed_view_never_reports_a_live_view_gone(qapp, monkeypatch) -> None:
+    """Only a view already destroyed reads as gone: a RuntimeError from the thread probe is not swallowed into True."""
+    from test_scripts import qt_teardown
+
+    view = PDFView()
+
+    def broken_probe(view, wait_ms):
+        raise RuntimeError("Internal C++ object (QThread) already deleted.")
+
+    monkeypatch.setattr(qt_teardown, "_running_child_threads", broken_probe)
+    with pytest.raises(RuntimeError):
+        destroy_closed_view(view)
+    assert any(widget is view for widget in _pdf_views(qapp)), "the view is alive and was not deleted"
+    monkeypatch.undo()
+    assert destroy_closed_view(view) is True
+
+
 def test_app_harness_close_leaves_no_pdf_view_behind(qapp, monkeypatch, tmp_path) -> None:
     from test_scripts.test_text_commit_finalize_by_result import _App, _author
 

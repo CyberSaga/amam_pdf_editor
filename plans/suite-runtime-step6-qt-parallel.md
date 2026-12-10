@@ -1,6 +1,7 @@
 # Suite runtime step 6: concurrent Qt workers in run_suite
 
-Status: spec written 2026-12-10, not started. Base: branch `lane/suite-runtime` at 2f856039 (steps 2-5: harness
+Status: implemented 2026-12-10 in ced9ba7a, review fixes in eba778f4 and the commit after it; the Windows rerun is
+owed (TODOS). Base: branch `lane/suite-runtime` at 2f856039 (steps 2-5: harness
 views destroyed, InteractionEpochFilter armed only while shown, report-only view leak guard, needs_fixtures tier).
 Step 6 builds on them: before the leak fix the per-test cost grew along each file, and concurrent children would
 only have hidden that growth.
@@ -8,7 +9,7 @@ only have hidden that growth.
 ## 1. Requirement
 
 - The 12-09 audit: the Qt lane runs serially (225 files, one child pytest each) and sets the suite's wall clock.
-  Windows run 20261206T233718Z: Qt lane 5,596 s, pure lane 1,300 s running alongside it, about 93 min in total.
+  Last Windows whole run (12-06): Qt lane 5,596 s, pure lane 1,300 s running alongside it, about 93 min in total.
 - After steps 2-5 (WSL, 12-10, `--full --lane qt`): 3,019 s wall, 2,926 s summed per-file time; 1,367 s without
   the needs_fixtures files. The pure lane (~1,300 s on Windows) runs alongside and becomes the floor.
 - Goal: on a default local run the Qt lane finishes no later than the pure lane. No test is deleted, no test
@@ -141,7 +142,7 @@ only have hidden that growth.
     - the median 2-worker Qt-lane wall time is at most 0.6x the serial one.
   - Record each run's wall time, the largest overlap observed and the known-flaky set.
   3. One default whole run (`run_suite.py`, both lanes). Report its wall time against the 93 min of 12-06.
-- Windows: the same comparison is owed on Windows. If Smart App Control still blocks `import fitz` there, report
+- Windows: the same comparison is owed on Windows. If Smart App Control blocks `import fitz` there, report
   it as blocked and never bypass it. Use the WSL recipe that steps 2-5 used (offscreen), and
   add the step 6 runs to the TODOS "Windows rerun required" bullet.
 - CI: `.github/workflows/ci.yml` passes `--qt-workers 1` explicitly in this step, with a comment, so CI behaviour
@@ -186,7 +187,7 @@ only have hidden that growth.
   something, use the WSL recipe and report the Windows runs as owed.
 - No taskkill or pkill. Launch one pytest or one run_suite at a time; whole-suite runs only via
   `scripts/run_suite.py`.
-- Never touch the main checkout: it holds another session's uncommitted `scripts/agent_eval` and AGENTS.md work.
+- Never touch the main checkout: other sessions keep uncommitted work there; work only in the lane worktree.
 - Preserve CRLF (Edit tool or newline-preserving writes, never `sed -i`) and never run `ruff format`.
 - No machine-specific data in tracked files. No `--no-verify`. `git stash` is blocked.
 

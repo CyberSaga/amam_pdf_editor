@@ -3793,6 +3793,8 @@ def test_main_without_fixture_tests_composes_the_marker_and_records_no_stamp(mai
 
 
 def test_main_with_fixture_tests_records_a_whole_passing_run(main_env, monkeypatch) -> None:
+    (main_env["root"] / "test_files").mkdir()
+    (main_env["root"] / "test_files" / "fixture.pdf").write_bytes(b"%PDF")
     monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
     monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (True, "--full"))
     monkeypatch.setattr(run_suite.suite_stamp, "clean_tree", lambda root: (None, "not a git tree"))
@@ -3801,6 +3803,34 @@ def test_main_with_fixture_tests_records_a_whole_passing_run(main_env, monkeypat
     assert run_suite.main(["--out", str(main_env["out"])]) == 0
     assert {spec.marker_expr for spec, _kw in main_env["jobs"]} == {None}
     assert len(recorded) == 1
+
+
+def test_main_records_no_fixture_pass_when_the_fixtures_are_absent(main_env, monkeypatch, capsys) -> None:
+    """On a checkout without test_files/ (or with only conftest's synthetic 1.pdf) the needs_fixtures tests skip:
+    a green run must not restart the daily rule."""
+    monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
+    monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (True, "--full"))
+    monkeypatch.setattr(run_suite.suite_stamp, "clean_tree", lambda root: (None, "not a git tree"))
+    recorded: list = []
+    monkeypatch.setattr(run_suite, "record_fixture_pass", lambda *a, **k: recorded.append(a))
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    (main_env["root"] / "test_files").mkdir()
+    (main_env["root"] / "test_files" / "1.pdf").write_bytes(b"%PDF")
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    assert recorded == []
+    assert "the daily rule is not restarted" in capsys.readouterr().out
+
+
+def test_fixture_trigger_paths_include_the_parent_package_inits(tmp_path: Path) -> None:
+    """Importing pkg.sub.mod runs pkg/__init__.py and pkg/sub/__init__.py: a change there brings the tests back."""
+    root = _tier_repo(tmp_path)
+    (root / "pkg" / "sub").mkdir(parents=True)
+    for name in ("pkg/__init__.py", "pkg/sub/__init__.py", "pkg/sub/mod.py"):
+        (root / name).write_text("", encoding="utf-8")
+    marked = root / "test_scripts" / "test_fx.py"
+    marked.write_text(marked.read_text(encoding="utf-8") + "\nimport pkg.sub.mod\n", encoding="utf-8")
+    triggers = run_suite.fixture_trigger_paths(root)
+    assert {"pkg/__init__.py", "pkg/sub/__init__.py", "pkg/sub/mod.py"} <= triggers
 
 
 # --------------------------------------------------------------------------- step 6: concurrent Qt workers
@@ -4229,6 +4259,23 @@ def test_qt_durations_are_kept_per_selection(main_env, monkeypatch) -> None:
     assert run_suite.selection_durations(None, None) is None
 
 
+def test_a_first_full_run_orders_by_the_default_runs_times_with_fixture_files_first(main_env, monkeypatch) -> None:
+    """A machine that only ran the default tier has no whole-file times: the first --full run orders by the default
+    run's times, and a file naming needs_fixtures (timed with its tests deselected) starts first."""
+    files = _qt_tree(main_env["root"], ["a", "b", "z"])
+    fixture_file = main_env["root"] / "test_scripts" / "test_z.py"
+    fixture_file.write_text(fixture_file.read_text(encoding="utf-8") + "# needs_fixtures\n", encoding="utf-8")
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    default = {"test_scripts/test_a.py": 5.0, "test_scripts/test_b.py": 50.0, "test_scripts/test_z.py": 2.0}
+    durations.write_text(json.dumps({"selections": {"not needs_fixtures": default}}), encoding="utf-8")
+    probe = _QtOverlap(main_env["jobs"])
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    assert set(probe.order[:2]) == {"test_z", "test_b"}, "the fixture file first, then the longest known"
+    assert run_suite.selection_durations({"x": {"f": 1.0}, "y": {"f": 3.0, "g": 2.0}}, None, {"g"}) == {"f": 3.0}
+
+
 def test_a_corrupt_durations_file_is_ignored_with_one_line(main_env, monkeypatch, capsys) -> None:
     files = _qt_tree(main_env["root"], ["a", "b", "c"])
     durations = main_env["root"] / ".run_suite" / "qt_durations.json"
@@ -4311,7 +4358,8 @@ def test_a_run_narrowed_after_double_dash_keeps_the_qt_durations(main_env, monke
 
 
 def test_qt_durations_record_only_jobs_that_ended_normally(tmp_path: Path, monkeypatch) -> None:
-    """A hang or crash (stall kill, ceiling, rerun) or a collection error says nothing about the file's length."""
+    """A hang or crash (stall kill, ceiling, rerun), a collection error or an empty selection (rc 5) says nothing
+    about the file's length."""
     monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
     names = ["ok", "fail", "rc5", "hung", "crash", "collect"]
     statuses = [
@@ -4333,7 +4381,7 @@ def test_qt_durations_record_only_jobs_that_ended_normally(tmp_path: Path, monke
     assert written["selections"][""] == {
         "test_scripts/test_ok.py": 3.0,
         "test_scripts/test_fail.py": 3.0,
-        "test_scripts/test_rc5.py": 3.0,
+        "test_scripts/test_rc5.py": 42.0,
         "test_scripts/test_hung.py": 42.0,
         "test_scripts/test_crash.py": 42.0,
         "test_scripts/test_collect.py": 42.0,

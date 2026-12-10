@@ -48,7 +48,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -1672,6 +1672,10 @@ def fixture_trigger_paths(root: Path | None = None) -> set[str]:
         if path in triggers:
             continue
         triggers.add(path)
+        # Importing pkg.sub.mod runs pkg/__init__.py and pkg/sub/__init__.py first.
+        for parent in PurePosixPath(path).parents:
+            if parent.parts and (root / parent / "__init__.py").is_file():
+                queue.append((parent / "__init__.py").as_posix())
         source_file = root / path
         if not source_file.is_file():
             continue  # deleted or renamed away: the path itself is the trigger
@@ -1741,6 +1745,22 @@ def last_fixture_pass(root: Path | None = None) -> datetime | None:
     return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
 
 
+FIXTURE_DIR = "test_files"
+_SYNTHETIC_FIXTURES = frozenset({"1.pdf"})  # test_scripts/conftest.py writes a stand-in 1.pdf on a bare checkout
+
+
+def fixtures_present(root: Path | None = None) -> bool:
+    """Whether test_files/ holds a real fixture: on a checkout without them the needs_fixtures tests skip, and a
+    green run that skipped them must not restart the daily rule."""
+    directory = (REPO_ROOT if root is None else root) / FIXTURE_DIR
+    try:
+        return any(
+            not entry.name.startswith(".") and entry.name not in _SYNTHETIC_FIXTURES for entry in directory.iterdir()
+        )
+    except OSError:
+        return False
+
+
 def record_fixture_pass(root: Path | None = None, when: datetime | None = None) -> None:
     path = (REPO_ROOT if root is None else root) / FIXTURE_RECORD
     stamp = (when or datetime.now(timezone.utc)).isoformat()
@@ -1790,12 +1810,28 @@ def fixture_tier(
 # it last in the next --full run.  A run narrowed after -- (-k, -x, -m ...) and a job that hung, crashed or failed
 # to collect record nothing.  Machine-local: .run_suite/ is gitignored.
 QT_DURATIONS = Path(".run_suite") / "qt_durations.json"
-_TIMED_STATUSES = frozenset({STATUS_OK, STATUS_FAIL, STATUS_RC5_OK})
+_TIMED_STATUSES = frozenset({STATUS_OK, STATUS_FAIL})  # RC5_OK collected nothing: no length either
 SCHEDULE_NAME = "schedule.json"  # per run in the output dir: when each job ran, on which worker
 
 
 def _qt_key(spec: JobSpec) -> str:
     return _display_path(Path(spec.files[0]))
+
+
+def _fixture_qt_files(jobs: Sequence[JobSpec]) -> set[str]:
+    """The duration keys of the Qt files that name FIXTURE_MARKER."""
+    found = set()
+    for spec in jobs:
+        if spec.lane != "qt" or len(spec.files) != 1:
+            continue
+        path = Path(spec.files[0])
+        try:
+            text = (path if path.is_absolute() else REPO_ROOT / path).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if FIXTURE_MARKER in text:
+            found.add(_qt_key(spec))
+    return found
 
 
 def load_qt_durations(root: Path | None = None) -> dict[str, dict[str, float]] | None:
@@ -1824,13 +1860,26 @@ def load_qt_durations(root: Path | None = None) -> dict[str, dict[str, float]] |
 
 
 def selection_durations(
-    selections: Mapping[str, Mapping[str, float]] | None, marker_expr: str | None
+    selections: Mapping[str, Mapping[str, float]] | None,
+    marker_expr: str | None,
+    fixture_files: Collection[str] = (),
 ) -> Mapping[str, float] | None:
-    """The durations to order this run by: its own selection's, else a run without -m (whole files), else none."""
+    """The durations to order this run by: its own selection's, else a run without -m (whole files), else every
+    other selection's (the longest time per file) without *fixture_files* -- a default run timed those with their
+    needs_fixtures tests deselected, so they count as unknown and start first."""
     if not selections:
         return None
     own = selections.get(marker_expr or "")
-    return own if own is not None else selections.get("")
+    if own is None:
+        own = selections.get("")
+    if own is not None:
+        return own
+    merged: dict[str, float] = {}
+    for seconds in selections.values():
+        for file, value in seconds.items():
+            if file not in fixture_files:
+                merged[file] = max(value, merged.get(file, 0.0))
+    return merged
 
 
 def qt_start_order(jobs: Sequence[JobSpec], durations: Mapping[str, float] | None) -> list[JobSpec]:
@@ -1851,7 +1900,8 @@ def record_qt_durations(
 ) -> None:
     """Merge this run's Qt job times into its selection's entry of QT_DURATIONS and write the file atomically.
 
-    Only a job that ended normally counts: a hang, crash or collection error says nothing about the file's length."""
+    Only a job that ran tests and ended normally counts: a hang, crash, collection error or a selection that
+    collected nothing (rc 5) says nothing about the file's length."""
     merged = {selection: dict(seconds) for selection, seconds in (selections or {}).items()}
     own = merged.setdefault(marker_expr or "", {})
     for result in results:
@@ -2170,7 +2220,7 @@ def main(argv: list[str] | None = None) -> int:
         base_env,
         timing,
         workers=workers,
-        durations=selection_durations(selections, args.marker_expr),
+        durations=selection_durations(selections, args.marker_expr, _fixture_qt_files(jobs) if selections else ()),
     )
     if has_qt and not args.passthrough:  # -k / -x / -m after --: part of each file (stamp_lanes' filter test)
         record_qt_durations(results, selections, args.marker_expr)
@@ -2189,7 +2239,14 @@ def main(argv: list[str] | None = None) -> int:
     print(summary_line(summary), flush=True)
     _record_stamp(lanes, tree_before, why_not, rc, summary_line(summary))
     if with_fixtures and lanes == suite_stamp.REQUIRED_LANES and rc == 0:
-        record_fixture_pass()  # a whole, unfiltered pass that included them: the daily rule restarts
+        if fixtures_present():
+            record_fixture_pass()  # a whole, unfiltered pass that included them: the daily rule restarts
+        else:
+            print(
+                f"run_suite: {FIXTURE_DIR}/ holds no fixtures, so the {FIXTURE_MARKER} tests skipped; "
+                "the daily rule is not restarted",
+                flush=True,
+            )
     return rc
 
 

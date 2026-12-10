@@ -45,6 +45,37 @@ def test_the_legacy_migration_source_is_isolated_too() -> None:
     assert _is_under(legacy.fileName(), tempfile.gettempdir())
 
 
+def _suite_conftest():
+    """test_scripts/conftest.py as pytest loaded it (test_scripts is no package; never import it a second time)."""
+    import sys
+
+    target = (REPO_ROOT / "test_scripts" / "conftest.py").resolve()
+    for module in list(sys.modules.values()):
+        file = getattr(module, "__file__", None)
+        if file and Path(file).resolve() == target:
+            return module
+    raise AssertionError("test_scripts/conftest.py is not loaded")
+
+
+def test_settings_dirs_a_killed_child_left_are_swept_after_a_day(tmp_path: Path) -> None:
+    """run_suite kills a stalled child's tree, so its atexit never removes its settings dir."""
+    conftest = _suite_conftest()
+    now = 1_000_000_000.0
+    old = tmp_path / f"{conftest._SETTINGS_DIR_PREFIX}111_abc"
+    fresh = tmp_path / f"{conftest._SETTINGS_DIR_PREFIX}222_def"
+    other = tmp_path / "unrelated_dir"
+    for directory in (old, fresh, other):
+        directory.mkdir()
+        (directory / "preferences.ini").write_text("", encoding="utf-8")
+    os.utime(old, (now - 25 * 3600, now - 25 * 3600))
+    os.utime(fresh, (now - 3600, now - 3600))
+    os.utime(other, (now - 90 * 24 * 3600, now - 90 * 24 * 3600))
+    conftest._sweep_stale_settings_dirs(tmp_path, now)
+    assert not old.exists()
+    assert fresh.is_dir(), "a live run's concurrent child keeps its dir"
+    assert other.is_dir()
+
+
 def test_preferences_round_trip_through_the_isolated_store() -> None:
     prefs = preferences.UserPreferences()
     # Never on disk, and never under the temp dir (add_recent_file refuses those), wherever the checkout lives.
