@@ -320,11 +320,14 @@ jobs:
         # job, combined at the end).
         # --parallel-lanes (plans/CI-faster.md): the pure job (1217 s windows)
         # runs beside the serial Qt lane (2130 s) instead of before it, on the
-        # 4-vCPU runner; at most two children, never two Qt children. Each job
-        # keeps its own supervisor, heartbeat, junit and rerun.
+        # 4-vCPU runner; with --qt-workers 1 at most two children, never two Qt
+        # children. Each job keeps its own supervisor, heartbeat, junit and rerun.
+        # --qt-workers 1 (plans/suite-runtime-step6-qt-parallel.md): the local
+        # default is 2 Qt workers; CI stays on one Qt child until a CI parity
+        # run proves 2 workers there (follow-up).
         continue-on-error: ${{ matrix.os == 'ubuntu-latest' }}
         timeout-minutes: 90
-        run: python scripts/run_suite.py --parallel-lanes -m "not local_only and not needs_fixtures" --file-ceiling 2400 --junit pytest-report.xml ${{ matrix.cov_args }}
+        run: python scripts/run_suite.py --parallel-lanes --qt-workers 1 -m "not local_only and not needs_fixtures" --file-ceiling 2400 --junit pytest-report.xml ${{ matrix.cov_args }}
       - name: Upload junit report
         if: always()
         uses: actions/upload-artifact@v4

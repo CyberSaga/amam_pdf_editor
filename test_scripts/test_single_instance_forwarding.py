@@ -18,6 +18,8 @@ from PySide6.QtNetwork import QLocalServer  # noqa: E402
 import main as main_module  # noqa: E402
 from utils import single_instance as single_instance_module  # noqa: E402
 
+pytestmark = pytest.mark.qt_serial  # asserts elapsed < 2.5 s around fixed 0.4-0.5 s socket waits (5-6x headroom)
+
 
 def _pump_until(qapp, predicate, timeout_ms: int = 1000) -> bool:
     deadline = time.time() + (timeout_ms / 1000.0)
@@ -392,20 +394,39 @@ def test_partition_splits_valid_and_rejected_tokens_in_order(tmp_path: Path) -> 
     assert single_instance_module.partition_forwardable_argv([]) == ([], [])
 
 
-def test_receiver_still_rejects_a_mixed_message(qapp, tmp_path: Path) -> None:
-    """The receiver's whole-message fail-closed filter is unchanged."""
+def test_receiver_still_rejects_a_mixed_message(qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The receiver's whole-message fail-closed filter is unchanged, and the sender hears the refusal.
+
+    The message takes the real socket path: the server stays registered, so the sender services it in-process
+    (``_service_local_server`` accepts the connection before the write and delivers the readyRead after it), but
+    without ``_single_instance_on_message`` the in-process shortcut, which skips the filter, does not apply.  The
+    spy proves the receiver's filter read the message and refused it; the quick False proves a "0" ack, not a
+    timeout.  (Until 12-10 the server was unregistered for the send: nothing accepted the connection before the
+    write, and on Windows the send then waited out the whole 60 s RESPONSE_TIMEOUT_MS before it read the ack.)"""
     good, _other, missing, _noext = _cli_fixture(tmp_path)
     received: list[list[str]] = []
+    verdicts: list[bool] = []
+    real_filter = single_instance_module._forwarded_argv_is_acceptable
+
+    def spy(argv: list[str]) -> bool:
+        verdict = real_filter(argv)
+        verdicts.append(verdict)
+        return verdict
+
+    monkeypatch.setattr(single_instance_module, "_forwarded_argv_is_acceptable", spy)
     server_name = f"pdf_editor_test_{uuid.uuid4().hex}"
     server = single_instance_module.try_become_server(received.append, server_name=server_name)
     try:
         assert server is not None
-        # Bypass the in-process shortcut so the real socket + receiver filter run.
-        active = single_instance_module._ACTIVE_SERVERS.pop(server_name)
-        try:
-            assert single_instance_module.send_to_running_instance([good, missing], server_name=server_name) is False
-        finally:
-            single_instance_module._ACTIVE_SERVERS[server_name] = active
+        server._single_instance_on_message = None  # no in-process shortcut: the bytes cross the socket
+        started = time.monotonic()
+        acked = single_instance_module.send_to_running_instance(
+            [good, missing], server_name=server_name, response_timeout_ms=5000
+        )
+        elapsed = time.monotonic() - started
+        assert acked is False
+        assert verdicts == [False], "the receiver's filter must have read the message and refused it"
+        assert elapsed < 4.5, f"{elapsed:.1f} s: a refusal ack, not the 5 s response timeout"
         qapp.processEvents()
         assert received == []
     finally:

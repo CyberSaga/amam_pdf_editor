@@ -471,6 +471,15 @@ def test_view_deleted_with_pending_toast_and_focus_timers_is_silent(qapp, monkey
     assert "RuntimeError" not in err and "Traceback" not in err, f"stderr: {err!r} stdout: {out!r}"
 
 
+def _wait_until(predicate, timeout_ms: int = 2000) -> bool:
+    """Poll the event loop until predicate() holds; a fixed wait races CPU contention from concurrent children."""
+    for _ in range(timeout_ms // 10):
+        if predicate():
+            return True
+        QTest.qWait(10)
+    return predicate()
+
+
 def test_toast_still_auto_dismisses_on_a_live_view(qapp) -> None:
     view = PDFView()
     try:
@@ -495,14 +504,13 @@ def test_call_later_runs_once_on_a_live_owner_and_never_on_a_deleted_one(qapp) -
     calls: list[str] = []
     owner = QObject()
     call_later(owner, 0, lambda: calls.append("live"))
-    QTest.qWait(30)
-    assert calls == ["live"]
+    assert _wait_until(lambda: calls == ["live"])
 
     doomed = QObject()
     call_later(doomed, 0, lambda: calls.append("doomed"))
     doomed.deleteLater()
     QCoreApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))
-    QTest.qWait(30)
+    QTest.qWait(30)  # not-yet check: the deleted owner's 0 ms timer must never fire
     assert calls == ["live"]
     # The one-shot timer cleans itself up: no accumulating children on a long-lived owner.
     QCoreApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))

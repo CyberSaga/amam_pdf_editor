@@ -96,6 +96,9 @@ def _close(view, model, qapp) -> None:
     view.close()
     _pump(qapp, 10)
     qapp.setStyleSheet("")
+    from test_scripts.qt_teardown import destroy_closed_view
+
+    destroy_closed_view(view)  # close() only hides it (12-09 suite audit)
 
 
 def test_the_vector_mode_does_not_exist_while_the_flag_is_off(qapp, monkeypatch, tmp_path):

@@ -19,6 +19,8 @@ from test_scripts.test_native_image_probe import (  # noqa: F401
 )
 from test_scripts.test_scan_routing_bounds import _distinct_chunks, _page_with_streams, _spy_decodes
 
+pytestmark = pytest.mark.qt_serial  # asserts elapsed < 1.0 s with 3.3x headroom
+
 BOMB = 64 * 1024 * 1024
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import fitz
+import pytest
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication, QDialog
 
@@ -25,6 +26,8 @@ from src.printing.messages import (
     PRINT_TERMINATE_BUTTON_TEXT,
 )
 from view.pdf_view import PDFView
+
+pytestmark = pytest.mark.qt_serial  # asserts print_document returns in < 0.2 s (3.4x headroom)
 
 
 def _ensure_app() -> QApplication:

@@ -1,5 +1,5 @@
-"""Leak-guard pytest plugin: three autouse fixtures that make the LEAKER red (Phase 2 of
-``plans/archive/test-suite-never-hangs.md``).
+"""Leak-guard pytest plugin: autouse fixtures that make the LEAKER red (Phase 2 of
+``plans/archive/test-suite-never-hangs.md``), plus one that names it.
 
 * ``gui``    (``_leak_guard_gui``)    -- a visible top-level ``PDFView`` / inline editor (or an override
   cursor) outlived the test.  Uses ``test_scripts/qt_teardown.py``.
@@ -12,13 +12,17 @@
   exception raised inside a slot that C++ invoked; teardown then reports it, unless the test already
   failed in setup or call WITH that exception (reported once).  Zero-delay callbacks the leaker armed are
   run inside its own teardown, so they cannot fire into the next test.
+* ``view``   (``_leak_guard_view``)   -- a top-level ``PDFView``, hidden ones too, outlived the test.  Report-only
+  (a :class:`LeakGuardWarning` / record-mode line) until an allowlist exists; see the guard's own comment.
 
 Each guard sits behind an allowlist of test module FILE NAMES that may only shrink (``_KNOWN_GUI_LEAKERS``,
 ``_KNOWN_THREAD_LEAKERS``, both empty since 2026-10-23 and pinned empty by ``test_leak_guards.py``): a listed
 module only produces a :class:`LeakGuardWarning`.  The modal guard has no allowlist.  Setting
 ``PDF_EDITOR_LEAK_GUARD_REPORT`` to a file path switches every guard to record mode (one JSON line per finding;
 record mode never ADDS a failure, but a direct modal call still raises, so that test fails once and its attempt
-is written down), which is how the allowlists are discovered.
+is written down), which is how the allowlists are discovered.  Every child appends to that one file, so record mode
+runs one Qt child at a time (``scripts/run_suite.py`` enforces it: appends from concurrent processes are not atomic
+on Windows; the pure job beside it creates no Qt objects, so it records nothing).
 
 Loaded for the real suite by ``pytest_plugins`` in ``test_scripts/conftest.py``.  Qt is imported lazily and
 every guard is inert when PySide6 is unavailable; a test in the pure lane only pays a ``PySide6.QtWidgets``
@@ -87,8 +91,10 @@ def module_key(item: Any) -> str:
     return Path(str(item.path)).name
 
 
-def report_finding(guard: str, item: Any, detail: str, *, allowlist: frozenset[str]) -> None:
-    """Decide the outcome of one finding: record it, warn about it, or fail the test (teardown ERROR)."""
+def report_finding(guard: str, item: Any, detail: str, *, allowlist: frozenset[str], fail: bool = True) -> None:
+    """Decide the outcome of one finding: record it, warn about it, or fail the test (teardown ERROR).
+
+    ``fail=False`` (a report-only guard) warns where an unlisted module would fail."""
     message = f"leak guard [{guard}]: {detail}"
     target = os.environ.get(REPORT_ENV)
     if target:
@@ -108,7 +114,7 @@ def report_finding(guard: str, item: Any, detail: str, *, allowlist: frozenset[s
             logger.warning("leak guard report write to %s failed", target, exc_info=True)
         warnings.warn(message, LeakGuardWarning, stacklevel=2)
         return
-    if module_key(item) in allowlist:
+    if not fail or module_key(item) in allowlist:
         warnings.warn(message, LeakGuardWarning, stacklevel=2)
         return
     pytest.fail(message, pytrace=False)
@@ -303,6 +309,78 @@ def _leak_guard_modal(request: pytest.FixtureRequest, monkeypatch: pytest.Monkey
         return  # the exception reached setup or the test body: it already failed (or xfailed), once
     detail = "modal dialog call(s) attempted and swallowed inside Qt: " + ", ".join(attempts)
     report_finding("modal", request.node, detail, allowlist=frozenset())
+
+
+# --------------------------------------------------------------------------- guard 4: view
+
+# The gui guard sees VISIBLE windows only.  A closed or never-shown PDFView is hidden, yet it keeps its timers and
+# children alive for the rest of the process and every later processEvents services them: a main.run harness that
+# only closed its view made each later test of its file slower than the one before (12-09 suite audit,
+# test_text_commit_finalize_policy.py 2 s -> 50 s per test along the file).  This guard counts every top-level
+# PDFView, hidden ones too, and names the test that left one behind.
+#
+# Report-only for now (_VIEW_GUARD_FAILS): about 70 modules build a PDFView directly and most never destroy it, so
+# failing needs a record-mode discovery run on Windows and an allowlist first (then: _KNOWN_VIEW_LEAKERS, which may
+# only shrink, like the others).  The guard never closes or deletes a view itself: a close re-enters
+# handle_app_close (a real prompt once the test's monkeypatch is undone) and deleting a view whose worker thread
+# still runs aborts the process.  The fix in a test is qt_teardown.dispose_pdf_view / destroy_closed_view.
+_VIEW_GUARD_FAILS = False
+
+
+def _top_level_pdf_views() -> list[Any]:
+    """Every top-level PDFView of the process, hidden ones too (none while view.pdf_view is not imported)."""
+    view_class = getattr(sys.modules.get("view.pdf_view"), "PDFView", None)
+    if view_class is None:
+        return []
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        return []
+    views = []
+    for widget in app.topLevelWidgets():
+        try:
+            if isinstance(widget, view_class):
+                views.append(widget)
+        except RuntimeError:  # C++ object deleted under the wrapper
+            continue
+    return views
+
+
+def _is_visible(widget: Any) -> bool:
+    try:
+        return bool(widget.isVisible())
+    except RuntimeError:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _leak_guard_view(request: pytest.FixtureRequest) -> Iterator[None]:
+    if "PySide6.QtWidgets" not in sys.modules:
+        yield
+        return
+    before = [weakref.ref(view) for view in _top_level_pdf_views()]
+    yield
+    known = [ref() for ref in before]
+
+    def outlived() -> list[Any]:
+        return [view for view in _top_level_pdf_views() if not any(view is old for old in known)]
+
+    if not outlived():
+        return
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    # A deleteLater the test armed but did not flush is not a leak (no processEvents: nothing else runs here).
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    left = outlived()
+    if not left:
+        return
+    hidden = sum(1 for view in left if not _is_visible(view))
+    detail = (
+        f"{len(left)} top-level PDFView ({hidden} hidden) created by the test outlived it; close() only hides a "
+        "view: destroy it (qt_teardown.dispose_pdf_view / destroy_closed_view)"
+    )
+    report_finding("view", request.node, detail, allowlist=frozenset(), fail=_VIEW_GUARD_FAILS)
 
 
 # --------------------------------------------------------------------------- plugin hooks

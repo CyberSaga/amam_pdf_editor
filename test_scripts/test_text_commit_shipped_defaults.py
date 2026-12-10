@@ -112,6 +112,9 @@ def launched(tmp_path: Path, monkeypatch, request):
             view.close()
             _pump(app, 50)
             model.close()
+            from test_scripts.qt_teardown import destroy_closed_view
+
+            destroy_closed_view(view)  # close() only hides it (12-09 suite audit)
 
 
 def test_shipped_launch_composes_the_acceptance_configuration(launched) -> None:
