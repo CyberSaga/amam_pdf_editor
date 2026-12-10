@@ -154,6 +154,7 @@ markers = [
     "needs_fixtures: depends on gitignored test_files/ fixture PDFs; self-skips when absent",
     "ocr_heavy: exercises the heavy OCR stack (surya/torch); excluded from standard runs",
     "real_modal: the test runs a genuine modal exec() (QDialog/QMessageBox) on purpose; the modal guard stands down",
+    "qt_serial: module-level only (pytestmark, reason comment beside it); scripts/run_suite.py runs the file with no other Qt child alive",
 ]
 
 [tool.coverage.run]

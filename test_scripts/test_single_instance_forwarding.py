@@ -18,6 +18,8 @@ from PySide6.QtNetwork import QLocalServer  # noqa: E402
 import main as main_module  # noqa: E402
 from utils import single_instance as single_instance_module  # noqa: E402
 
+pytestmark = pytest.mark.qt_serial  # asserts elapsed < 2.5 s around fixed 0.4-0.5 s socket waits (5-6x headroom)
+
 
 def _pump_until(qapp, predicate, timeout_ms: int = 1000) -> bool:
     deadline = time.time() + (timeout_ms / 1000.0)

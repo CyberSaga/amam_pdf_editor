@@ -1394,20 +1394,9 @@ def test_ring_nonuniform_ratio_matches_the_per_pixel_definition(fmt, inner) -> N
     assert got > 0.0
 
 
-@pytest.mark.parametrize("w, h", [(1500, 72), (4000, 192), (3600, 2000)])
-def test_ring_nonuniform_ratio_cost_follows_the_ring_not_the_span_area(w: int, h: int) -> None:
-    """PERF-1: it runs on the UI thread on the first grip-drag frame and on every re-render of
-    the origin page.  A paragraph at zoom 4 / DPR 2 is millions of pixels but only a ~3 px ring
-    matters: it must stay far under the 50 ms frame budget (the pixelColor loop took 0.5-0.9 s)."""
-    img = QImage(w, h, QImage.Format_RGBA8888)
-    img.fill(QColor(255, 255, 255))
-    inner = QRect(3, 3, w - 6, h - 6)
-    _qimage_ring_nonuniform_ratio(img, inner, _MASK_RING_THICKNESS_PX, (255.0, 255.0, 255.0))  # warm-up
-    t0 = time.perf_counter()
-    ratio = _qimage_ring_nonuniform_ratio(img, inner, _MASK_RING_THICKNESS_PX, (255.0, 255.0, 255.0))
-    dt = time.perf_counter() - t0
-    assert ratio == 0.0
-    assert dt < 0.05, f"{w}x{h} ring measure took {dt * 1000:.1f} ms"
+# The PERF-1 frame-budget test of this measure (50 ms) lives in test_text_commit_ring_ratio_cost.py, a qt_serial
+# file: its wall-clock bound has ~3.6x headroom, and this 340 s file runs beside other Qt children
+# (plans/suite-runtime-step6-qt-parallel.md 2.2).
 
 
 @_NEIGHBOUR_ALL

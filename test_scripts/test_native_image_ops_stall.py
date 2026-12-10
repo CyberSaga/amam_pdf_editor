@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 
 import fitz
+import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
@@ -19,6 +20,8 @@ from model.object_requests import DeleteObjectRequest, MoveObjectRequest, Resize
 from model.pdf_model import PDFModel
 from test_scripts.gui_stall_probe import run_gesture
 from test_scripts.test_gui_stall import PATHS, _path_stream
+
+pytestmark = pytest.mark.qt_serial  # asserts GUI heartbeat gaps <= 100 ms (measured ~75 ms) and <= 1 s
 
 CLICK_LIMIT_MS = 100.0
 EDIT_LIMIT_MS = 1000.0  # Q1

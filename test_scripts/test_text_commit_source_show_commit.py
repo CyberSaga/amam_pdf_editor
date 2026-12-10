@@ -52,6 +52,8 @@ from test_scripts.type0_fixture_builder import (  # noqa: E402
     set_text_matrix,
 )
 
+pytestmark = pytest.mark.qt_serial  # asserts after a fixed 600 ms pump that must cover a 150 ms debounce (4x headroom)
+
 _TOL = 1e-3
 _STRICT = TextCommitSettings(engine="tiered", strict=True)
 

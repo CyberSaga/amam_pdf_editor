@@ -14,6 +14,8 @@ import pytest
 from model.page_raster import rasterize_page, rasterize_thumbnail
 from src.render_worker.protocol import FrameDecoder, encode_prefix
 
+pytestmark = pytest.mark.qt_serial  # asserts a live child's render reply in < 1 s (8x headroom)
+
 
 # communicate's deadline bounds every read, including startup and shutdown.
 # Child processes run in their own supervised run_suite job.

@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 248 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 249 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -253,3 +253,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 2115 | A render-process source keyed by the render revision serves a newer revision under the older key (B7 drafts 4a, D17) |  |
 | 2122 | A reply dropped because only its source went stale stalls the render batch and the thumbnail pass (B7 drafts 4a, D29) |  |
 | 2129 | A retry of the window release could not repair an earlier registry pop (B7 drafts 4b, D30) |  |
+| 2136 | Tests wrote the user's real QSettings store (recent files) on Windows | Test isolation, `utils/preferences.py` store factories, `test_scripts/conftest.py` |

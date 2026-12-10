@@ -8,6 +8,8 @@ from PySide6.QtCore import QObject, QProcess, Signal
 
 from src.render_worker.memory import SystemMemory
 
+pytestmark = pytest.mark.qt_serial  # asserts a stdout-capped probe answers in < 0.5 s (2.6x headroom)
+
 
 class FakeProcess(QObject):
     """Stands in for QProcess: the test drives started / stdout / finished by hand."""

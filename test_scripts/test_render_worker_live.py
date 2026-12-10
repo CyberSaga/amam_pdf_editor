@@ -10,6 +10,8 @@ from src.render_worker.process_client import DocSource, RenderJob, RenderProcess
 from src.render_worker.resource_ledger import ResourceLedger
 from model.page_raster import rasterize_page
 
+pytestmark = pytest.mark.qt_serial  # asserts the largest GUI timer gap < 0.1 s while a child renders
+
 
 def wait(qapp, predicate, timeout=10):
     deadline = time.monotonic() + timeout

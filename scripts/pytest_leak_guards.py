@@ -20,7 +20,9 @@ Each guard sits behind an allowlist of test module FILE NAMES that may only shri
 module only produces a :class:`LeakGuardWarning`.  The modal guard has no allowlist.  Setting
 ``PDF_EDITOR_LEAK_GUARD_REPORT`` to a file path switches every guard to record mode (one JSON line per finding;
 record mode never ADDS a failure, but a direct modal call still raises, so that test fails once and its attempt
-is written down), which is how the allowlists are discovered.
+is written down), which is how the allowlists are discovered.  Every child appends to that one file, so record mode
+runs one Qt child at a time (``scripts/run_suite.py`` enforces it: appends from concurrent processes are not atomic
+on Windows; the pure job beside it creates no Qt objects, so it records nothing).
 
 Loaded for the real suite by ``pytest_plugins`` in ``test_scripts/conftest.py``.  Qt is imported lazily and
 every guard is inert when PySide6 is unavailable; a test in the pure lane only pays a ``PySide6.QtWidgets``

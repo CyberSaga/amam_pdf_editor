@@ -17,6 +17,8 @@ from test_scripts.test_object_probe import _controller
 from test_scripts.test_text_index_gate import FrontStub, _answer_for, _text_pdf
 from utils import object_probe_platform
 
+pytestmark = pytest.mark.qt_serial  # asserts every slot callback takes < 0.1 s of wall time
+
 PAGES = 3
 
 
