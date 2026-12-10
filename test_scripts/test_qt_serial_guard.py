@@ -22,6 +22,8 @@ TEST_DIR = REPO_ROOT / "test_scripts"
 _CLOCKS = frozenset(
     {"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "time", "time_ns", "process_time", "process_time_ns"}
 )
+# Qt timers that measure elapsed time; constructing one counts as reading a clock.
+_QT_CLOCK_CLASSES = frozenset({"QElapsedTimer", "QDeadlineTimer"})
 _ORDERING_ASSERT_METHODS = frozenset({"assertLess", "assertLessEqual", "assertGreater", "assertGreaterEqual"})
 
 # Guard hits that stay parallel: file name -> why its clock reads and ordering asserts are safe beside other children.
@@ -60,7 +62,8 @@ def _source(path: Path) -> str:
 
 
 def _reads_wall_clock(tree: ast.AST) -> bool:
-    """A call of a ``time`` clock, through ``import time [as t]`` or ``from time import <clock> [as c]``."""
+    """A call of a ``time`` clock (``import time [as t]`` or ``from time import <clock> [as c]``), or a Qt
+    ``QElapsedTimer`` / ``QDeadlineTimer``."""
     modules: set[str] = set()
     functions: set[str] = set()
     for node in ast.walk(tree):
@@ -72,6 +75,9 @@ def _reads_wall_clock(tree: ast.AST) -> bool:
         if not isinstance(node, ast.Call):
             continue
         func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+        if name in _QT_CLOCK_CLASSES:
+            return True
         if isinstance(func, ast.Attribute) and func.attr in _CLOCKS and isinstance(func.value, ast.Name):
             if func.value.id in modules:
                 return True
@@ -145,6 +151,65 @@ def test_the_allowlist_names_live_guard_hits_with_reasons_and_only_shrinks() -> 
         elif not _guard_hit(source):
             stale.append(f"{name}: no longer reads a clock and asserts an ordering")
     assert stale == [], f"drop these entries and lower _ALLOWLIST_CEILING: {stale}"
+
+
+_NOT_YET_MARK = "not-yet check:"
+
+
+def _fixed_waits_then_assert(source: str) -> list[int]:
+    """Lines of a ``qWait(<constant>)`` statement directly followed by an ``assert``.
+
+    A fixed wait then an assert bets that a timer or queued event lands inside the wait; CPU contention from a
+    concurrent child (or the pure job) can push it past the end.  A wait that checks something has *not* happened
+    yet is safe (contention only delays it) and says so with a ``# not-yet check: <reason>`` comment on its line.
+    """
+    tree = ast.parse(source)
+    lines = source.splitlines()
+    found = []
+    for node in ast.walk(tree):
+        for field in ("body", "orelse", "finalbody"):
+            body = getattr(node, field, None)
+            if not isinstance(body, list):
+                continue
+            for stmt, after in zip(body, body[1:]):
+                if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and isinstance(after, ast.Assert)):
+                    continue
+                call = stmt.value
+                func = call.func
+                name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+                if name != "qWait" or not call.args or not isinstance(call.args[0], ast.Constant):
+                    continue
+                here = lines[stmt.lineno - 1]
+                comment = here.split("#", 1)[1].strip() if "#" in here else ""
+                if comment.startswith(_NOT_YET_MARK) and len(comment[len(_NOT_YET_MARK):].split()) >= 3:
+                    continue
+                found.append(stmt.lineno)
+    return sorted(found)
+
+
+def test_qt_files_never_assert_after_a_fixed_wait() -> None:
+    offenders = []
+    for path in _test_files():
+        source = _source(path)
+        if not _is_qt(path, source):
+            continue
+        offenders += [f"{path.name}:{line}" for line in _fixed_waits_then_assert(source)]
+    assert offenders == [], (
+        "a fixed QTest.qWait(N) followed by an assert races CPU contention from concurrent run_suite children; poll "
+        "until the condition holds (with a generous deadline), or mark a not-yet check with "
+        f"'# {_NOT_YET_MARK} <reason>': {offenders}"
+    )
+
+
+def test_the_fixed_wait_guard_sees_the_pattern() -> None:
+    hit = "def t():\n    QTest.qWait(130)\n    assert done\n"
+    marked = "def t():\n    QTest.qWait(50)  # not-yet check: the 100 ms timer cannot have fired\n    assert not done\n"
+    polled = "def t():\n    while not done:\n        QTest.qWait(10)\n    assert done\n"
+    assert _fixed_waits_then_assert(hit) == [2]
+    assert _fixed_waits_then_assert(marked) == []
+    assert _fixed_waits_then_assert(polled) == []
+    assert _reads_wall_clock(ast.parse("timer = QElapsedTimer()\n"))
+    assert _reads_wall_clock(ast.parse("deadline = QtCore.QDeadlineTimer(100)\n"))
 
 
 def _qt_serial_uses(tree: ast.Module) -> tuple[list[int], list[int]]:

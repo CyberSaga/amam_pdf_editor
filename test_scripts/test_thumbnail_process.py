@@ -198,7 +198,7 @@ def test_capacity_defers_thumbnail_without_gui_raster(qapp):
     assert not images and backend.metrics['fallbacks'] == 0
     # The retry is a 100 ms timer. On Windows it fires 100-131 ms after it is armed (two 15.6 ms timer ticks),
     # so a fixed 130 ms wait missed it about one run in ten. Check it is deferred, then wait for it.
-    QTest.qWait(50)
+    QTest.qWait(50)  # not-yet check: the 100 ms retry timer cannot have fired
     assert len(backend.jobs) == 1
     for _ in range(200):  # up to 2 s
         if len(backend.jobs) == 2:

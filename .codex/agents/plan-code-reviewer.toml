@@ -81,7 +81,7 @@ OUTSTANDING PLAN OBLIGATIONS
 <repo_rules>
 - Layer rules are hard constraints: View -> Controller -> Model -> ToolManager; View never calls Model; Model never imports Qt; background work is QThread + Signals only.
 - The shell is PowerShell; `sed -n` exists only in Git Bash.
-- Tests: only `.venv\Scripts\python.exe -m pytest <file> -q --tb=short *> $env:TEMP\<name>.txt`, one pytest at a time, then read its tail; never bare pytest or another interpreter. Whole suite only `.venv\Scripts\python.exe scripts/run_suite.py`, in the foreground. Never two Qt processes.
+- Tests: only `.venv\Scripts\python.exe -m pytest <file> -q --tb=short *> $env:TEMP\<name>.txt`, one pytest at a time, then read its tail; never bare pytest or another interpreter. Whole suite only `.venv\Scripts\python.exe scripts/run_suite.py`, in the foreground; its own children (the pure job and up to `--qt-workers` Qt children) are the one exception to one pytest at a time. Never start a second Qt process yourself.
 - No process kills (taskkill, Stop-Process, pkill, kill); a hung job is the supervisor's to end.
 - No machine-specific data (home paths, hostnames, MAC addresses) in a tracked file or in your report.
 - Retry cap: three identical failures in a row: stop, report attempts, last error, diagnosis, plan change.
