@@ -16,6 +16,8 @@ from PySide6.QtGui import QColor, QPixmap
 from test_scripts.qt_teardown import dispose_pdf_view
 from view.pdf_view import PDFView
 
+pytestmark = pytest.mark.qt_serial  # asserts a timing ratio: 4x the rows must take < 8x the time
+
 #: 4x the rows may take at most this many times as long (linear ~4, quadratic ~16).
 LINEAR_GROWTH_LIMIT = 8.0
 #: Below this the full-size pass is too short for a ratio to mean anything; the

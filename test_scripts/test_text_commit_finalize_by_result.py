@@ -48,6 +48,7 @@ from model.text_commit.engine import TieredCommitEngine  # noqa: E402
 from model.text_commit.replay import replay_page_streams  # noqa: E402
 
 from test_scripts.preview_levers import tokenless_view  # noqa: E402
+from test_scripts.qt_teardown import destroy_closed_view  # noqa: E402
 from test_scripts.type0_fixture_builder import encode_cids  # noqa: E402
 from view.text_editing import ESCAPE_DISCARD_NOTICE  # noqa: E402
 
@@ -169,6 +170,7 @@ class _App:
 
         monkeypatch.setattr(TieredCommitEngine, "commit", _commit_spy)
 
+        self._closed = False
         startup = main.run(argv=[str(path)], start_event_loop=False)
         self.app = startup["app"]
         self.view = view = startup["view"]
@@ -351,6 +353,9 @@ class _App:
         return arrived
 
     def close(self) -> None:
+        if self._closed:  # a test may close early; the fixture's teardown closes again (the view is gone)
+            return
+        self._closed = True
         try:
             try:
                 # Tear a kept editor down FIRST, exactly as the real close path
@@ -371,6 +376,9 @@ class _App:
             self.model.close()
             self.app.setStyleSheet("")
             self.pump(40)
+            # close() only hid the window: destroy it, or it (timers, children) stays alive and every
+            # later test of this process services it (12-09 suite audit: per-test time grew along the file).
+            destroy_closed_view(self.view)
 
 
 @pytest.fixture

@@ -5,6 +5,13 @@
 
 > Note: Entries already guarded by named regression tests were pruned on 2026-12-05 (preserved in git history); only untested/irreducible pitfalls remain here.
 
+## close() only hides a PDFView; an application event filter makes every hidden one cost per event
+- Area: test harnesses that launch `main.run` / build a `PDFView`; A6.5 interaction epoch
+- Symptom: each test of a Qt file slower than the one before (12-09: `test_text_commit_finalize_policy.py` 2 s -> 50 s per test, 282 s -> 2,170 s per file) with no failure anywhere.
+- Cause: views are not WA_DeleteOnClose and something keeps every closed one alive; A6.5 installed an application-level event filter per view in `__init__` and never removed it, so every later event of the process ran through every leaked view's filter (WSL: 3.7 k -> 318 k filter calls per launch over ten launches).
+- Fix: the view arms the filter only while shown (`_arm_interaction_epoch_filter`: showEvent / accepted close); harnesses destroy their view (`qt_teardown.destroy_closed_view`, never `close()` twice, never under a running QThread); the report-only `view` leak guard names the next leaker.  An A6.5 test that drives input must show its view.
+- File: `view/pdf_view.py`, `test_scripts/qt_teardown.py`, `scripts/pytest_leak_guards.py`
+
 ## Cancelling a page render restarted its worker and selected in-App fallback
 - Area: process raster lifecycle and performance measurement
 - Symptom: rapid navigation reloads a healthy document; requests arriving during startup rasterize in an App thread; GUI cancellation waits for the old child.
@@ -2146,3 +2153,13 @@ make it a named function the whole pipeline consults, not a local of stage one.
 - Cause: the pump DEFERS user input; Qt 6 on Windows delivers the 0 ms settle timer BEFORE the deferred keys (review probe 12-08), so a same-turn guard never sees them, and a deferred key can carry the very tick the step ended in
 - Fix: an application event filter (installed only from a step's start to 1 s after its end) drops Undo/Redo KeyPress/ShortcutOverride whose window-system timestamp is AT OR BEFORE the step's end (`_at_or_before`, 32-bit wrap-safe; GetTickCount equals Qt's key timestamp on Windows). Auto-repeat stays on, so a held key keeps undoing one step per completed verification (owner 12-08). QTest/synthesised key events have timestamp 0 and pass the filter: a test of the ordering needs a stamped QKeyEvent, and only a real keyboard proves it (acceptance row)
 - File: controller/history_key_filter.py, controller/pdf_controller.py, test_scripts/test_vector_history_controller.py
+
+## Tests wrote the user's real QSettings store (recent files) on Windows
+
+**Area:** Test isolation, `utils/preferences.py` store factories, `test_scripts/conftest.py`
+
+**Symptom:** Every suite run added repository test files to the user's real recent-files list: `test_no_jump_editor_geometry` alone wrote `files/recent` 12 times per run (QSettings spy, suite-runtime step 6 audit). With `run_suite --qt-workers` two Qt children could also read-modify-write the same store at once.
+
+**Cause:** `utils.preferences._make_default_store` is `QSettings(_ORG, _APP)`, and the legacy migration opened `QSettings(_LEGACY_ORG, _LEGACY_APP)` inline. On Windows that constructor is always the native registry store under HKCU; `QSettings.setDefaultFormat` does not affect the `(organization, application)` constructor, so a test-side default format never isolated it.
+
+**Fix:** `test_scripts/conftest.py::_isolate_preferences_store` replaces both factories (`_make_default_store` and the new `_make_legacy_store`) with per-process `IniFormat` files in a temp directory, and raises if a factory is renamed; pinned by `test_scripts/test_preferences_store_isolation.py`. Rule: a pytest process must never reach the user's real settings store; any new QSettings store must be built through a factory in `utils.preferences` and added to the conftest isolation, never constructed inline. Not covered: a subprocess child that calls `main.run` (`test_launch_fault_traps.py`, `test_quit_gate_process.py`) loads no conftest, so it still reads the real store, and the legacy-settings migration may write it once.

@@ -5,7 +5,7 @@ Codex rulebook; CLAUDE.md remains the rulebook for Claude. Precedence: the owner
 ## Commands & Hooks (`.codex/hooks.json` → `scripts/hooks/codex_hook.py`)
 
 - Tests, one file: `.venv\Scripts\python.exe -m pytest <file> -q --tb=short *> $env:TEMP\<name>.txt`, read tail (one pytest at a time).
-- Tests, whole suite: `.venv\Scripts\python.exe scripts/run_suite.py` (never single-process `pytest test_scripts/`).
+- Tests, whole suite: `.venv\Scripts\python.exe scripts/run_suite.py` (never single-process `pytest test_scripts/`); its own children (the pure job and up to `--qt-workers` Qt children) are the one exception to one pytest at a time; it deselects `needs_fixtures` unless a trigger path changed or a day passed, and such a run records no suite stamp: `--full` before a push to main.
 - Lint & Types: `.venv\Scripts\python.exe -m ruff check .` (never `ruff format`) and `.venv\Scripts\python.exe -m mypy model/ utils/`.
 
 ## Core Invariants

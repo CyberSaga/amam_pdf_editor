@@ -52,6 +52,10 @@ def _child_routed(monkeypatch):
 
 def _rig(qapp, model, monkeypatch, mode: str):
     view, controller, _stub, log = _controller(qapp, model, monkeypatch)
+    # The view is never shown, and a PDFView arms its application-level epoch filter only while shown (12-10:
+    # a hidden or never-shown view must not filter every event of the process).  The input below is real, so
+    # arm it as a shown window would, without showing (a show hydrates the heavy panels, which bumps the epoch).
+    view._arm_interaction_epoch_filter(True)
     stub = FrontStub()
     controller._object_probe._runner = stub
     # the real pending-click bookkeeping of the view runs (no doubles)

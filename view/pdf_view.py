@@ -744,9 +744,13 @@ class PDFView(QMainWindow):
         self.setMouseTracking(True)
         self.installEventFilter(self)
         # ONE chokepoint for the interaction epoch (A6.5): any user input of this window ends the
-        # moment a held text-edit press waited for.
+        # moment a held text-edit press waited for.  The filter sees every event of the whole
+        # application, so it is armed only while this window can take input: from showEvent until an
+        # accepted close (a re-shown window arms it again; destroying the view drops it).  A window
+        # that was never shown, or a closed one that stays alive (views are not WA_DeleteOnClose),
+        # costs nothing per event.
         self._interaction_epoch_filter = InteractionEpochFilter(self)
-        QApplication.instance().installEventFilter(self._interaction_epoch_filter)
+        self._interaction_epoch_filter_armed = False
 
         # --- Top Toolbar (ToolbarTabs): 48px height ---
         self._build_toolbar_tabs()
@@ -1262,6 +1266,7 @@ class PDFView(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._arm_interaction_epoch_filter(True)
         self._update_compact_shell_state()
         if self._shell_ready_emitted:
             return
@@ -5368,6 +5373,19 @@ class PDFView(QMainWindow):
             self.cancel_text_prewarm()
         return self._ensure_object_selection_manager()._clear_object_selection(*args, **kwargs)
 
+    def _arm_interaction_epoch_filter(self, armed: bool) -> None:
+        """Install or remove the application-level interaction-epoch filter (idempotent)."""
+        if armed == self._interaction_epoch_filter_armed:
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        if armed:
+            app.installEventFilter(self._interaction_epoch_filter)
+        else:
+            app.removeEventFilter(self._interaction_epoch_filter)
+        self._interaction_epoch_filter_armed = armed
+
     def bump_interaction_epoch(self) -> None:
         """Any newer press, mode change, tab/document change or finalize makes a pending
         text-edit press stale (D-A6-9); scroll and zoom do not."""
@@ -7771,4 +7789,5 @@ class PDFView(QMainWindow):
         else:
             event.accept()
         if event.isAccepted():
+            self._arm_interaction_epoch_filter(False)
             self.closed.emit()

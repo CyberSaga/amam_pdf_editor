@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import time
 import types
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -217,6 +220,15 @@ elif mode == "hang_after_finish":
     sleep_forever()
 elif mode == "hang_no_heartbeat":
     sleep_forever()
+elif mode == "timed":
+    # Step 6: a real child that records when it ran (wall clock, one file per --tag), holds --hold s, passes.
+    tag = opt("--tag")
+    started = time.time()
+    first()
+    time.sleep(float(opt("--hold") or 0.3))
+    write_junit(passed=1)
+    write_json(os.path.join(opt("--timelog"), tag + ".json"), {"start": started, "end": time.time()})
+    sys.exit(0)
 elif mode == "chatty":
     while True:
         beat("fake_mod.py::test_chatty", "start")
@@ -1322,6 +1334,7 @@ def _fake_job_runner(calls: list):
 def main_env(tmp_path: Path, monkeypatch):
     """A fake repo root with one Qt and one pure test file, a recording run_job and subprocess.run."""
     monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("PDF_EDITOR_LEAK_GUARD_REPORT", raising=False)  # record mode forces one Qt worker
     tdir = tmp_path / "test_scripts"
     tdir.mkdir()
     qt_file = tdir / "test_qt_x.py"
@@ -3625,3 +3638,804 @@ def test_job_hard_kill_of_the_supervisor_ends_the_whole_tree(fake_script: Path, 
     finally:
         _end(driver)
         _reap(pidfile)
+
+
+# --------------------------------------------------------------------------- needs_fixtures tier (12-10)
+
+
+def _tier_repo(root: Path) -> Path:
+    """A fake repo: test_fx.py is marked and imports helper / model.a / (in a function) model.c; test_plain.py
+    imports model.b."""
+    (root / "model").mkdir()
+    for name in ("__init__", "a", "b", "c"):
+        (root / "model" / f"{name}.py").write_text("", encoding="utf-8")
+    tdir = root / "test_scripts"
+    tdir.mkdir()
+    (tdir / "helper.py").write_text("", encoding="utf-8")
+    (tdir / "test_fx.py").write_text(
+        "import pytest\nimport helper\nfrom model import a\n\npytestmark = pytest.mark.needs_fixtures\n\n\n"
+        "def test_x():\n    import model.c\n",
+        encoding="utf-8",
+    )
+    (tdir / "test_plain.py").write_text("from model.b import thing\n", encoding="utf-8")
+    return root
+
+
+def test_fixture_trigger_paths_are_the_marked_tests_and_what_they_import(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    triggers = run_suite.fixture_trigger_paths(root)
+    assert {
+        "test_scripts/test_fx.py",
+        "test_scripts/helper.py",
+        "model/__init__.py",
+        "model/a.py",
+        "model/c.py",
+    } <= triggers
+    assert "model/b.py" not in triggers and "test_scripts/test_plain.py" not in triggers
+    (root / "model" / "c.py").unlink()  # deleted (or renamed away): still where the import points
+    assert "model/c.py" in run_suite.fixture_trigger_paths(root)
+
+
+def test_fixture_triggers_follow_imports_through_modules_and_take_the_test_configuration(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    # model/a.py (imported by the marked test) starts with a BOM and reaches d relatively, e absolutely.
+    (root / "model" / "a.py").write_text("\ufefffrom . import d\nfrom model.e import thing\n", encoding="utf-8")
+    for name in ("d", "e"):
+        (root / "model" / f"{name}.py").write_text("", encoding="utf-8")
+    (root / "pyproject.toml").write_text("", encoding="utf-8")
+    (root / "test_scripts" / "conftest.py").write_text("", encoding="utf-8")
+    triggers = run_suite.fixture_trigger_paths(root)
+    assert {"model/d.py", "model/e.py", "pyproject.toml", "test_scripts/conftest.py"} <= triggers
+    assert "model/b.py" not in triggers
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+        cwd=str(root),
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_changed_paths_reads_branch_commits_staged_deleted_and_untracked_paths(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--no-verify", "-m", "base")
+    assert run_suite.changed_paths(root) == []
+    _git(root, "checkout", "-q", "-b", "lane")
+    (root / "model" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _git(root, "commit", "-q", "--no-verify", "-am", "branch edit")
+    _git(root, "mv", "model/b.py", "model/b2.py")  # a rename is the deletion plus the addition
+    _git(root, "rm", "-q", "model/c.py")
+    (root / "notes.md").write_text("", encoding="utf-8")
+    assert run_suite.changed_paths(root) == ["model/a.py", "model/b.py", "model/b2.py", "model/c.py", "notes.md"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_changed_paths_without_a_main_ref_cannot_tell(tmp_path: Path) -> None:
+    root = _tier_repo(tmp_path)
+    _git(root, "init", "-q", "-b", "trunk")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--no-verify", "-m", "base")
+    assert run_suite.changed_paths(root) is None
+
+
+def test_fixture_tier_explicit_choices_never_ask_git(tmp_path: Path, monkeypatch) -> None:
+    def no_git(root=None):
+        raise AssertionError("an explicit choice must not look at the changed paths")
+
+    monkeypatch.setattr(run_suite, "changed_paths", no_git)
+    for argv in (["-m", "not slow"], ["--files", "test_scripts/test_x.py"], ["--full"], ["--", "-m", "slow"]):
+        include, why = run_suite.fixture_tier(run_suite._parse_args(argv), root=tmp_path)
+        assert include is True, argv
+        assert why
+
+
+def _tier(monkeypatch, root: Path, changed, *, last_pass_hours_ago: float | None):
+    monkeypatch.setattr(run_suite, "changed_paths", lambda root=None: changed)
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    if last_pass_hours_ago is not None:
+        run_suite.record_fixture_pass(root, now - timedelta(hours=last_pass_hours_ago))
+    return run_suite.fixture_tier(run_suite._parse_args([]), root=root, now=now)
+
+
+def test_fixture_tier_includes_them_when_a_trigger_path_changed(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    include, why = _tier(monkeypatch, root, ["docs/x.md", "model/a.py"], last_pass_hours_ago=1)
+    assert include is True
+    assert "model/a.py" in why
+
+
+def test_fixture_tier_deselects_them_after_a_recent_pass_and_no_trigger(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    include, why = _tier(monkeypatch, root, ["docs/x.md", "model/b.py"], last_pass_hours_ago=2)
+    assert include is False
+    assert "2.0 h ago" in why
+
+
+def test_fixture_tier_daily_rule_and_missing_record(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    assert _tier(monkeypatch, root, [], last_pass_hours_ago=25)[0] is True
+    (root / run_suite.FIXTURE_RECORD).unlink()
+    assert _tier(monkeypatch, root, [], last_pass_hours_ago=None) == (
+        True,
+        "no whole run with them has passed here yet",
+    )
+
+
+def test_fixture_tier_runs_everything_when_git_cannot_tell(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    assert _tier(monkeypatch, root, None, last_pass_hours_ago=1)[0] is True
+
+
+def test_fixture_tier_takes_a_pass_dated_in_the_future_for_no_record(tmp_path: Path, monkeypatch) -> None:
+    root = _tier_repo(tmp_path)
+    include, why = _tier(monkeypatch, root, [], last_pass_hours_ago=-7 * 24)
+    assert include is True
+    assert "future" in why
+
+
+def test_main_without_fixture_tests_composes_the_marker_and_records_no_stamp(main_env, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
+    monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (False, "nothing changed"))
+    monkeypatch.setattr(
+        run_suite.suite_stamp, "clean_tree", lambda root: pytest.fail("a run without the fixture tests stamped")
+    )
+    recorded: list = []
+    monkeypatch.setattr(run_suite, "record_fixture_pass", lambda *a, **k: recorded.append(a))
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    assert {spec.marker_expr for spec, _kw in main_env["jobs"]} == {"not needs_fixtures"}
+    assert recorded == []
+    assert "needs_fixtures tests deselected (nothing changed)" in capsys.readouterr().out
+
+
+def test_main_with_fixture_tests_records_a_whole_passing_run(main_env, monkeypatch) -> None:
+    (main_env["root"] / "test_files").mkdir()
+    (main_env["root"] / "test_files" / "fixture.pdf").write_bytes(b"%PDF")
+    monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
+    monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (True, "--full"))
+    monkeypatch.setattr(run_suite.suite_stamp, "clean_tree", lambda root: (None, "not a git tree"))
+    recorded: list = []
+    monkeypatch.setattr(run_suite, "record_fixture_pass", lambda *a, **k: recorded.append(a))
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    assert {spec.marker_expr for spec, _kw in main_env["jobs"]} == {None}
+    assert len(recorded) == 1
+
+
+def test_main_records_no_fixture_pass_when_the_fixtures_are_absent(main_env, monkeypatch, capsys) -> None:
+    """On a checkout without test_files/ (or with only conftest's synthetic 1.pdf) the needs_fixtures tests skip:
+    a green run must not restart the daily rule."""
+    monkeypatch.setattr(run_suite, "discover", lambda: [main_env["qt"], main_env["pure"]])
+    monkeypatch.setattr(run_suite, "fixture_tier", lambda args: (True, "--full"))
+    monkeypatch.setattr(run_suite.suite_stamp, "clean_tree", lambda root: (None, "not a git tree"))
+    recorded: list = []
+    monkeypatch.setattr(run_suite, "record_fixture_pass", lambda *a, **k: recorded.append(a))
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    (main_env["root"] / "test_files").mkdir()
+    (main_env["root"] / "test_files" / "1.pdf").write_bytes(b"%PDF")
+    assert run_suite.main(["--out", str(main_env["out"])]) == 0
+    assert recorded == []
+    assert "the daily rule is not restarted" in capsys.readouterr().out
+
+
+def test_fixture_trigger_paths_include_the_parent_package_inits(tmp_path: Path) -> None:
+    """Importing pkg.sub.mod runs pkg/__init__.py and pkg/sub/__init__.py: a change there brings the tests back."""
+    root = _tier_repo(tmp_path)
+    (root / "pkg" / "sub").mkdir(parents=True)
+    for name in ("pkg/__init__.py", "pkg/sub/__init__.py", "pkg/sub/mod.py"):
+        (root / name).write_text("", encoding="utf-8")
+    marked = root / "test_scripts" / "test_fx.py"
+    marked.write_text(marked.read_text(encoding="utf-8") + "\nimport pkg.sub.mod\n", encoding="utf-8")
+    triggers = run_suite.fixture_trigger_paths(root)
+    assert {"pkg/__init__.py", "pkg/sub/__init__.py", "pkg/sub/mod.py"} <= triggers
+
+
+# --------------------------------------------------------------------------- step 6: concurrent Qt workers
+# plans/suite-runtime-step6-qt-parallel.md 2.1-2.6: N Qt children at once, qt_serial files alone, longest first.
+
+
+def _qt_tree(root: Path, names: list[str], serial: tuple[str, ...] = ()) -> list[Path]:
+    """Qt test files test_<name>.py under root/test_scripts; the *serial* ones carry the module-level marker."""
+    tdir = root / "test_scripts"
+    tdir.mkdir(exist_ok=True)
+    paths = []
+    for name in names:
+        body = "from PySide6 import QtCore\n"
+        if name in serial:
+            body = "import pytest\n\npytestmark = pytest.mark.qt_serial  # a wall-clock bound\n" + body
+        path = tdir / f"test_{name}.py"
+        path.write_text(body, encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+class _QtOverlap:
+    """run_job fake: tracks the live Qt jobs under a lock, records each one's start and end order and any overlap
+    with a serial job; until *company* Qt jobs have once been alive together, a parallel job waits (at most
+    *company_timeout* s, generous for a loaded box: only a pool that never reaches *company* pays it) for them."""
+
+    def __init__(self, calls: list, *, company: int = 0, hold: float = 0.0, company_timeout: float = 10.0) -> None:
+        import threading
+
+        self.inner = _fake_job_runner(calls)
+        self.cond = threading.Condition()
+        self.alive: dict[str, bool] = {}  # name -> serial
+        self.max_alive = 0
+        self.order: list[str] = []
+        self.threads: dict[str, str] = {}
+        self.violations: list[str] = []
+        self.company = company
+        self.hold = hold
+        self.company_timeout = company_timeout
+
+    def __call__(self, spec, out_dir, **kw):
+        import threading
+
+        if spec.lane != "qt":
+            return self.inner(spec, out_dir, **kw)
+        with self.cond:
+            if spec.serial and self.alive:
+                self.violations.append(f"serial {spec.name} started beside {sorted(self.alive)}")
+            if any(self.alive.values()):
+                self.violations.append(f"{spec.name} started beside serial {sorted(self.alive)}")
+            self.alive[spec.name] = spec.serial
+            self.max_alive = max(self.max_alive, len(self.alive))
+            self.order.append(spec.name)
+            self.threads[spec.name] = threading.current_thread().name
+            self.cond.notify_all()
+            if self.company and not spec.serial:
+                # max_alive, not len(alive): a tail job that can find no company left does not wait
+                self.cond.wait_for(lambda: self.max_alive >= self.company, timeout=self.company_timeout)
+        if self.hold:
+            time.sleep(self.hold)
+        try:
+            return self.inner(spec, out_dir, **kw)
+        finally:
+            with self.cond:
+                del self.alive[spec.name]
+                self.cond.notify_all()
+
+
+def _named_junit_runner(calls: list, delays: dict[str, float] | None = None):
+    """run_job fake whose junit holds one passing case named after the job; a job may sleep first."""
+
+    def fake(spec, out_dir, **kw):
+        calls.append((spec, kw))
+        time.sleep((delays or {}).get(spec.name, 0.0))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log, hb = out_dir / f"{spec.name}.log", out_dir / f"{spec.name}.heartbeat"
+        log.write_text("", encoding="utf-8")
+        hb.write_text("", encoding="utf-8")
+        junit = out_dir / f"{spec.name}.xml"
+        junit.write_text(
+            f'<testsuites><testsuite name="s"><testcase classname="m" name="{spec.name}"/></testsuite></testsuites>',
+            encoding="utf-8",
+        )
+        return JobResult(spec, "OK", 0, None, junit, log, hb, [], 0.1)
+
+    return fake
+
+
+def _argv(main_env, files: list[Path], *extra: str) -> list[str]:
+    return [*extra, "--files", *map(str, files), "--out", str(main_env["out"])]
+
+
+def test_qt_serial_marker_is_read_from_the_module_level_pytestmark_only() -> None:
+    serial = [
+        "import pytest\npytestmark = pytest.mark.qt_serial\n",
+        "import pytest\npytestmark = [pytest.mark.windows_only, pytest.mark.qt_serial]  # bound\n",
+        "import pytest\npytestmark = (\n    pytest.mark.qt_serial,\n    pytest.mark.needs_fixtures,\n)\n",
+        "from pytest import mark\npytestmark: list = [mark.qt_serial]\n",
+        "\ufeffimport pytest\npytestmark = pytest.mark.qt_serial  # a file saved with a BOM\n",
+    ]
+    parallel = [
+        "import pytest\n# not qt_serial: the clock is a wait-until deadline only\n",
+        "import pytest\n\n@pytest.mark.qt_serial\ndef test_x():\n    pass\n",
+        "import pytest\npytestmark = pytest.mark.windows_only\nNOTE = 'pytest.mark.qt_serial'\n",
+        "def broken(:\n",
+    ]
+    assert [run_suite.is_qt_serial(src) for src in serial] == [True] * len(serial)
+    assert [run_suite.is_qt_serial(src) for src in parallel] == [False] * len(parallel)
+
+
+def test_build_jobs_marks_serial_qt_files_and_never_the_pure_job(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    plain, marked = _qt_tree(tmp_path, ["plain", "marked"], serial=("marked",))
+    pure = tmp_path / "test_scripts" / "test_pure_y.py"
+    pure.write_text("import pytest\npytestmark = pytest.mark.qt_serial\n", encoding="utf-8")
+    jobs = run_suite.build_jobs([plain, marked, pure], "all", None, [])
+    assert [(j.name, j.lane, j.serial) for j in jobs] == [
+        ("pure", "pure", False),
+        ("test_plain", "qt", False),
+        ("test_marked", "qt", True),
+    ]
+
+
+def test_every_job_owns_its_log_junit_heartbeat_and_coverage_even_with_one_stem_twice(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """2.4: concurrent children must never share a file; a repeated stem gets its own job name."""
+    monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    first = _qt_tree(tmp_path, ["x", "y"])
+    other = tmp_path / "other" / "test_scripts"
+    other.mkdir(parents=True)
+    second = _qt_tree(tmp_path / "other", ["x"])
+    pure = tmp_path / "test_scripts" / "test_pure.py"
+    pure.write_text("import json\n", encoding="utf-8")
+    jobs = run_suite.build_jobs([*first, *second, pure], "all", None, [])
+    names = [job.name for job in jobs]
+    assert names == ["pure", "test_x", "test_y", "test_x-2"]
+    out = tmp_path / "out"
+    owned: list[Path] = []
+    for job in jobs:
+        for stem in (job.name, f"{job.name}.collect", f"{job.name}-rerun", f"{job.name}-rerun.collect"):
+            paths = run_suite._ChildPaths.under(out, stem)
+            owned += [paths.log, paths.junit, paths.heartbeat]
+        owned.append(Path(run_suite._job_env(job, {}, cov=True)["COVERAGE_FILE"]))
+    assert len(owned) == len(set(owned)), "two jobs share a log, junit, heartbeat or coverage file"
+
+
+def test_qt_workers_rejects_zero_and_negatives_and_defaults_to_two() -> None:
+    for bad in ("0", "-1", "two"):
+        with pytest.raises(SystemExit) as excinfo:
+            run_suite._parse_args(["--qt-workers", bad])
+        assert excinfo.value.code == 2
+    assert run_suite._parse_args([]).qt_workers is None  # not given: resolved to the default in main
+    assert run_suite.DEFAULT_QT_WORKERS == 2
+    assert run_suite._parse_args(["--qt-workers", "3"]).qt_workers == 3
+
+
+def test_qt_pool_runs_at_most_n_qt_children_and_reaches_n(main_env, monkeypatch) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c", "d", "e", "f"])
+    for n in (2, 3):
+        probe = _QtOverlap(main_env["jobs"], company=n)
+        monkeypatch.setattr(run_suite, "run_job", probe)
+        assert run_suite.main(_argv(main_env, [*files, main_env["pure"]], "--qt-workers", str(n))) == 0
+        assert probe.max_alive == n, f"--qt-workers {n}: at most {probe.max_alive} Qt jobs ran at once"
+        assert sorted(probe.order) == [f"test_{x}" for x in "abcdef"], "every Qt job runs exactly once"
+        schedule = json.loads((main_env["out"] / "schedule.json").read_text(encoding="utf-8"))
+        assert schedule["qt_workers"] == n and schedule["max_qt_overlap"] == n
+        assert sorted(job["name"] for job in schedule["jobs"]) == sorted(["pure", *probe.order])
+
+
+def test_qt_serial_job_runs_alone_after_the_pool_drains(main_env, monkeypatch) -> None:
+    files = _qt_tree(main_env["root"], ["a", "s1", "b", "c", "s2", "d"], serial=("s1", "s2"))
+    probe = _QtOverlap(main_env["jobs"], company=2, hold=0.05)
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, [*files, main_env["pure"]], "--qt-workers", "2")) == 0
+    assert probe.violations == []
+    assert probe.max_alive == 2
+    assert probe.order[-2:] == ["test_s1", "test_s2"], "the serial phase starts once the pool has drained"
+    schedule = json.loads((main_env["out"] / "schedule.json").read_text(encoding="utf-8"))
+    qt = [job for job in schedule["jobs"] if job["lane"] == "qt"]
+    for job in (j for j in qt if j["serial"]):
+        others = [o for o in qt if o is not job and o["start"] < job["end"] and job["start"] < o["end"]]
+        assert others == [], f"{job['name']} overlapped {[o['name'] for o in others]}"
+
+
+def test_qt_serial_children_never_overlap_a_qt_child_real_processes(
+    main_env, fake_script: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """2.3: fake children that record their own start and end: a qt_serial job overlaps no other Qt child."""
+    files = _qt_tree(main_env["root"], ["a", "b", "s", "c"], serial=("s",))
+    timelog = tmp_path / "timelog"
+    timelog.mkdir()
+
+    def factory(spec, junit, python=sys.executable, extra=()):
+        # --hold 1.5: two children overlap even if one interpreter starts over a second late on a loaded box
+        return [python, str(fake_script), "timed", "--junitxml", str(junit), "--tag", spec.name,
+                "--timelog", str(timelog), "--hold", "1.5", *extra]  # fmt: skip
+
+    def real(spec, out_dir, **kw):
+        return _REAL_RUN_JOB(spec, out_dir, **{**kw, "cwd": tmp_path, "command_factory": factory, "poll_seconds": POLL})
+
+    monkeypatch.setattr(run_suite, "run_job", real)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    spans = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in timelog.glob("*.json")}
+    assert sorted(spans) == ["test_a", "test_b", "test_c", "test_s"]
+    serial = spans.pop("test_s")
+    overlapping = [n for n, s in spans.items() if s["start"] < serial["end"] and serial["start"] < s["end"]]
+    assert overlapping == [], f"the serial child overlapped {overlapping}"
+    parallel_overlap = [
+        (x, y) for x in spans for y in spans if x < y
+        if spans[x]["start"] < spans[y]["end"] and spans[y]["start"] < spans[x]["end"]
+    ]  # fmt: skip
+    assert parallel_overlap, "two workers never ran two Qt children at once"
+
+
+def test_qt_pool_returns_results_in_job_order(main_env, monkeypatch) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c", "d"])
+    calls: list = []
+    delays = {"test_a": 0.4, "test_b": 0.3, "test_c": 0.0, "test_d": 0.0}  # a and b finish last
+    monkeypatch.setattr(run_suite, "run_job", _named_junit_runner(calls, delays))
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    merged = ET.parse(main_env["out"] / "junit.xml").getroot()
+    assert [c.get("name") for c in merged.iter("testcase")] == ["test_a", "test_b", "test_c", "test_d"]
+
+
+def test_qt_workers_one_keeps_todays_order_output_and_thread(main_env, monkeypatch, capsys) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c"])
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    durations.write_text(json.dumps({"selections": {"": {"test_scripts/test_c.py": 99.0}}}), encoding="utf-8")
+    probe = _QtOverlap(main_env["jobs"])
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "1")) == 0
+    assert probe.order == ["test_a", "test_b", "test_c"], "one worker keeps discovery order"
+    assert set(probe.threads.values()) == {"MainThread"}
+    out = capsys.readouterr().out.splitlines()
+    assert [line for line in out if line.startswith("[qt ")] == [
+        "[qt 1/3] test_a.py ... OK 0.1s",
+        "[qt 2/3] test_b.py ... OK 0.1s",
+        "[qt 3/3] test_c.py ... OK 0.1s",
+    ]
+    assert not any("--qt-workers" in line for line in out)
+
+
+def test_header_prints_the_qt_worker_count(main_env, capsys) -> None:
+    files = _qt_tree(main_env["root"], ["a"])
+    assert run_suite.main(_argv(main_env, [*files, main_env["pure"]])) == 0
+    header = next(line for line in capsys.readouterr().out.splitlines() if " jobs -> " in line)
+    assert header.endswith(", qt workers 2)"), header
+    assert run_suite.main(_argv(main_env, files, "--qt-workers", "3")) == 0
+    header = next(line for line in capsys.readouterr().out.splitlines() if " jobs -> " in line)
+    assert header.endswith(", qt workers 3)"), header
+
+
+def test_no_parallel_lanes_forces_one_worker_and_says_so(main_env, monkeypatch, capsys) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c"])
+    probe = _QtOverlap(main_env["jobs"])
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    argv = _argv(main_env, [*files, main_env["pure"]], "--no-parallel-lanes", "--qt-workers", "3")
+    assert run_suite.main(argv) == 0
+    assert probe.max_alive == 1 and set(probe.threads.values()) == {"MainThread"}
+    assert [spec.name for spec, _ in main_env["jobs"]] == ["pure", "test_a", "test_b", "test_c"]
+    out = capsys.readouterr().out
+    assert out.count("--no-parallel-lanes runs one job at a time; --qt-workers 3 ignored") == 1
+    assert "qt workers 1)" in out
+    run_suite.main(_argv(main_env, files, "--no-parallel-lanes"))  # no explicit --qt-workers: nothing to override
+    assert "ignored" not in capsys.readouterr().out
+
+
+def test_qt_pool_cancels_every_worker_and_reraises_the_first_error(main_env, monkeypatch) -> None:
+    import threading
+
+    files = _qt_tree(main_env["root"], ["a", "b", "c", "d"])
+    started = threading.Barrier(2, timeout=10)
+    seen: dict[str, bool] = {}
+    ran: list[str] = []
+
+    def fake(spec, out_dir, **kw):
+        ran.append(spec.name)
+        if spec.lane == "pure":
+            seen["pure"] = kw["cancel"].wait(timeout=10)
+            raise run_suite.JobCancelled(spec.name)
+        started.wait()
+        if spec.name == "test_a":
+            raise RuntimeError("supervisor bug")
+        seen[spec.name] = kw["cancel"].wait(timeout=10)
+        raise run_suite.JobCancelled(spec.name)
+
+    monkeypatch.setattr(run_suite, "run_job", fake)
+    with pytest.raises(RuntimeError, match="supervisor bug"):  # the first error, not a sibling's JobCancelled
+        run_suite.main(_argv(main_env, [*files, main_env["pure"]], "--qt-workers", "2"))
+    assert seen == {"pure": True, "test_b": True}, "every running job must see the cancel"
+    assert sorted(ran) == ["pure", "test_a", "test_b"], "no new job starts after the cancel"
+
+
+def test_qt_pool_ctrl_c_on_the_main_thread_cancels_every_worker(main_env, monkeypatch) -> None:
+    import _thread
+    import threading
+
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    files = _qt_tree(main_env["root"], ["a", "b"])
+    started = threading.Barrier(2, timeout=10)
+    seen: dict[str, bool] = {}
+
+    def fake(spec, out_dir, **kw):
+        started.wait()
+        if spec.name == "test_a":
+            _thread.interrupt_main()  # what Ctrl+C does while the main thread waits on the pool
+        seen[spec.name] = kw["cancel"].wait(timeout=10)
+        raise run_suite.JobCancelled(spec.name)
+
+    monkeypatch.setattr(run_suite, "run_job", fake)
+    with pytest.raises(KeyboardInterrupt):
+        run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2"))
+    assert seen == {"test_a": True, "test_b": True}
+
+
+def test_a_pure_thread_crash_cancels_the_qt_pool(main_env, monkeypatch) -> None:
+    import threading
+
+    files = _qt_tree(main_env["root"], ["a", "b"])
+    seen: dict[str, bool] = {}
+    qt_started = threading.Event()
+
+    def fake(spec, out_dir, **kw):
+        if spec.lane == "pure":
+            qt_started.wait(timeout=10)
+            raise RuntimeError("pure supervisor bug")
+        qt_started.set()
+        seen[spec.name] = kw["cancel"].wait(timeout=10)
+        raise run_suite.JobCancelled(spec.name)
+
+    monkeypatch.setattr(run_suite, "run_job", fake)
+    with pytest.raises(RuntimeError, match="pure supervisor bug"):
+        run_suite.main(_argv(main_env, [*files, main_env["pure"]], "--qt-workers", "2"))
+    assert seen and all(seen.values()), "the Qt workers never heard of the pure thread's crash"
+
+
+def test_charz_qt_pool_failure_ends_a_sibling_workers_real_tree(
+    main_env, fake_script: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Two Qt workers end to end: one raises while the other's real child + grandchild run; none survives."""
+    files = _qt_tree(main_env["root"], ["a", "b"])
+    pidfile = tmp_path / "pids.json"
+    factory = Factory(fake_script, "hang_with_grandchild", pidfile=pidfile)
+
+    def fake(spec, out_dir, **kw):
+        if spec.name == "test_b":
+            deadline = time.monotonic() + 20
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            raise RuntimeError("worker b failed")
+        return _REAL_RUN_JOB(spec, out_dir, **{**kw, "cwd": tmp_path, "command_factory": factory, "poll_seconds": POLL})
+
+    monkeypatch.setattr(run_suite, "run_job", fake)
+    argv = _argv(main_env, files, "--lane", "qt", "--qt-workers", "2", "--file-ceiling", str(CANCEL_CEILING))
+    try:
+        with pytest.raises(RuntimeError, match="worker b failed"):
+            run_suite.main(argv)
+        assert pidfile.exists(), "worker b raised before worker a's child spawned its grandchild"
+        _assert_tree_gone(pidfile)
+    finally:
+        _reap(pidfile)
+
+
+def test_qt_start_order_is_longest_first_with_unknown_files_first(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    files = _qt_tree(tmp_path, ["a", "b", "c", "d", "e"])
+    jobs = run_suite.build_jobs(files, "qt", None, [])
+    known = {"test_scripts/test_a.py": 5.0, "test_scripts/test_c.py": 50.0, "test_scripts/test_d.py": 5.0}
+    ordered = run_suite.qt_start_order(jobs, known)
+    assert [j.name for j in ordered] == ["test_b", "test_e", "test_c", "test_a", "test_d"]
+    assert [j.name for j in run_suite.qt_start_order(jobs, None)] == [j.name for j in jobs]
+
+
+def test_qt_durations_are_read_written_and_merged(main_env, monkeypatch) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c"])
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    durations.write_text(
+        json.dumps({"selections": {"": {"test_scripts/test_c.py": 90.0, "test_scripts/test_b.py": 50.0,
+                                        "test_scripts/test_gone.py": 7.0}}}),
+        encoding="utf-8",
+    )  # fmt: skip
+    probe = _QtOverlap(main_env["jobs"], company=2)
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    # test_a has no history, so it goes first; then c (90 s) -- the pool's first two picks, in either order.
+    assert set(probe.order[:2]) == {"test_a", "test_c"} and probe.order[2] == "test_b"
+    written = json.loads(durations.read_text(encoding="utf-8"))["selections"]
+    assert written == {
+        "": {
+            "test_scripts/test_a.py": 0.1,
+            "test_scripts/test_b.py": 0.1,
+            "test_scripts/test_c.py": 0.1,
+            "test_scripts/test_gone.py": 7.0,  # merged: a file this run did not run keeps its value
+        }
+    }
+
+
+def test_qt_durations_are_written_by_a_one_worker_run_too(main_env, monkeypatch) -> None:
+    files = _qt_tree(main_env["root"], ["a"])
+    assert run_suite.main(_argv(main_env, files, "--qt-workers", "1")) == 0
+    written = json.loads((main_env["root"] / ".run_suite" / "qt_durations.json").read_text(encoding="utf-8"))
+    assert written == {"selections": {"": {"test_scripts/test_a.py": 0.1}}}
+
+
+def test_qt_durations_are_kept_per_selection(main_env, monkeypatch) -> None:
+    """A default run deselects needs_fixtures: its few-second times must not reorder the next --full run."""
+    files = _qt_tree(main_env["root"], ["a", "b", "c"])
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    whole = {"test_scripts/test_a.py": 1.0, "test_scripts/test_b.py": 2.0, "test_scripts/test_c.py": 900.0}
+    durations.write_text(json.dumps({"selections": {"": whole}}), encoding="utf-8")
+    probe = _QtOverlap(main_env["jobs"], company=2)
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    argv = _argv(main_env, files, "--lane", "qt", "--qt-workers", "2", "-m", "not needs_fixtures")
+    assert run_suite.main(argv) == 0
+    assert "test_c" in probe.order[:2], "no times for this selection yet: the whole-file times order it"
+    written = json.loads(durations.read_text(encoding="utf-8"))["selections"]
+    assert written[""] == whole, "a filtered run never overwrites the whole-file times"
+    assert written["not needs_fixtures"] == {f"test_scripts/test_{x}.py": 0.1 for x in "abc"}
+    assert run_suite.selection_durations(written, "not needs_fixtures") == written["not needs_fixtures"]
+    assert run_suite.selection_durations(written, None) == whole
+    assert run_suite.selection_durations(written, "slow") == whole
+    assert run_suite.selection_durations(None, None) is None
+
+
+def test_a_first_full_run_orders_by_the_default_runs_times_with_fixture_files_first(main_env, monkeypatch) -> None:
+    """A machine that only ran the default tier has no whole-file times: the first --full run orders by the default
+    run's times, and a file naming needs_fixtures (timed with its tests deselected) starts first."""
+    files = _qt_tree(main_env["root"], ["a", "b", "z"])
+    fixture_file = main_env["root"] / "test_scripts" / "test_z.py"
+    fixture_file.write_text(fixture_file.read_text(encoding="utf-8") + "# needs_fixtures\n", encoding="utf-8")
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    default = {"test_scripts/test_a.py": 5.0, "test_scripts/test_b.py": 50.0, "test_scripts/test_z.py": 2.0}
+    durations.write_text(json.dumps({"selections": {"not needs_fixtures": default}}), encoding="utf-8")
+    probe = _QtOverlap(main_env["jobs"])
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    assert set(probe.order[:2]) == {"test_z", "test_b"}, "the fixture file first, then the longest known"
+    assert run_suite.selection_durations({"x": {"f": 1.0}, "y": {"f": 3.0, "g": 2.0}}, None, {"g"}) == {"f": 3.0}
+
+
+def test_a_corrupt_durations_file_is_ignored_with_one_line(main_env, monkeypatch, capsys) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c"])
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    for corrupt in (
+        "{not json",
+        "[]",
+        json.dumps({"seconds": {"test_scripts/test_c.py": 9.0}}),
+        json.dumps({"selections": {"": {"test_scripts/test_c.py": "slow"}}}),
+        json.dumps({"selections": {"": {"test_scripts/test_c.py": -1}}}),
+        json.dumps({"selections": {"": [1, 2]}}),
+    ):
+        durations.write_text(corrupt, encoding="utf-8")
+        calls: list = []
+        monkeypatch.setattr(run_suite, "run_job", _named_junit_runner(calls))
+        assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+        out = capsys.readouterr().out
+        assert out.count("qt_durations.json") == 1 and "ignored" in out, out
+        assert sorted(spec.name for spec, _ in calls) == ["test_a", "test_b", "test_c"]
+        written = json.loads(durations.read_text(encoding="utf-8"))
+        assert written["selections"][""]["test_scripts/test_c.py"] == 0.1
+
+
+def test_qt_pool_prints_one_whole_line_per_job(main_env, monkeypatch, capsys) -> None:
+    files = _qt_tree(main_env["root"], ["a", "b", "c", "d"])
+    probe = _QtOverlap(main_env["jobs"], company=2)
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[qt ")]
+    assert sorted(lines) == [f"[qt {i}/4] test_{x}.py ... OK 0.1s" for i, x in enumerate("abcd", 1)]
+
+
+def test_ctrl_c_after_the_qt_lane_cancels_the_pure_job(main_env, monkeypatch) -> None:
+    """2.5: the Qt lane now ends before the pure job, so this thread then waits on the pure thread; a Ctrl+C in that
+    wait must still set the cancel (and the schedule is still written)."""
+    import _thread
+    import threading
+
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    files = _qt_tree(main_env["root"], ["a"])
+    seen: dict[str, bool] = {}
+    inner = _fake_job_runner([])
+    qt_done = threading.Event()
+
+    def fake(spec, out_dir, **kw):
+        if spec.lane != "pure":
+            try:
+                return inner(spec, out_dir, **kw)
+            finally:
+                qt_done.set()
+        assert qt_done.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(t.name.startswith("run_suite-qt-") for t in threading.enumerate()):
+            time.sleep(0.02)
+        time.sleep(1.0)  # several _POOL_JOIN_SECONDS slices: the main thread is past the Qt lane, waiting on this job
+        _thread.interrupt_main()  # what a console Ctrl+C does
+        seen["pure"] = kw["cancel"].wait(timeout=10)
+        raise run_suite.JobCancelled(spec.name)
+
+    monkeypatch.setattr(run_suite, "run_job", fake)
+    with pytest.raises(KeyboardInterrupt):
+        run_suite.main(_argv(main_env, [*files, main_env["pure"]], "--qt-workers", "2"))
+    assert seen == {"pure": True}, "the Ctrl+C never reached the pure job's supervisor"
+    assert (main_env["out"] / "schedule.json").is_file()
+
+
+def test_a_run_narrowed_after_double_dash_keeps_the_qt_durations(main_env, monkeypatch) -> None:
+    """-k / -x / -m after -- time a part of each file; the next whole run must still order by whole-file times."""
+    files = _qt_tree(main_env["root"], ["a", "b"])
+    durations = main_env["root"] / ".run_suite" / "qt_durations.json"
+    durations.parent.mkdir(parents=True, exist_ok=True)
+    before = {"selections": {"": {"test_scripts/test_a.py": 42.0, "test_scripts/test_b.py": 42.0}}}
+    durations.write_text(json.dumps(before), encoding="utf-8")
+    for extra in (["-k", "x"], ["-x"], ["-m", "slow"]):
+        calls: list = []
+        monkeypatch.setattr(run_suite, "run_job", _named_junit_runner(calls))
+        assert run_suite.main([*_argv(main_env, files, "--lane", "qt", "--qt-workers", "2"), "--", *extra]) == 0
+        assert sorted(spec.name for spec, _ in calls) == ["test_a", "test_b"]
+        assert json.loads(durations.read_text(encoding="utf-8")) == before, extra
+
+
+def test_qt_durations_record_only_jobs_that_ended_normally(tmp_path: Path, monkeypatch) -> None:
+    """A hang or crash (stall kill, ceiling, rerun), a collection error or an empty selection (rc 5) says nothing
+    about the file's length."""
+    monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    names = ["ok", "fail", "rc5", "hung", "crash", "collect"]
+    statuses = [
+        run_suite.STATUS_OK,
+        run_suite.STATUS_FAIL,
+        run_suite.STATUS_RC5_OK,
+        run_suite.STATUS_HUNG,
+        run_suite.STATUS_CRASH,
+        run_suite.STATUS_COLLECT_ERROR,
+    ]
+    jobs = run_suite.build_jobs(_qt_tree(tmp_path, names), "qt", None, [])
+    results = [
+        JobResult(spec, status, 0, None, None, tmp_path / "log", tmp_path / "hb", [], 3.0)
+        for spec, status in zip(jobs, statuses, strict=True)
+    ]
+    old = {"": {f"test_scripts/test_{name}.py": 42.0 for name in names}}
+    run_suite.record_qt_durations(results, old, None, root=tmp_path)
+    written = json.loads((tmp_path / ".run_suite" / "qt_durations.json").read_text(encoding="utf-8"))
+    assert written["selections"][""] == {
+        "test_scripts/test_ok.py": 3.0,
+        "test_scripts/test_fail.py": 3.0,
+        "test_scripts/test_rc5.py": 42.0,
+        "test_scripts/test_hung.py": 42.0,
+        "test_scripts/test_crash.py": 42.0,
+        "test_scripts/test_collect.py": 42.0,
+    }
+
+
+def test_main_runs_a_file_given_twice_once_and_says_so(main_env, monkeypatch, capsys) -> None:
+    """2.1: one file never has two children at once, even when overlapping --files globs name it twice."""
+    files = _qt_tree(main_env["root"], ["a", "b"])
+    probe = _QtOverlap(main_env["jobs"])
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    again = files[0].parent / ".." / "test_scripts" / files[0].name  # the same file, spelled another way
+    argv = _argv(main_env, [files[0], files[1], again, files[1]], "--lane", "qt", "--qt-workers", "2")
+    assert run_suite.main(argv) == 0
+    assert sorted(probe.order) == ["test_a", "test_b"]
+    lines = [line for line in capsys.readouterr().out.splitlines() if "more than once" in line]
+    assert len(lines) == 1, lines
+    assert "test_scripts/test_a.py" in lines[0] and "test_scripts/test_b.py" in lines[0]
+
+
+def test_build_jobs_names_stems_that_differ_only_by_case_apart(tmp_path: Path, monkeypatch) -> None:
+    """NTFS paths ignore case: test_X and test_x would share one log, junit, heartbeat and .coverage file."""
+    monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    (lower,) = _qt_tree(tmp_path, ["x"])
+    other = tmp_path / "other" / "test_scripts"
+    other.mkdir(parents=True)
+    upper = other / "test_X.py"
+    upper.write_text("from PySide6 import QtCore\n", encoding="utf-8")
+    jobs = run_suite.build_jobs([lower, upper], "qt", None, [])
+    assert [job.name for job in jobs] == ["test_x", "test_X-2"]
+    assert len({job.name.casefold() for job in jobs}) == len(jobs)
+
+
+def test_leak_guard_record_mode_forces_one_qt_worker_and_says_so(main_env, monkeypatch, capsys) -> None:
+    """Record mode appends every finding to one shared file, which concurrent Qt children would interleave."""
+    files = _qt_tree(main_env["root"], ["a", "b", "c"])
+    monkeypatch.setenv("PDF_EDITOR_LEAK_GUARD_REPORT", str(main_env["root"] / "leaks.jsonl"))
+    for extra in (("--qt-workers", "3"), ()):  # an explicit count and the default 2
+        probe = _QtOverlap(main_env["jobs"])
+        monkeypatch.setattr(run_suite, "run_job", probe)
+        assert run_suite.main(_argv(main_env, files, "--lane", "qt", *extra)) == 0
+        assert probe.max_alive == 1 and set(probe.threads.values()) == {"MainThread"}, extra
+        out = capsys.readouterr().out
+        assert out.count("PDF_EDITOR_LEAK_GUARD_REPORT") == 1 and "qt workers 1)" in out, out
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "1")) == 0
+    assert "PDF_EDITOR_LEAK_GUARD_REPORT" not in capsys.readouterr().out  # nothing overridden: nothing said
+    monkeypatch.setenv("PDF_EDITOR_LEAK_GUARD_REPORT", "")  # empty is not record mode (pytest_leak_guards: if target)
+    probe = _QtOverlap(main_env["jobs"], company=2)
+    monkeypatch.setattr(run_suite, "run_job", probe)
+    assert run_suite.main(_argv(main_env, files, "--lane", "qt", "--qt-workers", "2")) == 0
+    assert probe.max_alive == 2
+
+
+def test_run_suite_names_the_leak_guard_report_variable_the_plugin_reads() -> None:
+    from scripts import pytest_leak_guards
+
+    assert run_suite.LEAK_GUARD_REPORT_ENV == pytest_leak_guards.REPORT_ENV

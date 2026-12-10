@@ -334,6 +334,9 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             view.close()
         _pump(qapp)
         qapp.setStyleSheet("")
+        from test_scripts.qt_teardown import destroy_closed_view
+
+        destroy_closed_view(view)  # close() only hides it: every later transaction would service it (12-09 audit)
 
 
 GROUPS = {

@@ -26,6 +26,8 @@ from model.pdf_model import PDFModel
 from test_scripts.gui_stall_probe import run_gesture
 from test_scripts.test_gui_stall import _path_stream
 
+pytestmark = pytest.mark.qt_serial  # asserts move < 250 ms, delete < 400 ms and GUI heartbeat gaps < 100 ms (<= 2.1x)
+
 # Without the lex the calling thread still decodes the 7 MB stream, hashes it (content key, about 6 ms
 # per MB, a few times) and Flate-encodes the result (zlib level 1, about 50 ms): measured 2026-11-22
 # on the development machine, move 107-143 ms and delete 170-189 ms (cProfile of the delete: decode

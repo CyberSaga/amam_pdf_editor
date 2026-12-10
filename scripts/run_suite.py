@@ -10,21 +10,33 @@ kills the child's whole process tree.  The hung test is named (last ``start``
 without a ``finish``), the job is rerun once without it, and every job's junit
 is merged into one report with one summary line.
 
+Up to ``--qt-workers`` Qt children run at once (default 2; 1 is the old one
+Qt child at a time), longest first by the machine-local
+``.run_suite/qt_durations.json``; with two or more workers the files marked
+``qt_serial`` then run one at a time with no other Qt child alive.  Each
+worker supervises its own child as above; any error or Ctrl+C cancels every
+worker.  Each run writes ``schedule.json`` (start, end, worker per job,
+``max_qt_overlap``) to its output directory.
+
 An in-process watchdog cannot be the guarantee: ``faulthandler_exit_on_timeout``
 deadlocks in ``ExitProcess`` when a Python thread is running (measured 5/5), so
 only an external kill ends such a process every time.
 
 Usage (from anywhere; paths derive from this file)::
 
-    python scripts/run_suite.py                       # whole suite, both lanes
+    python scripts/run_suite.py                       # whole suite, both lanes (see "needs_fixtures tier")
+    python scripts/run_suite.py --full                # ... with the needs_fixtures tests whatever the tier says
     python scripts/run_suite.py --files test_scripts/test_x.py --stall-seconds 120
     python scripts/run_suite.py -m "not local_only" --junit report.xml --cov
+    python scripts/run_suite.py --lane qt --qt-workers 1  # Qt files one at a time, discovery order
     python scripts/run_suite.py --lane pure -- -x     # args after -- go to pytest
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -36,10 +48,10 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # Run as a script only scripts/ is on sys.path; the repo root makes `scripts.*` importable.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -92,6 +104,47 @@ def classify(source: str, rel_path: str) -> str:
     return "qt" if QT_PATTERN.search(source) else "pure"
 
 
+# A Qt file whose module-level pytestmark carries this marker runs with no other Qt child alive (the serial phase of
+# _run_jobs; plans/suite-runtime-step6-qt-parallel.md 2.2 says when a file needs it).
+QT_SERIAL_MARKER = "qt_serial"
+
+
+def _is_mark(node: ast.AST, name: str) -> bool:
+    """``pytest.mark.<name>`` or ``mark.<name>``, called (``mark.<name>(...)``) or not."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    if not (isinstance(node, ast.Attribute) and node.attr == name):
+        return False
+    base = node.value
+    return (isinstance(base, ast.Attribute) and base.attr == "mark") or (isinstance(base, ast.Name) and base.id == "mark")
+
+
+def is_qt_serial(source: str) -> bool:
+    """True when the file's module-level ``pytestmark`` is ``pytest.mark.qt_serial`` or a list or tuple holding it.
+
+    Only that assignment counts: a comment, a string or a test decorator never makes a file serial (the class
+    guard in test_qt_serial_guard.py fails on the marker anywhere else).  A file that does not parse is not serial:
+    its child fails at collection anyway.
+    """
+    try:
+        tree = ast.parse(source.lstrip("\ufeff"))
+    except (SyntaxError, ValueError):
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        if not any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets):
+            continue
+        items = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+        if any(_is_mark(item, QT_SERIAL_MARKER) for item in items):
+            return True
+    return False
+
+
 @dataclass
 class JobSpec:
     name: str
@@ -100,6 +153,7 @@ class JobSpec:
     marker_expr: str | None = None
     passthrough: list[str] = field(default_factory=list)
     deselect: list[str] = field(default_factory=list)
+    serial: bool = False  # a qt_serial Qt file: no other Qt child may be alive while it runs
 
 
 def pytest_command(
@@ -1435,16 +1489,27 @@ def discover(test_dir: Path = REPO_ROOT / "test_scripts") -> list[Path]:
 def build_jobs(
     files: list[Path], lane: str, marker_expr: str | None, passthrough: list[str]
 ) -> list[JobSpec]:
-    """Qt files -> one job each (named after the stem); pure files -> one ``pure`` job."""
+    """Qt files -> one job each (named after the stem); pure files -> one ``pure`` job.
+
+    A job's name names every file its child owns (log, junit, heartbeat, evidence, ``.coverage.<name>``), and two
+    Qt workers may run at once, so a stem that repeats (``--files a/test_x.py b/test_x.py``) gets ``-2``, ``-3``;
+    names compare without case, as NTFS paths do (``test_X`` and ``test_x`` would share their files there).
+    """
     qt_jobs: list[JobSpec] = []
     pure_files: list[Path] = []
+    taken: set[str] = {"pure"}
     for path in files:
         try:
             source = Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             source = ""
         if classify(source, _display_path(Path(path))) == "qt":
-            qt_jobs.append(JobSpec(Path(path).stem, [path], "qt", marker_expr, list(passthrough)))
+            name, n = Path(path).stem, 1
+            while name.casefold() in taken:
+                n += 1
+                name = f"{Path(path).stem}-{n}"
+            taken.add(name.casefold())
+            qt_jobs.append(JobSpec(name, [path], "qt", marker_expr, list(passthrough), serial=is_qt_serial(source)))
         else:
             pure_files.append(path)
     jobs: list[JobSpec] = []
@@ -1453,6 +1518,21 @@ def build_jobs(
     if lane in ("qt", "all"):
         jobs.extend(qt_jobs)
     return jobs
+
+
+DEFAULT_QT_WORKERS = 2  # CI pins 1 (.github/workflows/ci.yml) until a CI parity run
+# scripts/pytest_leak_guards.REPORT_ENV (not imported: that plugin imports pytest and edits sys.path).
+LEAK_GUARD_REPORT_ENV = "PDF_EDITOR_LEAK_GUARD_REPORT"
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {value}")
+    return value
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1485,15 +1565,415 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-rerun", action="store_true", help="do not rerun a hung/crashed job without its culprit")
     parser.add_argument("--durations", type=int, metavar="N", help="pass --durations=N to every child")
     parser.add_argument(
+        "--full",
+        action="store_true",
+        help=f"run the {FIXTURE_MARKER} tests whatever the tier rule says (a push to main needs a whole run with them)",
+    )
+    parser.add_argument(
         "--parallel-lanes",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="run the pure job alongside the Qt lane (default; at most two children at once, Qt files "
-        "stay serial); --no-parallel-lanes runs every job one after the other",
+        help="run the pure job alongside the Qt lane (default; at most --qt-workers Qt children plus the pure "
+        "job at once); --no-parallel-lanes runs every job one after the other (one Qt worker)",
+    )
+    parser.add_argument(
+        "--qt-workers",
+        type=_positive_int,
+        metavar="N",
+        help=f"run up to N Qt files at once, longest first (default {DEFAULT_QT_WORKERS}); {QT_SERIAL_MARKER} files "
+        "then run one at a time with no other Qt child alive; 1 runs the Qt files one at a time in discovery order",
     )
     args = parser.parse_args(argv)
     args.passthrough = passthrough
     return args
+
+
+# --------------------------------------------------------------------------- needs_fixtures tier
+
+# The fixture-PDF tests (marker needs_fixtures: gitignored test_files/, deselected on CI anyway) hold the slowest
+# Qt files (12-09 suite audit: test_text_commit_ui_real_corpus.py alone ~1,260 s).  A local run that names no -m
+# and no --files deselects them unless one of these holds, and prints which one decided:
+#   * --full;
+#   * a changed path -- this branch against its merge bases with origin/main and main, staged, unstaged or
+#     untracked -- is a test file that names the marker, a repository module such a file imports directly or
+#     through other repository modules (the fixture tests drive the real app: most product code), or the test
+#     configuration every test runs under (fixture_trigger_paths);
+#   * no whole run that included them passed in the last FIXTURE_MAX_AGE_HOURS (the daily run: the first run of
+#     a day takes them along, no scheduler needed).
+# A run without them records no suite stamp (stamp_lanes sees the composed -m), so the push gate still needs a
+# whole run that included them.
+FIXTURE_MARKER = "needs_fixtures"
+FIXTURE_MAX_AGE_HOURS = 24.0
+FIXTURE_RECORD = Path(".run_suite") / "fixture_tier.json"  # machine-local: .run_suite/ is gitignored
+
+
+def _module_paths(root: Path, dotted: str) -> list[str]:
+    """The repo file (posix, relative) of an absolute module name -- a module, else a package's __init__.py --
+    looked up from the repo root, then from test_scripts/ (its helpers import each other bare).  A name that
+    resolves to no file still counts where it would live (a module the change deleted or renamed away must
+    bring the fixture tests back too): both spellings under a repository package, or a bare test_scripts/
+    helper.  Unused guesses (third-party names, imported symbols) are harmless: no change ever lists them."""
+    parts = [part for part in dotted.split(".") if part]
+    if not parts:
+        return []
+    for base in (root, root / "test_scripts"):
+        target = base.joinpath(*parts)
+        for candidate in (target.with_suffix(".py"), target / "__init__.py"):
+            if candidate.is_file():
+                return [candidate.relative_to(root).as_posix()]
+    if (root / parts[0]).is_dir():
+        target = root.joinpath(*parts)
+        return [target.with_suffix(".py").relative_to(root).as_posix(), (target / "__init__.py").relative_to(root).as_posix()]
+    return [f"test_scripts/{parts[0]}.py"] if len(parts) == 1 else []
+
+
+# What every test runs under: a change to one of these brings the fixture tests back whatever imports what.
+_FIXTURE_CONFIG_GLOBS = (
+    "pyproject.toml",
+    "requirements*.txt",
+    "constraints*.txt",
+    "conftest.py",
+    "test_scripts/conftest.py",
+    "scripts/pytest_*.py",
+)
+
+
+def _imported_names(path: str, tree: ast.AST) -> list[str]:
+    """Absolute module names an import statement of the module at *path* (posix, relative) may name: relative
+    imports are resolved against its package, and "from pkg import sub" names a submodule when pkg/sub.py exists,
+    else a symbol of pkg itself (both are listed; _module_paths keeps what resolves)."""
+    package = PurePosixPath(path).parent.parts
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            parts = list(package[: len(package) - (node.level - 1)]) if node.level else []
+            module = ".".join([*parts, *([node.module] if node.module else [])])
+            if module:
+                names.append(module)
+                names.extend(f"{module}.{alias.name}" for alias in node.names)
+    return names
+
+
+def fixture_trigger_paths(root: Path | None = None) -> set[str]:
+    """Posix paths relative to the repo whose change brings the fixture tests back: every test file that names the
+    marker, every repository module those import (module level or inside a function), directly or through other
+    repository modules, the would-be path of an import that resolves to no file, and _FIXTURE_CONFIG_GLOBS."""
+    root = REPO_ROOT if root is None else root
+    queue = [
+        test_file.relative_to(root).as_posix()
+        for test_file in sorted((root / "test_scripts").glob("*.py"))
+        if FIXTURE_MARKER in test_file.read_text(encoding="utf-8-sig", errors="replace")
+    ]
+    triggers: set[str] = set()
+    while queue:
+        path = queue.pop()
+        if path in triggers:
+            continue
+        triggers.add(path)
+        # Importing pkg.sub.mod runs pkg/__init__.py and pkg/sub/__init__.py first.
+        for parent in PurePosixPath(path).parents:
+            if parent.parts and (root / parent / "__init__.py").is_file():
+                queue.append((parent / "__init__.py").as_posix())
+        source_file = root / path
+        if not source_file.is_file():
+            continue  # deleted or renamed away: the path itself is the trigger
+        try:  # utf-8-sig: several modules start with a BOM, which ast.parse rejects
+            tree = ast.parse(source_file.read_text(encoding="utf-8-sig", errors="replace"), filename=str(source_file))
+        except SyntaxError:
+            continue
+        for dotted in _imported_names(path, tree):
+            queue.extend(found for found in _module_paths(root, dotted) if found not in triggers)
+    for pattern in _FIXTURE_CONFIG_GLOBS:
+        triggers.update(match.relative_to(root).as_posix() for match in root.glob(pattern) if match.is_file())
+    return triggers
+
+
+def _git_z(root: Path, *args: str) -> list[str] | None:
+    """The NUL-separated entries a git command prints (*args* carry -z), or None when git fails."""
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=str(root), capture_output=True, encoding="utf-8", errors="replace", check=False
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return [entry for entry in result.stdout.split("\0") if entry]
+
+
+def changed_paths(root: Path | None = None) -> list[str] | None:
+    """What this checkout changed: its commits since the merge base with origin/main and with main (so unpushed
+    commits on main count too), staged, unstaged and untracked-not-ignored paths.  Renames are listed as the
+    deletion plus the addition.  None when git cannot tell -- including a checkout with neither ref, whose own
+    commits could not be seen."""
+    root = REPO_ROOT if root is None else root
+    paths: set[str] = set()
+    bases: set[str] = set()
+    for ref in ("origin/main", "main"):
+        if _git_z(root, "rev-parse", "--verify", "--quiet", ref) is None:
+            continue
+        base = _git_z(root, "merge-base", "HEAD", ref)
+        if not base:
+            return None
+        bases.add(base[0].strip())
+    if not bases:
+        return None
+    for base in sorted(bases):
+        on_branch = _git_z(root, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+        if on_branch is None:
+            return None
+        paths.update(on_branch)
+    for args in (
+        ("diff", "--name-only", "--no-renames", "-z", "HEAD"),
+        ("ls-files", "-z", "--others", "--exclude-standard"),
+    ):
+        listed = _git_z(root, *args)
+        if listed is None:
+            return None
+        paths.update(listed)
+    return sorted(paths)
+
+
+def last_fixture_pass(root: Path | None = None) -> datetime | None:
+    root = REPO_ROOT if root is None else root
+    try:
+        when = datetime.fromisoformat(json.loads((root / FIXTURE_RECORD).read_text(encoding="utf-8"))["passed_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+FIXTURE_DIR = "test_files"
+_SYNTHETIC_FIXTURES = frozenset({"1.pdf"})  # test_scripts/conftest.py writes a stand-in 1.pdf on a bare checkout
+
+
+def fixtures_present(root: Path | None = None) -> bool:
+    """Whether test_files/ holds a real fixture: on a checkout without them the needs_fixtures tests skip, and a
+    green run that skipped them must not restart the daily rule."""
+    directory = (REPO_ROOT if root is None else root) / FIXTURE_DIR
+    try:
+        return any(
+            not entry.name.startswith(".") and entry.name not in _SYNTHETIC_FIXTURES for entry in directory.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def record_fixture_pass(root: Path | None = None, when: datetime | None = None) -> None:
+    path = (REPO_ROOT if root is None else root) / FIXTURE_RECORD
+    stamp = (when or datetime.now(timezone.utc)).isoformat()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"passed_at": stamp}) + "\n", encoding="utf-8")
+    except OSError:
+        logger.warning("could not record the %s pass in %s", FIXTURE_MARKER, path, exc_info=True)
+
+
+def fixture_tier(
+    args: argparse.Namespace, *, root: Path | None = None, now: datetime | None = None
+) -> tuple[bool, str]:
+    """(run the needs_fixtures tests?, why) for this run -- the rule is above FIXTURE_MARKER."""
+    if args.marker_expr is not None or any(
+        arg == "-m" or (arg.startswith("-m") and not arg.startswith("--")) for arg in args.passthrough
+    ):
+        return True, "-m given: the expression decides"
+    if args.files:
+        return True, "--files given"
+    if args.full:
+        return True, "--full"
+    root = REPO_ROOT if root is None else root
+    changed = changed_paths(root)
+    if changed is None:
+        return True, "git could not list the changed paths (no main / origin/main ref, or git failed)"
+    triggers = fixture_trigger_paths(root)
+    hits = [path for path in changed if path in triggers]
+    if hits:
+        more = f" and {len(hits) - 1} more" if len(hits) > 1 else ""
+        return True, f"{hits[0]}{more} changed"
+    last = last_fixture_pass(root)
+    if last is None:
+        return True, "no whole run with them has passed here yet"
+    age_hours = ((now or datetime.now(timezone.utc)) - last).total_seconds() / 3600.0
+    if age_hours < 0:
+        return True, "the recorded pass is dated in the future (clock change?)"
+    if age_hours >= FIXTURE_MAX_AGE_HOURS:
+        return True, f"the last whole run with them passed {age_hours:.0f} h ago"
+    return False, f"the last whole run with them passed {age_hours:.1f} h ago and no trigger path changed"
+
+
+# --------------------------------------------------------------------------- Qt worker pool (step 6)
+
+# Each Qt file's last elapsed time, per selection -- the run's -m expression, "" for none -- because a default run
+# deselects needs_fixtures and would otherwise record test_text_commit_ui_real_corpus.py at a few seconds and start
+# it last in the next --full run.  A run narrowed after -- (-k, -x, -m ...) and a job that hung, crashed or failed
+# to collect record nothing.  Machine-local: .run_suite/ is gitignored.
+QT_DURATIONS = Path(".run_suite") / "qt_durations.json"
+_TIMED_STATUSES = frozenset({STATUS_OK, STATUS_FAIL})  # RC5_OK collected nothing: no length either
+SCHEDULE_NAME = "schedule.json"  # per run in the output dir: when each job ran, on which worker
+
+
+def _qt_key(spec: JobSpec) -> str:
+    return _display_path(Path(spec.files[0]))
+
+
+def _fixture_qt_files(jobs: Sequence[JobSpec]) -> set[str]:
+    """The duration keys of the Qt files that name FIXTURE_MARKER."""
+    found = set()
+    for spec in jobs:
+        if spec.lane != "qt" or len(spec.files) != 1:
+            continue
+        path = Path(spec.files[0])
+        try:
+            text = (path if path.is_absolute() else REPO_ROOT / path).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if FIXTURE_MARKER in text:
+            found.add(_qt_key(spec))
+    return found
+
+
+def load_qt_durations(root: Path | None = None) -> dict[str, dict[str, float]] | None:
+    """Every selection's ``{file: seconds}`` from QT_DURATIONS; None without the file.  A file that is not that
+    shape is ignored with one printed line (its values are lost when this run writes the file again)."""
+    path = (REPO_ROOT if root is None else root) / QT_DURATIONS
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        selections = data["selections"]
+        if not isinstance(selections, dict):
+            raise TypeError("'selections' is not an object")
+        clean: dict[str, dict[str, float]] = {}
+        for selection, seconds in selections.items():
+            if not isinstance(seconds, dict):
+                raise TypeError(f"selection {selection!r} is not an object")
+            for file, value in seconds.items():
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf"):
+                    raise ValueError(f"{file}: {value!r} is not a duration")
+            clean[str(selection)] = {str(file): float(value) for file, value in seconds.items()}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"run_suite: {_display_path(path)} ignored ({exc}); Qt files start in discovery order", flush=True)
+        return None
+    return clean
+
+
+def selection_durations(
+    selections: Mapping[str, Mapping[str, float]] | None,
+    marker_expr: str | None,
+    fixture_files: Collection[str] = (),
+) -> Mapping[str, float] | None:
+    """The durations to order this run by: its own selection's, else a run without -m (whole files), else every
+    other selection's (the longest time per file) without *fixture_files* -- a default run timed those with their
+    needs_fixtures tests deselected, so they count as unknown and start first."""
+    if not selections:
+        return None
+    own = selections.get(marker_expr or "")
+    if own is None:
+        own = selections.get("")
+    if own is not None:
+        return own
+    merged: dict[str, float] = {}
+    for seconds in selections.values():
+        for file, value in seconds.items():
+            if file not in fixture_files:
+                merged[file] = max(value, merged.get(file, 0.0))
+    return merged
+
+
+def qt_start_order(jobs: Sequence[JobSpec], durations: Mapping[str, float] | None) -> list[JobSpec]:
+    """Longest last known elapsed time first; a file with no history before all of them; ties and a run without
+    durations keep discovery order (the pool takes jobs from the front)."""
+    if durations is None:
+        return list(jobs)
+    unknown = [spec for spec in jobs if _qt_key(spec) not in durations]
+    known = [spec for spec in jobs if _qt_key(spec) in durations]
+    return unknown + sorted(known, key=lambda spec: -durations[_qt_key(spec)])  # sorted() is stable
+
+
+def record_qt_durations(
+    results: Sequence[JobResult],
+    selections: Mapping[str, Mapping[str, float]] | None,
+    marker_expr: str | None,
+    root: Path | None = None,
+) -> None:
+    """Merge this run's Qt job times into its selection's entry of QT_DURATIONS and write the file atomically.
+
+    Only a job that ran tests and ended normally counts: a hang, crash, collection error or a selection that
+    collected nothing (rc 5) says nothing about the file's length."""
+    merged = {selection: dict(seconds) for selection, seconds in (selections or {}).items()}
+    own = merged.setdefault(marker_expr or "", {})
+    for result in results:
+        if result.spec.lane == "qt" and len(result.spec.files) == 1 and result.status in _TIMED_STATUSES:
+            own[_qt_key(result.spec)] = round(sum(node.elapsed for node in _chain([result])), 1)
+    path = (REPO_ROOT if root is None else root) / QT_DURATIONS
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    body = {"selections": {selection: dict(sorted(seconds.items())) for selection, seconds in sorted(merged.items())}}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(body, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        logger.warning("could not write the Qt durations to %s", path, exc_info=True)
+
+
+def _max_overlap(spans: Sequence[tuple[float, float]]) -> int:
+    """The most spans alive at one instant (an end and a start at the same instant do not overlap)."""
+    events = sorted([(start, 1) for start, _ in spans] + [(end, -1) for _, end in spans])
+    best = alive = 0
+    for _, step in events:
+        alive += step
+        best = max(best, alive)
+    return best
+
+
+@dataclass
+class _Ran:
+    """One job's line in schedule.json: seconds since the jobs started; ``end`` None while it never ended."""
+
+    name: str
+    lane: str
+    serial: bool
+    worker: str
+    start: float
+    end: float | None = None
+
+
+def _write_schedule(out_dir: Path, workers: int, entries: Mapping[int, _Ran]) -> None:
+    ran = [entries[pos] for pos in sorted(entries)]
+    spans = [(job.start, job.end) for job in ran if job.lane == "qt" and job.end is not None]
+    body = {
+        "qt_workers": workers,
+        "max_qt_overlap": _max_overlap(spans),
+        "jobs": [dataclasses.asdict(job) for job in ran],
+    }
+    try:
+        (out_dir / SCHEDULE_NAME).write_text(json.dumps(body, indent=1) + "\n", encoding="utf-8")
+    except OSError:
+        logger.warning("could not write %s", out_dir / SCHEDULE_NAME, exc_info=True)
+
+
+def resolve_qt_workers(args: argparse.Namespace, env: Mapping[str, str] | None = None) -> int:
+    """--qt-workers, or the default; --no-parallel-lanes runs one job at a time and so forces one, and so does
+    leak-guard record mode (LEAK_GUARD_REPORT_ENV set in *env*, default ``os.environ``): every child appends its
+    findings to that one file, and appends from concurrent processes are not atomic on Windows."""
+    if not args.parallel_lanes:
+        if args.qt_workers is not None and args.qt_workers > 1:
+            print(
+                f"run_suite: --no-parallel-lanes runs one job at a time; --qt-workers {args.qt_workers} ignored",
+                flush=True,
+            )
+        return 1
+    workers = DEFAULT_QT_WORKERS if args.qt_workers is None else args.qt_workers
+    if workers > 1 and (os.environ if env is None else env).get(LEAK_GUARD_REPORT_ENV):
+        print(
+            f"run_suite: {LEAK_GUARD_REPORT_ENV} is set (record mode appends to one file): "
+            f"one Qt worker instead of {workers}",
+            flush=True,
+        )
+        return 1
+    return workers
 
 
 def stamp_lanes(args: argparse.Namespace) -> tuple[str, ...]:
@@ -1532,19 +2012,33 @@ def _job_env(spec: JobSpec, base_env: dict[str, str], cov: bool) -> dict[str, st
     return {**base_env, "COVERAGE_FILE": str(REPO_ROOT / f".coverage.{spec.name}")}
 
 
+_POOL_JOIN_SECONDS = 0.25  # this thread waits on every thread in slices, so Ctrl+C still lands here
+
+
 def _run_jobs(
     jobs: list[JobSpec],
     out_dir: Path,
     args: argparse.Namespace,
     base_env: dict[str, str],
     timing: SuiteTiming,
+    *,
+    workers: int = 1,
+    durations: Mapping[str, float] | None = None,
 ) -> list[JobResult]:
     """Run every job and return the results in job order.
 
-    By default (``--no-parallel-lanes`` opts out) the pure job runs on a second
-    thread while the Qt files run one at a time on this one, so at most two children
-    exist at once and never two Qt children (plans/CI-faster.md).  Each job still has
-    its own supervisor, heartbeat, junit and rerun.
+    By default (``--no-parallel-lanes`` opts out) the pure job runs on its own thread beside the Qt lane
+    (plans/CI-faster.md), and the Qt lane runs up to *workers* children at once
+    (plans/suite-runtime-step6-qt-parallel.md): *workers* pool threads take the parallel Qt files longest first
+    (``qt_start_order`` over *durations*), and once the pool has drained the ``qt_serial`` files run one at a time on
+    this thread, so no other Qt child is alive beside one (the pure job may be, as it always was).  One worker is
+    the old loop: the Qt files one at a time on this thread in discovery order.  At most *workers* Qt children plus
+    the pure job exist at once; each job keeps its own supervisor, heartbeat, junit and rerun (in its worker).
+
+    One cancel event: a worker that raises, or Ctrl+C here, sets it; every supervisor then kills its child's tree,
+    no new job starts, every thread is joined, and the first error is re-raised -- this thread's own, unless it is
+    only the JobCancelled that another worker's error caused.  ``schedule.json`` in *out_dir* records when each job
+    ran, on which thread, and the largest Qt overlap.
     """
     lane_totals = {lane: sum(1 for j in jobs if j.lane == lane) for lane in ("pure", "qt")}
     lane_seen = {"pure": 0, "qt": 0}
@@ -1553,60 +2047,109 @@ def _run_jobs(
         lane_seen[spec.lane] += 1
         prefixes.append(f"[{spec.lane} {lane_seen[spec.lane]}/{lane_totals[spec.lane]}] {_job_label(spec)}")
     parallel = args.parallel_lanes and 0 < lane_totals["pure"] < len(jobs)
+    pooled = workers > 1 and lane_totals["qt"] > 0
+    whole_lines = parallel or pooled  # one whole line per job, so concurrent jobs never interleave mid-line
     print_lock = threading.Lock()
-    cancel = threading.Event()  # set when this thread raises; the pure job's supervisor kills its child
+    errors_lock = threading.Lock()
+    cancel = threading.Event()  # set by any raising thread; every supervisor then kills its child's tree
     results: dict[int, JobResult] = {}
+    schedule: dict[int, _Ran] = {}
+    started = time.perf_counter()  # not monotonic(): ~15 ms ticks on Windows before 3.13 blur short overlaps
 
     def run_one(pos: int) -> None:
         spec = jobs[pos]
-        if not parallel:
+        if not whole_lines:
             print(f"{prefixes[pos]} ...", end=" ", flush=True)
-        result = run_job(
-            spec,
-            out_dir,
-            stall_seconds=timing.stall_seconds,
-            file_ceiling=timing.file_ceiling,
-            poll_seconds=timing.poll_seconds,
-            rerun=not args.no_rerun,
-            base_env=_job_env(spec, base_env, args.cov),
-            cancel=cancel,
+        entry = _Ran(
+            spec.name, spec.lane, spec.serial, threading.current_thread().name, round(time.perf_counter() - started, 6)
         )
+        schedule[pos] = entry
+        try:
+            result = run_job(
+                spec,
+                out_dir,
+                stall_seconds=timing.stall_seconds,
+                file_ceiling=timing.file_ceiling,
+                poll_seconds=timing.poll_seconds,
+                rerun=not args.no_rerun,
+                base_env=_job_env(spec, base_env, args.cov),
+                cancel=cancel,
+            )
+        finally:
+            entry.end = round(time.perf_counter() - started, 6)
         results[pos] = result
         extra = f" ({result.note})" if result.note else ""
         lines = [f"{result.status} {result.elapsed:.1f}s{extra}"]
         for node in _chain([result])[1:]:
             lines.append(f"    rerun without {node.spec.deselect[-1]} ... {node.status} {node.elapsed:.1f}s")
-        if parallel:  # one whole line per job, so the two lanes never interleave mid-line
+        if whole_lines:
             lines[0] = f"{prefixes[pos]} ... {lines[0]}"
         with print_lock:
             for line in lines:
                 print(line, flush=True)
 
-    background = [pos for pos, spec in enumerate(jobs) if parallel and spec.lane == "pure"]
     errors: list[BaseException] = []
 
-    def run_background() -> None:
+    def run_queue(queue: list[int], queue_lock: threading.Lock) -> None:
+        """A thread body: take the next job from the front of *queue* until it is empty or the run is cancelled."""
         try:
-            for pos in background:
+            while not cancel.is_set():
+                with queue_lock:
+                    if not queue:
+                        return
+                    pos = queue.pop(0)
                 run_one(pos)
-        except BaseException as exc:  # re-raised on the main thread after join
-            errors.append(exc)
+        except BaseException as exc:  # re-raised on this thread after the join
+            with errors_lock:
+                errors.append(exc)
+            cancel.set()  # appended first: a sibling's JobCancelled can never come before the error behind it
 
-    worker: threading.Thread | None = None
-    if background:
-        print("run_suite: the pure job runs alongside the qt lane (--parallel-lanes)", flush=True)
-        worker = threading.Thread(target=run_background, name="run_suite-pure-lane")
-        worker.start()
+    def start_thread(name: str, queue: list[int]) -> threading.Thread:
+        thread = threading.Thread(target=run_queue, args=(queue, threading.Lock()), name=name)
+        thread.start()
+        return thread
+
+    background = [pos for pos, spec in enumerate(jobs) if parallel and spec.lane == "pure"]
+    position = {id(spec): pos for pos, spec in enumerate(jobs)}
+    pool_specs = [spec for spec in jobs if pooled and spec.lane == "qt" and not spec.serial]
+    pool_queue = [position[id(spec)] for spec in qt_start_order(pool_specs, durations)]
+    here = [pos for pos in range(len(jobs)) if pos not in background and pos not in pool_queue]
+    threads: list[threading.Thread] = []
+    own_error: BaseException | None = None
     try:
-        for pos in range(len(jobs)):
-            if pos not in background:
-                run_one(pos)
-    except BaseException:
-        cancel.set()  # Ctrl+C or an error here: stop the pure job too (its error, if any, is dropped)
-        raise
+        if background:
+            print("run_suite: the pure job runs alongside the qt lane (--parallel-lanes)", flush=True)
+            threads.append(start_thread("run_suite-pure-lane", list(background)))
+        if pool_queue:
+            shared = threading.Lock()
+            pool = [
+                threading.Thread(target=run_queue, args=(pool_queue, shared), name=f"run_suite-qt-{i}")
+                for i in range(1, min(workers, len(pool_queue)) + 1)
+            ]
+            threads.extend(pool)
+            for thread in pool:
+                thread.start()
+            for thread in pool:  # the serial phase waits for the whole pool
+                while thread.is_alive():
+                    thread.join(_POOL_JOIN_SECONDS)
+        for pos in here:  # one worker: every non-background job; a pool: the qt_serial files, in discovery order
+            if cancel.is_set():
+                break
+            run_one(pos)
+        for thread in threads:  # the pure job too: the Qt lane often ends first, and a Ctrl+C here must cancel it
+            while thread.is_alive():
+                thread.join(_POOL_JOIN_SECONDS)
+    except BaseException as exc:
+        cancel.set()  # Ctrl+C or an error here: stop every other job too
+        own_error = exc
     finally:
-        if worker is not None:
-            worker.join()  # never leave a supervised child running behind an exception
+        try:
+            for thread in threads:
+                thread.join()  # the backstop, reached early only with cancel set: no child outlives an exception
+        finally:
+            _write_schedule(out_dir, workers, schedule)  # even if a second Ctrl+C lands in the backstop
+    if own_error is not None and not (isinstance(own_error, JobCancelled) and errors):
+        raise own_error
     if errors:
         raise errors[0]
     return [results[pos] for pos in range(len(jobs))]
@@ -1636,10 +2179,24 @@ def main(argv: list[str] | None = None) -> int:
     passthrough += args.passthrough
 
     files = [p.resolve() for p in args.files] if args.files else discover()
+    twice = [path for path, n in Counter(files).items() if n > 1]
+    if twice:  # overlapping globs: one file never has two children at once (plan 2.1)
+        files = list(dict.fromkeys(files))
+        print(f"run_suite: given more than once, run once: {', '.join(_display_path(p) for p in twice)}", flush=True)
     missing = [p for p in files if not p.is_file()]
     if missing:
         print(f"run_suite: no such test file: {', '.join(str(p) for p in missing)}", flush=True)
         return 1
+    with_fixtures, fixture_why = fixture_tier(args)
+    if not with_fixtures:
+        args.marker_expr = f"not {FIXTURE_MARKER}"
+        print(
+            f"run_suite: {FIXTURE_MARKER} tests deselected ({fixture_why}); this run records no suite stamp "
+            "-- --full runs them too",
+            flush=True,
+        )
+    elif args.marker_expr is None and not args.files:
+        print(f"run_suite: {FIXTURE_MARKER} tests included ({fixture_why})", flush=True)
     jobs = build_jobs(files, args.lane, args.marker_expr, passthrough)
     if not jobs:
         print("run_suite: no jobs selected (check --lane / --files)", flush=True)
@@ -1648,12 +2205,25 @@ def main(argv: list[str] | None = None) -> int:
     lanes = stamp_lanes(args)
     tree_before, why_not = suite_stamp.clean_tree(REPO_ROOT) if lanes else (None, "")
     base_env = clean_pytest_env()  # warns once here; run_job's own pass is then a no-op
+    workers = resolve_qt_workers(args)
+    has_qt = any(spec.lane == "qt" for spec in jobs)
+    selections = load_qt_durations() if has_qt else None
     print(
         f"run_suite: {len(jobs)} jobs -> {_display_path(out_dir)} "
-        f"(stall {timing.stall_seconds:g} s, ceiling {timing.file_ceiling:g} s)",
+        f"(stall {timing.stall_seconds:g} s, ceiling {timing.file_ceiling:g} s, qt workers {workers})",
         flush=True,
     )
-    results = _run_jobs(jobs, out_dir, args, base_env, timing)
+    results = _run_jobs(
+        jobs,
+        out_dir,
+        args,
+        base_env,
+        timing,
+        workers=workers,
+        durations=selection_durations(selections, args.marker_expr, _fixture_qt_files(jobs) if selections else ()),
+    )
+    if has_qt and not args.passthrough:  # -k / -x / -m after --: part of each file (stamp_lanes' filter test)
+        record_qt_durations(results, selections, args.marker_expr)
 
     summary = aggregate(results, out_junit, time.monotonic() - started)
     rc = exit_code(summary)
@@ -1668,6 +2238,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"run_suite: merged junit {_display_path(out_junit)}", flush=True)
     print(summary_line(summary), flush=True)
     _record_stamp(lanes, tree_before, why_not, rc, summary_line(summary))
+    if with_fixtures and lanes == suite_stamp.REQUIRED_LANES and rc == 0:
+        if fixtures_present():
+            record_fixture_pass()  # a whole, unfiltered pass that included them: the daily rule restarts
+        else:
+            print(
+                f"run_suite: {FIXTURE_DIR}/ holds no fixtures, so the {FIXTURE_MARKER} tests skipped; "
+                "the daily rule is not restarted",
+                flush=True,
+            )
     return rc
 
 

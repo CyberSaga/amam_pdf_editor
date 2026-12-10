@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.qt_serial  # the child's GUI heartbeat must beat 10x in 1.5 s with gaps < 400 ms; contention starves it
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CHILD = r'''

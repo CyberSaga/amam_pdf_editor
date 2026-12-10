@@ -30,6 +30,60 @@ if str(ROOT) not in sys.path:
 pytest_plugins = ("scripts.pytest_heartbeat", "scripts.pytest_leak_guards")
 
 
+_SETTINGS_DIR_PREFIX = "pdf_editor_test_settings_"
+
+
+def _sweep_stale_settings_dirs(parent: Path, now: float | None = None) -> None:
+    """Remove the per-process settings dirs of children that never reached atexit (run_suite kills a stalled or
+    over-ceiling child's tree).  Only dirs a day old or older: a live run's concurrent children keep theirs."""
+    import shutil
+    import time
+
+    stale_before = (time.time() if now is None else now) - 24 * 3600
+    for old in parent.glob(f"{_SETTINGS_DIR_PREFIX}*"):
+        try:
+            if old.is_dir() and old.stat().st_mtime < stale_before:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _isolate_preferences_store() -> None:
+    """Point the app's preferences at per-process INI files (plans/suite-runtime-step6-qt-parallel.md 2.4).
+
+    ``utils.preferences._make_default_store`` is ``QSettings(ORG, APP)``: on Windows the user's real HKCU key.  A
+    test that opens a repository file through the controller adds it to the recent-files list, so every suite run
+    wrote the owner's real list, and concurrent Qt children (run_suite --qt-workers) read-modified-wrote one store.
+    Each test process now starts from its own empty store, the legacy migration source included; a test that
+    injects or monkeypatches a store of its own still gets that one.
+    """
+    import atexit
+    import shutil
+    import tempfile
+
+    from utils import preferences
+
+    _sweep_stale_settings_dirs(Path(tempfile.gettempdir()))
+    root = Path(tempfile.mkdtemp(prefix=f"{_SETTINGS_DIR_PREFIX}{os.getpid()}_"))
+
+    def ini_store(name: str):
+        def make():
+            from PySide6.QtCore import QSettings
+
+            return QSettings(str(root / f"{name}.ini"), QSettings.Format.IniFormat)
+
+        return make
+
+    for factory, name in (("_make_default_store", "preferences"), ("_make_legacy_store", "legacy_preferences")):
+        if not callable(getattr(preferences, factory, None)):  # a rename must not silently un-isolate the suite
+            raise RuntimeError(f"utils.preferences.{factory} is gone: update conftest._isolate_preferences_store")
+        setattr(preferences, factory, ini_store(name))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+
+
+_isolate_preferences_store()
+
+
 @pytest.fixture(scope="session")
 def qapp() -> QApplication:
     from PySide6.QtWidgets import QApplication
