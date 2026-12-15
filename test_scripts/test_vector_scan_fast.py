@@ -12,17 +12,19 @@ import random
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from model.vector_paths.extgstate import EMPTY_EXTGSTATE  # noqa: E402
 from model.vector_paths.scan import VectorIndex, VectorPageRefused, VectorScanCancelled, scan_page  # noqa: E402
 
 IDENT6 = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 PAGE = (1.0, 0.0, 0.0, -1.0, 0.0, 792.0)
-_TABLES = ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id")
+_TABLES = ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id", "paints", "paint_id")
 
 
 def _same(a: VectorIndex, b: VectorIndex) -> None:
@@ -37,18 +39,20 @@ def _same(a: VectorIndex, b: VectorIndex) -> None:
     assert a.stream_digests == b.stream_digests
     assert a.nbytes == b.nbytes
     assert a.block_resources == b.block_resources
+    assert a.extgstate_digest == b.extgstate_digest
+    assert dict(a.extgstate) == dict(b.extgstate)
 
 
-def _outcome(streams: list[bytes], frame=PAGE, accelerated: bool = False):
+def _outcome(streams: list[bytes], frame=PAGE, accelerated: bool = False, extgstate=EMPTY_EXTGSTATE):
     try:
-        return scan_page(streams, frame, accelerated=accelerated)
+        return scan_page(streams, frame, accelerated=accelerated, extgstate=extgstate)
     except VectorPageRefused as exc:
         return exc
 
 
-def _check(streams: list[bytes], frame=PAGE, expect_scanner: str | None = None) -> None:
-    g = _outcome(streams, frame)
-    f = _outcome(streams, frame, accelerated=True)
+def _check(streams: list[bytes], frame=PAGE, expect_scanner: str | None = None, extgstate=EMPTY_EXTGSTATE) -> None:
+    g = _outcome(streams, frame, extgstate=extgstate)
+    f = _outcome(streams, frame, accelerated=True, extgstate=extgstate)
     if isinstance(g, VectorPageRefused):
         assert isinstance(f, VectorPageRefused), "F answered a page G refuses"
         assert (f.code, str(f)) == (g.code, str(g))
@@ -263,6 +267,45 @@ def test_fuzz_admitted_streams_f_equals_g(seed: int) -> None:
 @pytest.mark.parametrize("seed", range(250, 500))
 def test_fuzz_sloppy_streams_f_equals_g_or_refuses_like_g(seed: int) -> None:
     _check(_program(seed, sloppy=True))
+
+
+_ALPHAS = [None, None, 0.0, -0.0, 0.02, 0.5, 1.0]
+
+
+def _table(seed: int) -> dict[bytes, tuple]:
+    """A generated ExtGState table over the decoded fuzz names; a name left out is an unadmitted state (a soft mask)."""
+    rng = random.Random(seed)
+    table = {}
+    for name in (b"/GS0", b"/GSA", b"/A", b"/G/"):
+        if rng.random() < 0.25:
+            continue  # unknown: soft mask, /D, a key outside allowlist B ...
+        table[name] = (
+            rng.choice([None, 0.0, 2.5, 7.0]), rng.choice([None, 0, 1, 2]), rng.choice([None, 0, 1, 2]),
+            rng.choice([None, 1.0, 4.0]), rng.choice(_ALPHAS), rng.choice(_ALPHAS),
+        )
+    return table
+
+
+@pytest.mark.parametrize("seed", range(9000, 9250))
+def test_fuzz_generated_extgstate_tables_f_equals_g(seed: int) -> None:
+    """R7 (6c, C-2): alpha state and the paint table under generated tables with alpha and soft masks."""
+    table = _table(seed)
+    _check(_program(seed, sloppy=False), extgstate=table)
+    _check(_program2(seed, sloppy=False), extgstate=table)
+    _check(_program3(seed), extgstate=table)
+
+
+def test_the_generated_tables_reach_known_and_unknown_alpha() -> None:
+    seen = {"known": 0, "nan": 0, "zero": 0}
+    for seed in range(9000, 9250):
+        f = _outcome(_program2(seed, sloppy=False), extgstate=_table(seed), accelerated=True)
+        if not isinstance(f, VectorIndex) or not len(f.paints):
+            continue
+        alphas = np.concatenate([f.paints["fill_alpha"], f.paints["stroke_alpha"]])
+        seen["nan"] += int(np.isnan(alphas).any())
+        seen["zero"] += int((alphas == 0).any())
+        seen["known"] += int(((alphas > 0) & (alphas < 1)).any())
+    assert min(seen.values()) >= 10, seen
 
 
 def test_fuzz_admitted_pages_run_on_f_unless_g_refuses() -> None:

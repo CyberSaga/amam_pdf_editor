@@ -239,7 +239,7 @@ def test_pick_masks_match_child_transport_and_delete_derived_index(stroke, fast)
             assert np.array_equal(_mask(derived, point, tol, derived_streams), direct_mask[:-1]), (probe, tol)
 
 
-@pytest.mark.parametrize("schema", [None, 1, 2, 4, 3.0])
+@pytest.mark.parametrize("schema", [None, 1, 2, 3, 5, 4.0])
 def test_loader_rejects_missing_or_unsupported_vector_index_schema(schema):
     index = scan_page([b"40 50 m 80 50 l S"], IDENTITY)
     data = np.load(io.BytesIO(_serialized(index)), allow_pickle=False).tobytes()
@@ -297,5 +297,5 @@ def test_raw_duplicate_decoded_extgstate_name_has_unknown_pen(layout, object_str
         index = scan_page([page.read_contents()], tuple(page.transformation_matrix), extgstate=snapshot)
         assert math.isnan(index.paths["line_width"][0])
         assert b"/G1" not in snapshot
-        assert snapshot[b"/Good"] == (8, None, None, None)
+        assert snapshot[b"/Good"] == (8, None, None, None, None, None)
         assert index.paths["line_width"][1] == 8

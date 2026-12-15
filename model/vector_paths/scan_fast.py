@@ -653,7 +653,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     for k, s in enumerate(streams):
         stream_table[k] = (-1, int(sstarts[k]), len(s), b"")
     if n == 0:
-        return _finish_empty(frame, digests, stream_table, len(joined))
+        return _finish_empty(frame, digests, stream_table, len(joined), extgstate)
 
     def stream_of(off: np.ndarray) -> np.ndarray:
         return np.searchsorted(sstarts, off, side="right") - 1
@@ -799,6 +799,10 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     gs_p = sticky(g_pos, np.ones(len(g_pos)), pscope, paint_pos, 0.0) > 0
     unknown_pos = g_pos[np.array([u is S.UNKNOWN_PEN for u in pen_updates], dtype=np.bool_)] if pen_updates else g_pos
     unknown_stroke = sticky(unknown_pos, np.ones(len(unknown_pos)), pscope, paint_pos, 0.0) > 0
+    # 6c alpha: only gs sets it; an unknown state also sets G's sticky soft_unknown, the same scopes as unknown_stroke
+    no_literal = np.empty(0, np.int64)
+    fill_alpha_p = np.where(unknown_stroke, np.nan, pen_at(no_literal, 4, 1.0))
+    stroke_alpha_p = np.where(unknown_stroke, np.nan, pen_at(no_literal, 5, 1.0))
     dash_pos = np.flatnonzero(code == D_)
     dash_val = np.array([_EMPTY_DASH.match(joined, of[o]) is None for o in dash_pos])
     dashed = sticky(dash_pos, dash_val, pscope, paint_pos, 0.0) > 0
@@ -1186,6 +1190,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         & (np.abs(det_p) > S._SINGULAR_DET * np.maximum(1.0, sigma * sigma))
     )
     pens, pen_id = _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys)
+    paints, paint_id = _paint_rows(fill_alpha_p, stroke_alpha_p)
     struct = np.flatnonzero(isq | isQ)
     pair = np.flatnonzero((code[struct[:-1]] == Q_) & (code[struct[1:]] == QQ_)) if len(struct) > 1 else np.empty(0, np.int64)
     bq = struct[pair]
@@ -1289,7 +1294,35 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         dots["path"], dots["x"], dots["y"] = dp, ddx, ddy
         dots["subpath"] = np.arange(len(dp)) - np.searchsorted(dp, dp, side="left")
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes + dots.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes, tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, pens, pen_id)
+    return S.VectorIndex(
+        paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes,
+        tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, pens, pen_id, paints, paint_id,
+        extgstate, S.table_digest(extgstate),
+    )
+
+
+def _paint_rows(fill_alpha: np.ndarray, stroke_alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """G's paint table in G's first-use order: float32, one NaN bit pattern, -0.0 folded, deduplicated on the bits."""
+    halves = []
+    for alpha in (fill_alpha, stroke_alpha):
+        a32 = alpha.astype(np.float32) + np.float32(0.0)  # -0.0 + 0.0 is 0.0
+        bits = a32.view(np.uint32).copy()
+        bits[np.isnan(a32)] = S._NAN32_BITS
+        halves.append(bits)
+    paint_id = np.zeros(len(fill_alpha), np.int32)
+    if not len(fill_alpha):
+        return np.zeros(0, dtype=S._PAINT_DT), paint_id
+    key = (halves[0].astype(np.uint64) << np.uint64(32)) | halves[1].astype(np.uint64)
+    _unique, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+    order = np.argsort(first, kind="stable")
+    rank = np.empty(len(order), np.int32)
+    rank[order] = np.arange(len(order), dtype=np.int32)
+    paint_id[:] = rank[inverse.reshape(-1)]
+    rows = first[order]
+    paints = np.zeros(len(rows), dtype=S._PAINT_DT)
+    paints["fill_alpha"] = halves[0][rows].view(np.float32)
+    paints["stroke_alpha"] = halves[1][rows].view(np.float32)
+    return paints, paint_id
 
 
 def _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys: dict[tuple, int]) -> tuple[np.ndarray, np.ndarray]:
@@ -1320,13 +1353,16 @@ def _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys: dict[
     return S._pen_table(keys), pen_id
 
 
-def _finish_empty(frame, digests, stream_table, total: int) -> S.VectorIndex:
+def _finish_empty(frame, digests, stream_table, total: int, extgstate: S.ExtGStateTable) -> S.VectorIndex:
     paths = np.zeros(0, dtype=S._PATH_DT)
     cubics = np.zeros(0, dtype=S._CUBIC_DT)
     segments = np.zeros(0, dtype=S._SEG_DT)
     blocks = np.zeros(0, dtype=S._BLOCK_DT)
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True)
+    return S.VectorIndex(
+        paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True,
+        extgstate=extgstate, extgstate_digest=S.table_digest(extgstate),
+    )
 
 
 def run(

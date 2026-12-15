@@ -28,6 +28,7 @@ import logging
 import math
 import numbers
 import re
+import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,7 +36,14 @@ from typing import Any
 import numpy as np
 
 from model.pdf_content_ops import affine_concat
-from model.vector_paths.extgstate import EMPTY_EXTGSTATE, UNKNOWN_PEN, ExtGStateTable
+from model.vector_paths.extgstate import (
+    EMPTY_DIGEST,
+    EMPTY_EXTGSTATE,
+    UNKNOWN_PEN,
+    ExtGStateTable,
+    frozen_table,
+    table_digest,
+)
 from model.vector_paths.limits import MAX_DECODED_BYTES, VectorPageRefused
 
 logger = logging.getLogger(__name__)
@@ -223,6 +231,15 @@ def _pen_table(keys: Sequence[tuple]) -> np.ndarray:
     return pens
 
 
+def _alpha32(value: float) -> bytes:
+    """One alpha as the paint table stores it: float32, one NaN bit pattern, -0.0 folded into 0.0 (C-2)."""
+    return _NAN32 if value != value else struct.pack("<f", value + 0.0)
+
+
+def _paint_table(keys: Sequence[bytes]) -> np.ndarray:
+    return np.frombuffer(b"".join(keys), dtype=_PAINT_DT).copy() if keys else np.zeros(0, dtype=_PAINT_DT)
+
+
 class VectorScanCancelled(Exception):
     """``cancel()`` answered true while scanning (nothing was returned, nothing was touched)."""
 
@@ -280,6 +297,12 @@ _PEN_DT = np.dtype([
     ("dash", "<f8", (MAX_DASH,)),
 ])
 _PEN_ID_DT = np.dtype("<i4")
+# B7 6c (D38, index schema 4): the deduplicated paint table, one row per distinct (fill alpha, stroke alpha) in first-use
+# order with no pre-seeded default, and one int32 paint id per path row (every row has one).  NaN = unknown alpha.
+_PAINT_DT = np.dtype([("fill_alpha", "<f4"), ("stroke_alpha", "<f4")])
+_PAINT_ID_DT = np.dtype("<i4")
+_NAN32_BITS = 0x7FC00000  # the one NaN bit pattern both scanners store
+_NAN32 = struct.pack("<I", _NAN32_BITS)
 _DEFAULT_DASH: tuple[tuple[float, ...], float] = ((), 0.0)
 _DASH_TOKEN = re.compile(rb"[\x00\t\n\x0c\r ]++|%[^\r\n]*+|\[|\]|[+-]?+(?:\d++\.?+\d*+|\.\d++)")
 
@@ -307,6 +330,12 @@ class VectorIndex:
     # B7 P1 (D7, index schema 3): the pen table and one pen id per path row (-1 = unknown; the click keeps its old test)
     pens: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PEN_DT))
     pen_id: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PEN_ID_DT))
+    # B7 6c (index schema 4): the paint table and one paint id per path row; the immutable ExtGState table the scan
+    # read and its ``extgstate.table_digest`` (C-4 (3): the table rides on the index)
+    paints: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PAINT_DT))
+    paint_id: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PAINT_ID_DT))
+    extgstate: ExtGStateTable = EMPTY_EXTGSTATE
+    extgstate_digest: bytes = EMPTY_DIGEST
 
 
 # ----------------------------------------------------------------------------- lexing
@@ -413,6 +442,11 @@ class _Scanner:
         self.miter = 10.0  # M
         self.dash: tuple[tuple[float, ...], float] | None = _DEFAULT_DASH  # d values; None when unknown
         self.literal_cap = True
+        # 6c alpha (/ca, /CA from gs; NaN unknown) and the sticky uncertainty of an unadmitted state (a soft mask ...):
+        # a later admitted alpha keeps the effective alpha NaN until the Q that ends this level (design 2.2)
+        self.fill_alpha = 1.0
+        self.stroke_alpha = 1.0
+        self.soft_unknown = False
         self.tr = 0
         self.stack: list[tuple[object, ...]] = []
         self.blk: list | None = None
@@ -468,6 +502,8 @@ class _Scanner:
         self.c_width: list[float] = []
         self.pen_ids: list[int] = []
         self.pen_keys: dict[tuple, int] = {}
+        self.paint_ids: list[int] = []
+        self.paint_keys: dict[bytes, int] = {}
         self.c_ctm: list[tuple[float, ...]] = []
         self.c_sstart: list[int] = []
         self.c_scount: list[int] = []
@@ -836,9 +872,14 @@ class _Scanner:
             self.gs = True
             self.literal_cap = False  # the bytes-only scanner would also lose the cap
             update = self.extgstate.get(_decode_name(ops[0]), UNKNOWN_PEN)  # type: ignore[arg-type]
-            lw, lc, lj, ml = update
+            lw, lc, lj, ml, ca, stroke_ca = update
             if update is UNKNOWN_PEN:
                 self.unknown_stroke = True
+                self.soft_unknown = True
+            if ca is not None:
+                self.fill_alpha = ca
+            if stroke_ca is not None:
+                self.stroke_alpha = stroke_ca
             if lw is not None:
                 self.width = lw
             if lc is not None:
@@ -900,7 +941,7 @@ class _Scanner:
         self.stack.append((
             self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
             self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.join, self.miter,
-            self.dash, self.literal_cap,
+            self.dash, self.literal_cap, self.fill_alpha, self.stroke_alpha, self.soft_unknown,
         ))
         # [q_start, q_stream, has_child, n_paints, inert, n_cm, cm_a, cm_b, n_records, path ids, open at q]
         self.blk = [ts, self.stream, False, 0, True, 0, -1, -1, 0, [], self.open, []]
@@ -924,7 +965,7 @@ class _Scanner:
         (
             self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
             self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.join, self.miter,
-            self.dash, self.literal_cap,
+            self.dash, self.literal_cap, self.fill_alpha, self.stroke_alpha, self.soft_unknown,
         ) = self.stack.pop()  # type: ignore[assignment]
 
     # -- paths ------------------------------------------------------------------------------------
@@ -1137,6 +1178,11 @@ class _Scanner:
             self.pen_ids.append(-1)
         else:
             self.pen_ids.append(self.pen_keys.setdefault(key, len(self.pen_keys)))
+        if self.soft_unknown:
+            paint = _NAN32 + _NAN32
+        else:
+            paint = _alpha32(self.fill_alpha) + _alpha32(self.stroke_alpha)
+        self.paint_ids.append(self.paint_keys.setdefault(paint, len(self.paint_keys)))
         self.c_ctm.append(ctm)
         self.c_sstart.append(seg_start)
         self.c_scount.append(self.nseg - seg_start)
@@ -1247,6 +1293,8 @@ class _Scanner:
             paths, cubics, segments, blocks, table, indexed_end, stopped, self.frame,
             digests, nbytes, tuple(self.b_res), dots=dots,
             pens=_pen_table(list(self.pen_keys)), pen_id=np.array(self.pen_ids, dtype=_PEN_ID_DT),
+            paints=_paint_table(list(self.paint_keys)), paint_id=np.array(self.paint_ids, dtype=_PAINT_ID_DT),
+            extgstate=self.extgstate, extgstate_digest=table_digest(self.extgstate),
         )
 
 
@@ -1307,6 +1355,8 @@ def scan_page(
             raise TypeError(f"{name} must be callable")
     data = _check_streams(streams)
     fr = _check_frame(frame)
+    # the immutable, validated snapshot both scanners read and the index carries (6c, C-4 (3)); ValueError if malformed
+    extgstate = frozen_table(extgstate)
     if accelerated:
         from model.vector_paths import scan_fast
 

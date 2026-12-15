@@ -325,7 +325,7 @@ def test_duplicate_lw_inside_one_extgstate_makes_the_pen_unknown(layout, object_
         snapshot = resolve_extgstate(doc, page.xref)
         index = scan_page([page.read_contents()], page_user_space_matrix(page), extgstate=snapshot)
     assert b"/G1" not in snapshot
-    assert snapshot[b"/Good"] == (8, None, None, None)
+    assert snapshot[b"/Good"] == (8, None, None, None, None, None)
     assert math.isnan(index.paths["line_width"][0])
     assert index.pen_id.tolist()[0] == -1
     assert index.pen_id.tolist()[1] >= 0
@@ -336,8 +336,8 @@ def test_extgstate_snapshot_carries_join_and_miter_limit():
         page = doc.new_page()
         doc.xref_set_key(page.xref, "Resources", "<< /ExtGState << /J << /LJ 1 /ML 3 >> /W << /LW 2 /LC 2 >> >> >>")
         snapshot = resolve_extgstate(doc, page.xref)
-    assert snapshot[b"/J"] == (None, None, 1, 3.0)
-    assert snapshot[b"/W"] == (2.0, 2, None, None)
+    assert snapshot[b"/J"] == (None, None, 1, 3.0, None, None)
+    assert snapshot[b"/W"] == (2.0, 2, None, None, None, None)
 
 
 def test_loader_rejects_a_pen_id_outside_the_pen_table():

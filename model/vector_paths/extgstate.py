@@ -1,29 +1,46 @@
-"""Bounded snapshot of the page's ExtGState pen setters for vector scans."""
+"""Bounded snapshot of the page's ExtGState pen and alpha setters for vector scans.
+
+B7 drafts 6c (plans/b7-drafts-6c-design.md 2.1, 2.6, C-6, C-8, section 9): one capture per page per published
+revision returns ``ExtGStateCapture(table, digest, deps)``; later consumers run :func:`identity_holds` over ``deps``
+(one tight print per recorded object, no lexing, no inflating) instead of resolving again.  The duplicate-key proof
+reads the holder's raw bytes on a handle opened from a file and records its verdict in a per-model
+:class:`ExtGStateAttestations`; on a handle the session serialized, only that map decides.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import math
+import numbers
+import struct
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import fitz
 
+logger = logging.getLogger(__name__)
 
-# (/LW, /LC, /LJ, /ML) of one admitted state; None keeps the field the state does not set.
-PenUpdate = tuple[float | None, int | None, int | None, float | None]
-ExtGStateTable = Mapping[bytes, PenUpdate]
+# (/LW, /LC, /LJ, /ML, /ca, /CA) of one admitted state; None keeps the field the state does not set.
+StateUpdate = tuple[float | None, int | None, int | None, float | None, float | None, float | None]
+ExtGStateTable = Mapping[bytes, StateUpdate]
 EMPTY_EXTGSTATE: ExtGStateTable = MappingProxyType({})
-UNKNOWN_PEN = (math.nan, math.nan, math.nan, math.nan)  # an identity sentinel: scanners test it with ``is``
+# an identity sentinel (scanners test it with ``is``): an unknown state, pen AND alpha
+UNKNOWN_PEN = (math.nan, math.nan, math.nan, math.nan, math.nan, math.nan)
 
 MAX_PAGE_HOPS = 8
 MAX_INDIRECT_HOPS = 4
 MAX_STATE_ENTRIES = 4096
 MAX_NAME_BYTES = 127
 MAX_TABLE_BYTES = 1 << 20
+MAX_INFLATED_BYTES = 4 << 20  # C-8: object-stream bytes one resolve may inflate
+MAX_LEXED_BYTES = 1 << 20  # C-8: raw bytes one resolve may lex (headers and proofs)
+MAX_ATTESTATIONS = 8192  # C-6 (c): verdicts one map records; nothing new past it, nothing ever dropped
 _MAX_SOURCE_DEPTH = 256
 
 _NONNEGATIVE = frozenset({"LW", "SM", "FL"})
@@ -38,27 +55,302 @@ _NAMES = {
 _ALLOWED = _NONNEGATIVE | _BOOLEAN | _CAP_JOIN | _NAMES.keys() | {
     "ca", "CA", "BM", "AIS", "OPM", "RI", "ML",
 }
+_INT_FIELDS = (1, 2)  # /LC /LJ
+_FIELD_MIN = (0.0, 0, 0, 1.0, 0.0, 0.0)
+_FIELD_MAX = (math.inf, 2, 2, math.inf, 1.0, 1.0)
+_DIGEST_TAG = b"B7-EXTGSTATE-TABLE-1\x00"
 
 
 class _OverBudget(Exception):
     """Discard the whole snapshot and scan the page with bytes only."""
 
 
-def resolve_extgstate(doc: fitz.Document, page_xref: int) -> ExtGStateTable:
-    """Copy the effective page resources into immutable, decoded-name pen updates."""
+# ----------------------------------------------------------------------------- the table, its rows and its digest
+
+
+def _float32(value: float) -> float:
+    """``value`` rounded to float32 (what MuPDF reads), with -0.0 folded into 0.0."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", value))[0] + 0.0
+    except OverflowError:
+        raise ValueError("ExtGState value beyond float32 range") from None
+
+
+def _checked_name(name: object) -> bytes:
+    if type(name) is not bytes or not name.startswith(b"/") or not 1 <= len(name) - 1 <= MAX_NAME_BYTES:
+        raise ValueError("an ExtGState table name is /name bytes of at most 127 decoded bytes")
+    return name
+
+
+def _checked_update(update: object) -> StateUpdate:
+    if not isinstance(update, tuple) or len(update) != 6:
+        raise ValueError("an ExtGState update has six fields")
+    out: list[Any] = []
+    for k, value in enumerate(update):
+        if value is None:
+            out.append(None)
+            continue
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise ValueError("an ExtGState field is a number or None")
+        if k in _INT_FIELDS:
+            if not isinstance(value, numbers.Integral):
+                raise ValueError("an ExtGState cap or join is an integer")
+            value = int(value)
+        else:
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError("an ExtGState value is finite")
+            value = _float32(value)
+        if not _FIELD_MIN[k] <= value <= _FIELD_MAX[k]:
+            raise ValueError("an ExtGState value outside its range")
+        out.append(value)
+    return tuple(out)  # type: ignore[return-value]
+
+
+def frozen_table(table: Mapping[bytes, StateUpdate]) -> ExtGStateTable:
+    """A validated, immutable copy of ``table`` in name order (float32 values, -0.0 folded).  ``ValueError`` when it
+    is not a table the resolver could have produced."""
+    if table is EMPTY_EXTGSTATE or not table:
+        return EMPTY_EXTGSTATE
+    if len(table) > MAX_STATE_ENTRIES:
+        raise ValueError("an ExtGState table over the entry budget")
+    names = [_checked_name(name) for name in table]
+    return MappingProxyType({name: _checked_update(table[name]) for name in sorted(names)})
+
+
+def table_digest(table: Mapping[bytes, StateUpdate]) -> bytes:
+    """sha256 of the table (design 2.6): a version tag, rows in decoded-name byte order, length-prefixed names, an
+    explicit tag per field (KEEP or a value), float32 values and integer cap/join.  No xref enters it."""
+    return _digest_of_frozen(frozen_table(table))
+
+
+def _digest_of_frozen(frozen: ExtGStateTable) -> bytes:
+    """:func:`table_digest` of a table :func:`frozen_table` just returned (no second validation pass)."""
+    h = hashlib.sha256(_DIGEST_TAG)
+    h.update(struct.pack("<I", len(frozen)))
+    for name, update in frozen.items():
+        h.update(struct.pack("<I", len(name)))
+        h.update(name)
+        for k, value in enumerate(update):
+            if value is None:
+                h.update(b"\x00")
+            elif k in _INT_FIELDS:
+                h.update(b"\x02" + struct.pack("<q", value))
+            else:
+                h.update(b"\x01" + struct.pack("<f", value))
+    return h.digest()
+
+
+EMPTY_DIGEST = table_digest(EMPTY_EXTGSTATE)
+
+
+def table_rows(table: Mapping[bytes, StateUpdate]) -> list[list[Any]]:
+    """JSON rows ``[name hex, lw, lc, lj, ml, ca, CA]`` in name order (the transport file; the child job later)."""
+    return [[name.hex(), *update] for name, update in frozen_table(table).items()]
+
+
+def table_from_rows(rows: object) -> ExtGStateTable:
+    """The table of :func:`table_rows`; ``ValueError`` for a malformed, unsorted or repeated row."""
+    if not isinstance(rows, list) or len(rows) > MAX_STATE_ENTRIES:
+        raise ValueError("bad ExtGState rows")
+    out: dict[bytes, StateUpdate] = {}
+    previous = b""
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 7 or type(row[0]) is not str:
+            raise ValueError("bad ExtGState row")
+        name = _checked_name(bytes.fromhex(row[0]))
+        if name <= previous:
+            raise ValueError("ExtGState rows are not sorted by name or repeat a name")
+        previous = name
+        out[name] = _checked_update(tuple(row[1:]))
+    return MappingProxyType(out) if out else EMPTY_EXTGSTATE
+
+
+# ----------------------------------------------------------------------------- C-6 the attestation map
+
+
+class ExtGStateAttestations:
+    """Per-model duplicate-key verdicts, keyed by (decoded state name, sha256 of the tight print of the state
+    dictionary as the resolver resolved it).  A refusal dominates a proof and never expires; past ``limit`` keys
+    nothing new is recorded and existing keys are never dropped (design C-6)."""
+
+    def __init__(self, limit: int = MAX_ATTESTATIONS) -> None:
+        self.limit = limit
+        self._refused: dict[tuple[bytes, bytes], bool] = {}
+        self._refusals = 0
+
+    def __len__(self) -> int:
+        return len(self._refused)
+
+    @property
+    def refusals(self) -> int:
+        return self._refusals
+
+    def refused(self, name: bytes, digest: bytes) -> bool | None:
+        """True: a refusal is recorded; False: only proofs; None: nothing recorded (a miss)."""
+        return self._refused.get((name, digest))
+
+    def record(self, name: bytes, digest: bytes, *, refused: bool) -> bool:
+        """Record one verdict; False when the key is new and the map is full (nothing recorded)."""
+        key = (name, digest)
+        old = self._refused.get(key)
+        if old is None:
+            if len(self._refused) >= self.limit:
+                return False
+            self._refused[key] = refused
+            self._refusals += refused
+        elif refused and not old:
+            self._refused[key] = True
+            self._refusals += 1
+        return True
+
+
+# ----------------------------------------------------------------------------- 9.1-9.2 capture and identity
+
+
+@dataclass(frozen=True)
+class ExtGStateDeps:
+    """What a capture read: per object ``(num, gen, xref entry type, entry gen, entry offset, sha256 of the tight
+    print)`` (``None`` for the digest when it could not be read), the provenance and the map's refusal count."""
+
+    objects: tuple[tuple[Any, ...], ...]
+    serialized: bool
+    refusals: int
+    attestations: ExtGStateAttestations | None = field(default=None, compare=False, repr=False)
+
+
+@dataclass(frozen=True)
+class ExtGStateCapture:
+    table: ExtGStateTable
+    digest: bytes
+    deps: ExtGStateDeps
+
+
+def _print_tight(mu: Any, obj: Any) -> bytes:
+    """MuPDF's tight print of ``obj`` (an indirect reference inside it prints as ``n g R``, never followed)."""
+    import fitz
+
+    printer = getattr(fitz, "JM_object_to_buffer", None)
+    if printer is None:
+        raise RuntimeError("this PyMuPDF lacks JM_object_to_buffer: no ExtGState identity")
+    return bytes(mu.fz_buffer_extract_copy(printer(obj, 1, 0)))
+
+
+def _fingerprint(mu: Any, pdf: Any, num: int, gen: int, resolved: Any = None) -> tuple[Any, ...]:
+    """One dependency record; a number outside the xref, a free entry or an unreadable object is recorded as such.
+    ``resolved``: the object ``num gen R`` already resolved to (the capture has it in hand), else it is resolved here."""
+    if not 0 < num < mu.pdf_xref_len(pdf):
+        return (num, gen, "", 0, 0, hashlib.sha256(b"null").digest())
+    entry = mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, num)
+    kind, entry_gen, offset = ("", 0, 0) if entry is None else (str(entry.type), int(entry.gen), int(entry.ofs))
+    obj = mu.pdf_resolve_indirect(mu.pdf_new_indirect(pdf, num, gen)) if resolved is None else resolved
+    return (num, gen, kind, entry_gen, offset, hashlib.sha256(_print_tight(mu, obj)).digest())
+
+
+def capture_extgstate(
+    doc: fitz.Document,
+    page_xref: int,
+    *,
+    attestations: ExtGStateAttestations | None,
+    serialized: bool,
+) -> ExtGStateCapture:
+    """Resolve the page's table once and record every input the resolve read (design 9.1, 9.2).
+
+    ``serialized``: the handle was produced by the session serializing (a delete draft, an Undo/Redo candidate): no
+    file proof runs and ``attestations`` decides each admitted state, a miss making the page over budget.  Otherwise
+    (a handle opened from a file) the file proof always runs, wins, and its verdict is recorded in ``attestations``.
+    Over budget or unreadable: the EMPTY table (bytes-only), logged."""
+    from fitz import mupdf
+
+    resolver = _Resolver(mupdf, None, attestations=attestations, serialized=serialized)
+    try:
+        resolver.pdf = mupdf.pdf_document_from_fz_document(doc.this)
+        table = frozen_table(resolver.resolve(page_xref))
+    except _OverBudget as exc:
+        logger.info("ExtGState snapshot of page xref %d over budget (bytes-only): %s", page_xref, exc)
+        table = EMPTY_EXTGSTATE
+    except (mupdf.FzErrorBase, RuntimeError, ValueError) as exc:
+        logger.debug("ExtGState snapshot of page xref %d unreadable (bytes-only): %s", page_xref, exc)
+        table = EMPTY_EXTGSTATE
+    deps = ExtGStateDeps(
+        tuple(resolver.deps.values()), serialized, attestations.refusals if attestations is not None else 0, attestations,
+    )
+    return ExtGStateCapture(table, _digest_of_frozen(table), deps)
+
+
+def identity_holds(
+    doc: fitz.Document, deps: ExtGStateDeps, attestations: ExtGStateAttestations | None, *, serialized: bool,
+) -> bool:
+    """True when a fresh capture would read exactly what ``deps`` recorded: the same provenance, the same map and
+    refusal count, and every object with the same xref entry and the same tight print.  Any difference, any read
+    failure, anything unverifiable: False.  Prints one object per dependency; lexes and inflates nothing."""
+    if deps.serialized != serialized or deps.attestations is not attestations:
+        return False
+    if (attestations.refusals if attestations is not None else 0) != deps.refusals:
+        return False
+    if not deps.objects:
+        return True
     from fitz import mupdf
 
     try:
         pdf = mupdf.pdf_document_from_fz_document(doc.this)
-        return _Resolver(mupdf, pdf).resolve(mupdf.pdf_load_object(pdf, page_xref))
-    except (_OverBudget, mupdf.FzErrorBase, RuntimeError, ValueError):
-        return EMPTY_EXTGSTATE
+        for record in deps.objects:
+            if record[-1] is None or _fingerprint(mupdf, pdf, record[0], record[1]) != record:
+                return False
+    except (mupdf.FzErrorBase, RuntimeError, ValueError, AttributeError, TypeError):
+        return False
+    return True
+
+
+def resolve_extgstate(doc: fitz.Document, page_xref: int) -> ExtGStateTable:
+    """The table alone, as before 6c: the file proof runs and nothing is recorded (no map)."""
+    return capture_extgstate(doc, page_xref, attestations=None, serialized=False).table
+
+
+# ----------------------------------------------------------------------------- the resolver
+
+
+class _Container:
+    """One object stream, inflated once per resolve, its header lexed once into (number, offset) pairs."""
+
+    def __init__(self, buffer: Any, size: int, first: int, pairs: list[tuple[int, int]]) -> None:
+        self.buffer = buffer
+        self.size = size
+        self.first = first
+        self.pairs = pairs
+
+
+def _lex_header(mu: Any, buffer: Any, count: int, first: int) -> tuple[list[tuple[int, int]], int]:
+    """The ``count`` (number, offset) pairs before ``/First`` and the bytes lexed for them."""
+    stream = mu.fz_open_buffer(buffer)
+    with _source_window(mu, stream.m_internal, 0, first) as bounded:
+        reader = _RawStateNames(mu, bounded)
+        pairs = []
+        for k in range(count):
+            number = reader.integer()
+            pairs.append((number, reader.integer(advance=k < count - 1)))  # the window ends at /First
+        return pairs, mu.ll_fz_tell(bounded)
 
 
 class _Resolver:
-    def __init__(self, mu: Any, pdf: Any) -> None:
+    def __init__(self, mu: Any, pdf: Any, *, attestations: ExtGStateAttestations | None, serialized: bool) -> None:
         self.mu = mu
         self.pdf = pdf
+        self.attestations = attestations
+        self.serialized = serialized
+        self.deps: dict[int, tuple[Any, ...]] = {}
+        self.inflated = 0
+        self.lexed = 0
+        self.containers: dict[int, _Container] = {}
+
+    def _note(self, num: int, gen: int = 0, resolved: Any = None) -> None:
+        """Record one indirect object the resolve dereferenced or lexed (design 9.2)."""
+        if num in self.deps:
+            return
+        try:
+            self.deps[num] = _fingerprint(self.mu, self.pdf, num, gen, resolved)
+        except (self.mu.FzErrorBase, RuntimeError, ValueError):
+            self.deps[num] = (num, gen, None, None, None, None)
 
     def _direct(self, obj: Any) -> Any:
         mu = self.mu
@@ -66,14 +358,19 @@ class _Resolver:
         while mu.pdf_is_indirect(obj):
             ref = (mu.pdf_to_num(obj), mu.pdf_to_gen(obj))
             if ref in seen:
+                self._note(*ref)
                 return None
             if len(seen) == MAX_INDIRECT_HOPS:
-                raise _OverBudget
+                self._note(*ref)
+                raise _OverBudget("indirect hops")
             seen.add(ref)
             try:
-                obj = mu.pdf_resolve_indirect(obj)
+                resolved = mu.pdf_resolve_indirect(obj)
             except (mu.FzErrorBase, RuntimeError):
+                self._note(*ref)
                 return None
+            self._note(*ref, resolved)
+            obj = resolved
         return obj
 
     def _resources(self, page: Any) -> tuple[Any, tuple[str, ...]]:
@@ -97,14 +394,15 @@ class _Resolver:
             if ref in parents:
                 return None, ()
             if hop == MAX_PAGE_HOPS:
-                raise _OverBudget
+                raise _OverBudget("page tree hops")
             parents.add(ref)
             page = self._direct(parent)
         return None, ()
 
-    def resolve(self, page: Any) -> ExtGStateTable:
+    def resolve(self, page_xref: int) -> ExtGStateTable:
         mu = self.mu
-        resources, path = self._resources(page)
+        self._note(page_xref)
+        resources, path = self._resources(mu.pdf_load_object(self.pdf, page_xref))
         if resources is None or not mu.pdf_is_dict(resources):
             return EMPTY_EXTGSTATE
         ref = mu.pdf_dict_gets(resources, "ExtGState")
@@ -113,13 +411,15 @@ class _Resolver:
             return EMPTY_EXTGSTATE
         count = mu.pdf_dict_len(states)
         if count > MAX_STATE_ENTRIES:
-            raise _OverBudget
+            raise _OverBudget("state entries")
         if not count:
             return EMPTY_EXTGSTATE
         path = () if mu.pdf_is_indirect(ref) else (*path, "ExtGState")
-        holder = mu.pdf_obj_parent_num(states)
-        ambiguous, repeated = self._duplicate_names(holder, path)
-        table: dict[bytes, PenUpdate] = {}
+        file_proof = not self.serialized and self.pdf.m_internal.file is not None
+        ambiguous, repeated = (
+            self._duplicate_names(mu.pdf_obj_parent_num(states), path) if file_proof else (set(), set())
+        )
+        table: dict[bytes, StateUpdate] = {}
         seen: set[bytes] = set()
         size = 2  # brackets around the encoded list
         for i in range(count):
@@ -128,11 +428,9 @@ class _Resolver:
                 continue
             # SWIG's UTF-8 decoder uses surrogateescape for raw, non-UTF-8 name bytes.
             decoded = mu.pdf_to_name(key)
-            if decoded in ambiguous:
-                continue
             name = b"/" + decoded.encode("utf-8", "surrogateescape")
             if len(name) - 1 > MAX_NAME_BYTES:
-                raise _OverBudget
+                raise _OverBudget("name length")
             if name in seen:
                 table.pop(name, None)
                 continue
@@ -141,68 +439,142 @@ class _Resolver:
             state = self._direct(raw)
             if state is None or not mu.pdf_is_dict(state):
                 continue  # a malformed value (an indirect 42, a name): that state is unknown, its siblings stay
-            if decoded in repeated or (
-                state is not None and mu.pdf_is_indirect(raw)
-                and self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0]
-            ):
-                continue  # a key twice inside one state (/LW 4 /LW 16): the typed dictionary kept only one
             update = self._state(state)
-            if update is not None:
-                row = (name.hex(), *update)
-                size += bool(table) + len(json.dumps(row, separators=(",", ":")))
-                if size > MAX_TABLE_BYTES:
-                    raise _OverBudget
-                table[name] = update
+            if update is None:
+                continue  # unknown whatever the raw bytes say: no proof is needed
+            if not self._proved(decoded, name, raw, state, ambiguous, repeated, file_proof):
+                continue  # a key twice (/LW 4 /LW 16, /G1 and /G#31): the typed dictionary kept only one
+            row = (name.hex(), *update)
+            size += bool(table) + len(json.dumps(row, separators=(",", ":")))
+            if size > MAX_TABLE_BYTES:
+                raise _OverBudget("encoded table size")
+            table[name] = update
         return MappingProxyType(table) if table else EMPTY_EXTGSTATE
+
+    def _proved(
+        self, decoded: str, name: bytes, raw: Any, state: Any, ambiguous: set[str], repeated: set[str], file_proof: bool,
+    ) -> bool:
+        """The duplicate-key verdict of one admitted state (design C-6): True = proved free of duplicates."""
+        mu = self.mu
+        if self.serialized:
+            if self.attestations is None:
+                raise _OverBudget("a serialized handle without an attestation map")
+            refused = self.attestations.refused(name, self._state_digest(raw, state))
+            if refused is None:
+                raise _OverBudget(f"no attestation for {name!r} on a serialized handle")
+            return not refused
+        if not file_proof:
+            return True  # a new document has only the current, in-memory dictionary
+        refused = decoded in ambiguous or decoded in repeated or (
+            mu.pdf_is_indirect(raw) and bool(self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0])
+        )
+        if self.attestations is not None and not self.attestations.record(
+            name, self._state_digest(raw, state), refused=refused,
+        ):
+            raise _OverBudget("the attestation map is full")
+        return not refused
+
+    def _state_digest(self, raw: Any, state: Any) -> bytes:
+        """sha256 of the state dictionary's tight print: an indirect state's is its dependency record's."""
+        mu = self.mu
+        if mu.pdf_is_indirect(raw):
+            record = self.deps.get(mu.pdf_obj_parent_num(state))
+            if record is not None and record[-1] is not None:
+                return record[-1]
+        return hashlib.sha256(_print_tight(mu, state)).digest()
+
+    def _charge_lexed(self, used: int) -> None:
+        self.lexed += used
+        if self.lexed > MAX_LEXED_BYTES:
+            raise _OverBudget("lexed bytes")
+
+    def _lex_room(self) -> int:
+        return min(MAX_TABLE_BYTES, MAX_LEXED_BYTES - self.lexed + 1)
+
+    def _container(self, number: int) -> _Container:
+        """Open, inflate and lex the header of one object stream, once per resolve (C-8)."""
+        found = self.containers.get(number)
+        if found is not None:
+            return found
+        mu, pdf = self.mu, self.pdf
+        self._note(number)
+        compressed = mu.pdf_load_object(pdf, number)
+        first, count = mu.pdf_dict_gets(compressed, "First"), mu.pdf_dict_gets(compressed, "N")
+        if not mu.pdf_is_int(first) or not 0 <= mu.pdf_to_int64(first) < MAX_TABLE_BYTES:
+            raise _OverBudget("object stream header")
+        if not mu.pdf_is_int(count) or not 0 < mu.pdf_to_int64(count) <= mu.pdf_xref_len(pdf):
+            raise ValueError("bad object stream count")
+        room = MAX_INFLATED_BYTES - self.inflated
+        stream = mu.pdf_open_stream_number(pdf, number)
+        bounded = mu.fz_open_null_filter(stream, room + 1, 0)
+        buffer = mu.fz_read_all(bounded, 0)
+        size = int(buffer.m_internal.len)
+        self.inflated += size
+        if size > room:
+            raise _OverBudget("inflated object-stream bytes")
+        first_value = int(mu.pdf_to_int64(first))
+        if first_value > size:
+            raise ValueError("object stream header beyond its data")
+        if first_value >= self._lex_room():
+            raise _OverBudget("lexed bytes")
+        pairs, used = _lex_header(mu, buffer, int(mu.pdf_to_int64(count)), first_value)
+        self._charge_lexed(used)
+        found = self.containers[number] = _Container(buffer, size, first_value, pairs)
+        return found
 
     def _duplicate_names(self, holder: int, path: tuple[str, ...]) -> tuple[set[str], set[str]]:
         """(keys seen twice in the dictionary at ``path``, keys whose inline dictionary value repeats a key).
 
         The typed dictionary has already collapsed aliases such as /G1 and /G#31, and /LW 4 /LW 16."""
         mu, pdf = self.mu, self.pdf
+        self._note(holder)
         file = pdf.m_internal.file
-        if file is None:
-            return set(), set()  # a new document has only the current, in-memory dictionary
         entry = mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, holder)
         if entry is None or entry.type not in ("n", "o") or entry.ofs <= 0:
             # A rewritten holder in an opened PDF no longer has an xref
             # offset proving that it was free of duplicates.
-            raise _OverBudget
-        position = mu.ll_fz_tell(file)
-        try:
-            if entry.type == "n":
-                with _source_window(mu, file, entry.ofs) as stream:
-                    reader = _RawStateNames(mu, stream)
-                    if reader.integer() != holder or reader.integer() != entry.gen:
-                        raise ValueError("wrong ExtGState holder")
-                    reader.expect(mu.PDF_TOK_OBJ)
-                    return reader.names(path), reader.repeated
-            container, ordinal = entry.ofs, entry.gen
-            compressed = mu.pdf_load_object(pdf, container)
-            first = mu.pdf_dict_gets(compressed, "First")
-            if not mu.pdf_is_int(first) or not 0 <= mu.pdf_to_int64(first) < MAX_TABLE_BYTES:
-                raise _OverBudget
-            stream = mu.pdf_open_stream_number(pdf, container)
-            with _source_window(mu, stream.m_internal, 0) as bounded:
-                reader = _RawStateNames(mu, bounded)
-                for _ in range(ordinal):
-                    reader.integer()
-                    reader.integer()
-                number, offset = reader.integer(), reader.integer(advance=False)
-                target = mu.pdf_to_int64(first) + offset
-                if number != holder or offset < 0 or not mu.ll_fz_tell(bounded) <= target < MAX_TABLE_BYTES:
-                    raise ValueError("bad ExtGState object stream offset")
-                mu.ll_fz_seek(bounded, target, 0)
-                reader = _RawStateNames(mu, bounded)
-                return reader.names(path), reader.repeated
-        finally:
-            mu.ll_fz_seek(file, position, 0)
+            raise _OverBudget("a holder without a file offset")
+        room = self._lex_room()
+        if room <= 0:
+            raise _OverBudget("lexed bytes")
+        if entry.type == "n":
+            position = mu.ll_fz_tell(file)
+            try:
+                with _source_window(mu, file, entry.ofs, room) as stream:
+                    return self._lex_names(stream, path, holder=(holder, entry.gen))
+            finally:
+                mu.ll_fz_seek(file, position, 0)
+        container = self._container(entry.ofs)
+        ordinal = entry.gen
+        if not 0 <= ordinal < len(container.pairs) or container.pairs[ordinal][0] != holder:
+            raise ValueError("bad ExtGState object stream offset")
+        target = container.first + container.pairs[ordinal][1]
+        if not container.first <= target < container.size:
+            raise ValueError("bad ExtGState object stream offset")
+        source = mu.fz_open_buffer(container.buffer)
+        with _source_window(mu, source.m_internal, target, self._lex_room()) as stream:
+            return self._lex_names(stream, path, holder=None)
 
-    def _state(self, obj: Any) -> PenUpdate | None:
+    def _lex_names(self, stream: Any, path: tuple[str, ...], *, holder: tuple[int, int] | None) -> tuple[set[str], set[str]]:
+        mu = self.mu
+        try:
+            reader = _RawStateNames(mu, stream)
+            if holder is not None:
+                if reader.integer() != holder[0] or reader.integer() != holder[1]:
+                    raise ValueError("wrong ExtGState holder")
+                reader.expect(mu.PDF_TOK_OBJ)
+            names = reader.names(path)
+        except ValueError:
+            self._charge_lexed(mu.ll_fz_tell(stream))  # a window cut by the budget reads as over budget
+            raise
+        self._charge_lexed(mu.ll_fz_tell(stream))
+        return names, reader.repeated
+
+    def _state(self, obj: Any) -> StateUpdate | None:
         mu = self.mu
         if obj is None or not mu.pdf_is_dict(obj) or mu.pdf_dict_len(obj) > len(_ALLOWED):
             return None
-        lw = lc = lj = ml = None
+        lw = lc = lj = ml = ca = stroke_ca = None
         seen: set[str] = set()
         for i in range(mu.pdf_dict_len(obj)):
             key = mu.pdf_to_name(mu.pdf_dict_get_key(obj, i))
@@ -220,7 +592,11 @@ class _Resolver:
                 lj = mu.pdf_to_int64(value)
             elif key == "ML":
                 ml = mu.pdf_to_real(value)
-        return lw, lc, lj, ml
+            elif key == "ca":
+                ca = mu.pdf_to_real(value)
+            elif key == "CA":
+                stroke_ca = mu.pdf_to_real(value)
+        return lw, lc, lj, ml, ca, stroke_ca
 
     def _valid(self, key: str, value: Any) -> bool:
         mu = self.mu
@@ -230,10 +606,8 @@ class _Resolver:
             number = mu.pdf_to_real(value)
             if not math.isfinite(number):
                 return False
-            if key == "CA":
-                return 0 < number <= 1
-            if key == "ca":
-                return 0 <= number <= 1
+            if key in ("ca", "CA"):
+                return 0 <= number <= 1  # 6c: /CA 0 is admitted (the probe draws the alpha)
             return number >= (1 if key == "ML" else 0)
         if key in _CAP_JOIN or key == "OPM":
             return mu.pdf_is_int(value) and 0 <= mu.pdf_to_int64(value) <= (1 if key == "OPM" else 2)
@@ -247,9 +621,9 @@ class _Resolver:
 
 
 @contextmanager
-def _source_window(mu: Any, stream: Any, offset: int):
-    """Lex at most the table byte budget from the corresponding xref source."""
-    bounded = mu.ll_fz_open_null_filter(stream, MAX_TABLE_BYTES, offset)
+def _source_window(mu: Any, stream: Any, offset: int, length: int = MAX_TABLE_BYTES):
+    """Lex at most ``length`` bytes (the table byte budget, or what the work budget has left) from ``offset``."""
+    bounded = mu.ll_fz_open_null_filter(stream, max(0, length), offset)
     try:
         yield bounded
     finally:
@@ -298,7 +672,7 @@ class _RawStateNames:
             if not path:
                 count += 1
                 if count > MAX_STATE_ENTRIES or self.lex.m_internal.len > MAX_NAME_BYTES:
-                    raise _OverBudget
+                    raise _OverBudget("raw state entries")
                 if key in seen:
                     duplicates.add(key)
                 seen.add(key)
@@ -354,7 +728,7 @@ class _RawStateNames:
         while levels:
             if self.token in opening:
                 if len(levels) == _MAX_SOURCE_DEPTH:
-                    raise _OverBudget
+                    raise _OverBudget("source depth")
                 levels.append(opening[self.token])
             elif self.token in opening.values():
                 if self.token != levels.pop():

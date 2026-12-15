@@ -75,8 +75,8 @@ def warm(index: VectorIndex) -> None:
 
 
 def resident_bytes(index: VectorIndex) -> int:
-    """Bytes held by pen metadata and query caches beyond the base index tables (the page ink included)."""
-    total = int(index.pens.nbytes) + int(index.pen_id.nbytes)
+    """Bytes held by pen and paint metadata and query caches beyond the base index tables (the page ink included)."""
+    total = int(index.pens.nbytes) + int(index.pen_id.nbytes) + int(index.paints.nbytes) + int(index.paint_id.nbytes)
     for value in _cached(index).values():
         total += _bytes_of(value)
     return total
