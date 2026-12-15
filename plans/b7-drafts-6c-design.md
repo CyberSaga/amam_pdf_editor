@@ -1,8 +1,10 @@
-# B7 drafts step 6c: production ExtGState table (design draft, revision 2)
+# B7 drafts step 6c: production ExtGState table (design, revision 3)
 
-Status: DRAFT by Claude, 12-14. Not implemented. Rev 1 went to Carbon the same day (8 findings, 7 must-fix, all
-checked against the code, section 8); this is rev 2, the one fix round (D21): not sent to Carbon again, the
-end-of-lane slice review covers the implementation. Where section 8 and an earlier section disagree, section 8 wins.
+Status: Claude, 12-14 / 12-15. Rev 1 went to Carbon the same day (8 findings, 7 must-fix, all checked against the
+code, section 8); rev 2 was the one fix round (D21). Rev 3 (12-15, owner) adds section 9: the table is resolved once
+per page per published revision and every later consumer runs a cheap identity check (A); that one resolve gets a
+state-scaled cost with C-8's work caps instead of 10 ms (B). Not sent to Carbon again; the end-of-lane slice review
+covers the implementation. Where sections disagree: 9 wins over 8, 8 over the earlier ones.
 Owner items are marked U/R/S and go through the queue (`scripts/owner_ask.py`) only when the slice reaches them;
 none is asked by this draft.
 
@@ -207,6 +209,46 @@ the topmost row whose removal changes a pixel within the tolerance, or nothing),
   the 95.6 % stroked rows that used to take the bytes-only test).
 - Resolver cost (2.8): before.pdf median 0.18 ms, max 0.41 ms; hvac-dwg median 0.36, max 0.53 (20 runs each). The
   4,096-state limit file is still owed.
+- 12-15 (Windows venv, idle machine; scratchpad gs_scale.py, realtop.py, click_latency.py):
+  - Click-latency gate (C-8) PASSES, narrowly. before.pdf page 1, index scanned with the table (pen known 95.6 %),
+    205 clicks through `PDFModel.vector_select` (5 densest 20 pt cells + 200 row centres, seed 12), first click
+    excluded (ink build 420-440 ms). Two runs: 3 pt median 22.4-22.9 ms, p95 26-29, max 47.2-48.5 (gate 50);
+    10 pt max 51-54; 30 pt median 60, p95 102-104, max 105.8-106.8 (gate 107). Empty table on the same points: 3 pt
+    max 34.5, 30 pt max 102.8. Probes per click median 1, max 99 at 3 pt (one dense cell). No click got a
+    no-pick reason. The margin is 0.2-2.8 ms (30 pt: 0.2 ms on the second run): a slower machine misses it, so
+    commit 3 should not add work to the click.
+  - 4,096-state resolve FAILS the 10 ms budget, and C-8's remedy alone does not close it. Generated page, 4,096
+    indirect `/Type /ExtGState` states, median of 5: in object streams (17 streams) 2,062 ms; plain objects 235 ms.
+    Linear in the state count both ways (objstm 512/1,024/2,048: 180/358/1,029 ms; plain: 29/58/117 ms). The objstm
+    surplus is `_duplicate_names` re-lexing the stream header per state (1.05 M `integer()` calls), which C-8's
+    one-pass header map removes; the remaining ~57 us per state (raw-lex duplicate pass about half, typed `_state`
+    about a quarter) is the floor, so 10 ms holds only up to about 170 states.
+  - Real pages over budget today (test_files, page-level `/ExtGState` counts, first 200 pages per file): 5,575 pages
+    carry a table; 84 have more than 8 states, 4 more than 256. mozilla-pdf/issue840.pdf p1 (408 states) 17.6 ms,
+    issue18765.pdf p1 (268) 13.0 ms; issue4387 p1 (102) 5.0 ms; issue14821 p1 (54) 2.6 ms. The veraPDF 6-1-12-t06
+    page (4,100 entries) is refused at the limit in 0.0 ms.
+  - Finding (open, before commit 1): the 10 ms budget and `MAX_STATE_ENTRIES` 4,096 cannot both hold. Ways out, not
+    chosen: a lower count limit (pages above it bytes-only, as over budget), one resolve per published revision with
+    a cheaper per-click identity check than a fresh resolve (C-4 needs the raw-write check), or a budget that scales
+    with the state count.
+  - 12-15 analysis (Claude, then Codex Astra on the same question, read-only; both agree; not adopted yet): the last
+    two do not conflict. A = when to resolve: once per page per published revision, at capture; click, plan and
+    commit run a cheap identity check; a mismatch at click evicts index, ink and selection (C-4 path), at plan or
+    commit returns STALE. B = how long that one resolve may take: a state-scaled budget, with C-8's work caps kept.
+    B alone puts the full resolve on every click (235 ms at 4,096 states after C-8, gate 50 ms), so A comes first.
+    `table_digest` stays for the child, the transport and the derived index; the cheap check only says the local
+    snapshot is still valid. Prototype check (scratchpad fp.py: sha256 over `xref_object(compressed=True)` of the
+    page, the holder and each state it references): 4,096 states 6.7 ms (objstm) / 10.0 ms (plain), 408 states
+    0.9 ms, 1 state 0.02 ms; a raw `xref_set_key` on a state changes it. To be sound the check must cover every input
+    the resolver reads, recorded during the full resolve, and any input it cannot verify is a miss: the page, the
+    `Parent` chain with each ancestor's `/Type` (extgstate.py:82-99), the effective `/Resources` and `/ExtGState`,
+    every indirect hop with its generation (`_direct`, :63-77) incl. values inside states and the first `/BM` array
+    item (:242-244), missing or refused entries, the xref entry type and offset of every holder the duplicate proof
+    read (a raw write can keep the print and drop the offset, P-6c-1), the handle's provenance (opened from a file vs
+    serialized, C-6) and the attestation map's size (a new refusal can only make a cached admission stale). Open
+    beyond A: the first resolve still stalls the GUI thread up to ~235 ms on a 4,096-state page (real corpus max
+    17.6 ms); moving it off the thread needs a snapshot that keeps the raw evidence (Astra), not taken now.
+  - Resolved 12-15 by the owner: A + B adopted (section 9); the first resolve stays on the GUI thread.
 
 ## 6. Ordering (one implementer run, three commits on the lane)
 
@@ -308,3 +350,104 @@ Ordering after rev 2: commit 1 = resolver alpha, attestation map, one-pass objec
 transport (R2, R7, digest unit test); commit 2 = probe alpha with the pre-allocated resource and the bytes-only alpha
 gate (R1, R1c, R2 end to end, R3 pins, R9); commit 3 = production wiring incl. click-time digest check and eviction
 (R4, R5, R6, R8, R8c), after the latency gate.
+
+## 9. Rev 3 (12-15, owner): resolve once per revision, identity check after (A); state-scaled resolve (B)
+
+Why: step 0 (section 5, 12-15) measured the resolve at about 57 us per state after C-8, 235 ms at the 4,096-state
+limit, 17.6 ms on a real page (issue840, 408 states), while rev 2 ran it at every click, plan and commit and the
+click-latency gate on before.pdf has 0.2 ms to spare at 30 pt. A 10 ms budget and the 4,096 limit cannot both hold.
+Claude and Codex Astra (read-only, 12-15) both recommend A first and B only for the one resolve; owner adopted it
+12-15 and ruled that the first resolve stays on the GUI thread.
+
+### 9.1 When the table is resolved (A)
+
+- One full resolve per page per published revision, at capture: `vector_page_source` (the scan request) returns the
+  streams, the frame and an `ExtGStateCapture(table, digest, deps)`. Nothing else resolves while that capture is the
+  page's; a rescan after an eviction captures again.
+- Every later consumer runs `extgstate.identity_holds(doc, capture.deps, attestations)` instead of a resolve:
+  - click (`vector_index_current`, C-4 (1)): a miss evicts the page's index, ink and selection; the click takes the
+    existing pending-click + `ensure_index` branch, which captures again.
+  - `vector_plan_inputs`: a miss returns `None` (STALE toast), no re-resolve.
+  - `commit._run` before the draft opens: a miss, or `capture.digest != plan.extgstate_digest`, is
+    `VECTOR_SELECTION_STALE`, zero writes.
+  - the ink build: uses `capture.table` (no resolve) after an identity check; a miss = no ink (bytes-only).
+- Publish rebinds (delete, Undo, Redo): every publish serializes, so the new handle has other offsets and the
+  serialized provenance, and the old deps would miss on the first click after every delete (a whole-page rescan,
+  seconds on before.pdf). So at each publish the model captures again on the new handle (one resolve, decided by the
+  C-6 attestation map, no file proof) for each page whose index it keeps; the derived or carried index stays installed
+  only if the new capture's `table_digest` equals the digest that index was built with, and the cache entry's capture
+  is replaced by the new one; if the digests differ the page has no index and the next click rescans. Hence
+  `ExtGStateCapture` is produced without a scan, and the capture lives on the model's cache entry, not on the index.
+  Cost: one resolve per kept page per publish (a few ms on real pages). Red test (commit 3): after a delete the first
+  click does not evict (a counter on evictions/rescans), and after a delete whose re-capture changes the digest it
+  does.
+- `table_digest` (2.6) is unchanged and still the identity the child job, the transport file, the loaded index and
+  the derived rescan compare. The identity check only answers "is the local snapshot still what a fresh resolve would
+  return"; it never crosses a process.
+
+### 9.2 What the identity check covers (the fingerprint scope)
+
+The resolver records its dependencies while it resolves; the check recomputes each one and any difference, any
+failure to read one, or any dependency it cannot verify is a miss (a miss costs one resolve, never a wrong hit).
+
+- Every indirect object the resolver dereferenced or whose raw bytes the duplicate proof read, as
+  `(num, gen, xref entry type, xref entry offset, sha256 of the object's tight print)`, the print NOT following
+  references (each referenced object is its own dependency):
+  - the page, each `Parent` node walked with its `/Type` (extgstate.py:82-99), an indirect `/Resources`, an indirect
+    `/ExtGState` holder;
+  - each indirect state and every indirect hop inside it (`_direct`, :63-77), including values such as `/LW 5 0 R`
+    and the first `/BM` array item (:242-244);
+  - a reference that resolves to nothing or fails is recorded as missing (a later raw write that creates it is a
+    miss);
+  - the holders the duplicate proof lexed, and for a compressed object its object-stream container. The entry type
+    and offset are part of the key because a raw write can keep the print and drop the offset (P-6c-1: `update_object`
+    with the same text); a container or holder without a file offset at check time is a miss.
+- Inline (direct) dictionaries are covered by the print of the indirect object that holds them.
+- The handle's provenance (opened from a file by the user vs serialized by the session, C-6 (a)/(b)) and the
+  attestation map's refusal count: a new refusal can only make a cached admission stale; a new proof never can (on an
+  opened handle the file verdict wins, on a serialized handle nothing records).
+- The revision stamp is checked first and separately (`vector_index`, D28); the identity check runs only inside an
+  unchanged stamp.
+
+Cost (prototype, scratchpad fp.py, `xref_object(compressed=True)` + sha256): 1 state 0.02 ms, 408 states 0.9 ms,
+4,096 states 6.7 ms (objstm) / 10.0 ms (plain). The check does no lexing and no inflating; work is one print per
+dependency (pinned by a counter test, not by wall time).
+
+### 9.3 How long the one resolve may take (B)
+
+- No wall-clock budget for the capture resolve. Its work is capped as before: 4,096 states, 127-byte names, 1 MiB
+  encoded table (D2), and C-8's per-resolve object-stream budget (4 MiB inflated, 1 MiB lexed); past any cap the
+  page is over budget (EMPTY table, bytes-only, logged), as today. So its cost scales with the state count.
+- C-8's one-pass object streams are required (each container opened and inflated once, its header lexed once into a
+  number -> offset map): measured today 2,062 ms vs 235 ms for the same 4,096 states.
+- Acceptance numbers after commit 1 (dev machine, idle, recorded in section 5, not a CI test): 4,096 states in
+  object streams and plain both at most about 0.08 ms per state (about 330 ms); issue840 p1 at most its 12-15 value.
+  A counter test pins linearity: each object-stream header is lexed once per resolve and the lexer work is bounded by
+  a constant per state plus the headers.
+- The capture resolve stays on the GUI thread (owner 12-15). Worst case is one stall of about 235-330 ms per page per
+  revision on a page near the limit; the corpus maximum is 17.6 ms.
+
+### 9.4 Red-light tests added by rev 3
+
+- R10 identity (unit, commit 1): a capture then `identity_holds` is True on the untouched document; then one raw write
+  each, every one a miss: page `/Resources` inherited from a `Parent` changed at the parent; an ancestor's `/Type`
+  changed; an indirect `/LW 5 0 R` value changed at object 5; a `/BM [ 7 0 R ]` first item changed at object 7; a
+  missing reference created by `update_object`; a holder rewritten by `update_object` with the same text (print
+  equal, offset gone); a refusal recorded in the attestation map; provenance flipped. An unrelated object's raw write
+  is a hit.
+- R11 linear work (unit, commit 1): 4,096 indirect states saved with `use_objstms=1`: each container header is lexed
+  once (counter on `_RawStateNames` / the header map), the identity check prints exactly `len(deps)` objects and
+  lexes nothing.
+- R5 (commit 3) runs through the identity check: the raw write with the revision held still is refused at click
+  (eviction), at plan (STALE) and at commit (STALE, zero writes).
+
+### 9.5 Ordering after rev 3
+
+- commit 1 = resolver alpha, attestation map, one-pass object streams, the dependency record and `identity_holds`
+  (`ExtGStateCapture`), scanners, schema 4, transport (R2, R7, the C-7 digest unit test, R10, R11, attestation-map
+  unit tests at resolver level).
+- commit 2 = probe alpha with the pre-allocated resource and the bytes-only alpha gate (R1, R1c, R2 end to end, R3
+  pins, R9).
+- commit 3 = production wiring: the capture on the model cache entry, the identity check at click, plan, commit and
+  ink build, eviction, the publish rebind (R4, R5, R6, R8, R8c, the no-evict-after-delete test); the click-latency
+  gate re-measured on the final code.
