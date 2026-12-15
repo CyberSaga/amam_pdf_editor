@@ -69,6 +69,15 @@ _ABSENT = object()
 _fallbacks_logged: set[str] = set()
 
 
+class MuPdfObjectError(RuntimeError):
+    """MuPDF's error from reading an object, re-raised carrying only its message (LS-3: no SWIG reference).
+
+    Still a ``RuntimeError`` (what ``xref_object`` raises), but its own type, so a caller can tell MuPDF's message
+    from this module's own checks: ``doc_bytes.is_out_of_memory`` reads an allocation failure in it as exhaustion
+    (B7 drafts 6b Carbon design review B-1), not as a load error of the slot.
+    """
+
+
 def _log_fallback_once(using: str, reason: str) -> None:
     if using not in _fallbacks_logged:
         _fallbacks_logged.add(using)
@@ -120,8 +129,8 @@ def xref_object_exact(doc: fitz.Document, xref: int, *, compressed: bool = False
     swapped from it keeps its ``except`` clauses: ``ValueError`` for a closed
     document, ``RuntimeError`` for a non-PDF document, an xref outside
     ``1 .. xref_length() - 1`` or a slot that holds no object (MuPDF's error
-    is re-raised as ``RuntimeError`` carrying only its message: an error kept
-    past ``close()`` must not keep the file open, LS-3).  Falls back to
+    is re-raised as :class:`MuPdfObjectError`, a ``RuntimeError`` carrying only
+    its message: an error kept past ``close()`` must not keep the file open, LS-3).  Falls back to
     ``xref_object`` (one WARNING per process) when this PyMuPDF lacks the
     private printer or the printed bytes are not ASCII.
     """
@@ -134,15 +143,25 @@ def xref_object_exact(doc: fitz.Document, xref: int, *, compressed: bool = False
     api = _private(_PRINTER_API)
     if api is None:
         _log_fallback_once("PyMuPDF's xref_object", "PyMuPDF lacks " + " / ".join(_PRINTER_API))
-        return doc.xref_object(xref, compressed=compressed)
+        return _fallback_object(doc, xref, compressed)
     data, failure = _print_object(doc, xref, compressed, *api)
     if data is None:
-        raise RuntimeError(failure)
+        raise MuPdfObjectError(failure)
     try:
         return data.decode("ascii")
     except UnicodeDecodeError:
         _log_fallback_once("PyMuPDF's xref_object", f"xref {xref} printed a byte outside ASCII")
+    return _fallback_object(doc, xref, compressed)
+
+
+def _fallback_object(doc: fitz.Document, xref: int, compressed: bool) -> str:
+    """``doc.xref_object`` with MuPDF's error re-raised like the exact printer's (``MuPdfObjectError``, message only,
+    raised outside the handler: no ``__context__``), so exhaustion there is read as exhaustion too (B-1)."""
+    try:
         return doc.xref_object(xref, compressed=compressed)
+    except (RuntimeError, fitz.mupdf.FzErrorBase) as exc:
+        failure = str(exc)
+    raise MuPdfObjectError(failure)
 
 
 def _object_at(doc: fitz.Document, xref: int, key: str, as_pdf: Callable[..., Any]) -> tuple[Any, Any]:

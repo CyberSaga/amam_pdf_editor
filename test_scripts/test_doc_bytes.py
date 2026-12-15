@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model.pdf_model import PDFModel  # noqa: E402
+from utils.pdf_object_source import MuPdfObjectError  # noqa: E402
 
 TEXT = "Snapshot body text"
 
@@ -660,6 +661,9 @@ def test_edits_are_still_recorded_after_the_model_temp_dir_is_removed(tmp_path) 
         (fitz.mupdf.FzErrorSystem("cannot open file 'x.pdf': No such file or directory"), False),  # I/O, same class
         (fitz.mupdf.FzErrorFormat("no objects found"), False),
         (RuntimeError("realloc (5 bytes) failed"), False),  # not MuPDF's
+        # 6b Carbon design review B-1: MuPDF's error as xref_object_exact re-raises it (message only, LS-3)
+        (MuPdfObjectError("code=2: realloc (43046721 bytes) failed"), True),
+        (MuPdfObjectError("code=2: cannot find object in xref (5 0 R)"), False),
         (ValueError("x"), False),
     ],
 )

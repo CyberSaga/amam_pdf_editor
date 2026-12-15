@@ -50,6 +50,8 @@ from pathlib import Path
 
 import fitz
 
+from utils.pdf_object_source import MuPdfObjectError
+
 logger = logging.getLogger(__name__)
 
 # MuPDF's allocator messages ("malloc (N bytes) failed", "calloc (N x M bytes) failed", "realloc (N bytes) failed")
@@ -69,7 +71,8 @@ def is_out_of_memory(exc: BaseException) -> bool:
     if isinstance(exc, MemoryError):
         return True
     base = getattr(getattr(fitz, "mupdf", None), "FzErrorBase", None)
-    if base is None or not isinstance(exc, base):
+    # MuPdfObjectError: MuPDF's error re-raised message-only by xref_object_exact (LS-3; 6b Carbon design review B-1)
+    if not isinstance(exc, MuPdfObjectError) and (base is None or not isinstance(exc, base)):
         return False
     text = str(exc)
     return bool(_NATIVE_OOM.search(text)) or "<class 'MemoryError'>" in text

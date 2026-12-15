@@ -335,6 +335,140 @@ def test_an_allocation_failure_is_never_swallowed_as_an_unreadable_slot(monkeypa
         doc.close()
 
 
+def _fail_printing(monkeypatch, pos, xref: int, message: str) -> None:
+    """MuPDF's printer fails for ``xref`` only, with ``message`` (what ``_print_object`` returns for a MuPDF error)."""
+    real = pos._print_object
+
+    def printer(doc, number, *rest):
+        return (None, message) if number == xref else real(doc, number, *rest)
+
+    monkeypatch.setattr(pos, "_print_object", printer)
+
+
+@pytest.mark.parametrize("site", ["xref_object_exact", "digest_table", "commit_read"])
+def test_an_allocation_failure_inside_the_exact_printer_is_still_out_of_memory(monkeypatch, site):
+    """6b Carbon design review B-1: ``xref_object_exact`` re-raises MuPDF's error as a message-only exception (LS-3);
+    the failure is injected where MuPDF raises it (inside the printer), not above ``xref_object_exact``, so the
+    per-slot catches must still read it as exhaustion, never as a load error or "no object"."""
+    from model.doc_bytes import is_out_of_memory
+    from model.vector_paths import commit_state as cs
+    from utils import pdf_object_source as pos
+
+    doc = fitz.open()
+    doc.new_page()
+    stream = doc.get_new_xref()
+    doc.update_object(stream, "<<>>")
+    doc.update_stream(stream, b"q Q")
+    _fail_printing(monkeypatch, pos, stream, "code=2: realloc (43046721 bytes) failed")
+    try:
+        with pytest.raises(RuntimeError) as info:
+            if site == "xref_object_exact":
+                pos.xref_object_exact(doc, stream)
+            elif site == "digest_table":
+                cs.digest_table(doc, graph=False)
+            else:
+                commit_module._read(doc, stream)
+        assert is_out_of_memory(info.value)
+    finally:
+        monkeypatch.undo()
+        doc.close()
+
+
+def test_a_load_error_from_the_exact_printer_is_still_a_load_error(monkeypatch):
+    """B-1's other side: a MuPDF error that is not exhaustion keeps its meaning (a load error, D22)."""
+    from model.doc_bytes import is_out_of_memory
+    from model.vector_paths import commit_state as cs
+    from utils import pdf_object_source as pos
+
+    doc = fitz.open()
+    doc.new_page()
+    stream = doc.get_new_xref()
+    doc.update_object(stream, "<<>>")
+    doc.update_stream(stream, b"q Q")
+    _fail_printing(monkeypatch, pos, stream, "code=2: cannot find object in xref (5 0 R)")
+    try:
+        with pytest.raises(RuntimeError) as info:
+            pos.xref_object_exact(doc, stream)
+        assert not is_out_of_memory(info.value)
+        assert commit_module._read(doc, stream) is None
+        assert cs.digest_table(doc, graph=False).load_errors
+    finally:
+        monkeypatch.undo()
+        doc.close()
+
+
+@pytest.mark.parametrize("branch", ["no_private_printer", "non_ascii_print"])
+def test_an_allocation_failure_in_the_xref_object_fallback_is_still_out_of_memory(monkeypatch, branch):
+    """Carbon 12-14 (B-1 review, item 2): both fallbacks to ``doc.xref_object`` re-raise MuPDF's error as
+    ``MuPdfObjectError`` too, so exhaustion there is not a load error either; a non-exhaustion error stays one."""
+    from model.doc_bytes import is_out_of_memory
+    from utils import pdf_object_source as pos
+
+    doc = fitz.open()
+    doc.new_page()
+    stream = doc.get_new_xref()
+    doc.update_object(stream, "<<>>")
+    doc.update_stream(stream, b"q Q")
+    if branch == "no_private_printer":
+        monkeypatch.setattr(pos, "_private", lambda names: None)
+    else:
+        monkeypatch.setattr(pos, "_print_object", lambda *a: (b"<</A (\xff)>>", ""))
+    message = {"text": "code=2: realloc (43046721 bytes) failed"}
+
+    def failing(self, xref, compressed=False):
+        raise RuntimeError(message["text"])
+
+    monkeypatch.setattr(fitz.Document, "xref_object", failing)
+    try:
+        with pytest.raises(pos.MuPdfObjectError) as info:
+            pos.xref_object_exact(doc, stream)
+        assert is_out_of_memory(info.value)
+        assert info.value.__context__ is None and info.value.__cause__ is None  # LS-3: message only
+        message["text"] = "code=2: cannot find object in xref (5 0 R)"
+        with pytest.raises(pos.MuPdfObjectError) as info:
+            pos.xref_object_exact(doc, stream)
+        assert not is_out_of_memory(info.value)
+    finally:
+        monkeypatch.undo()
+        doc.close()
+
+
+def test_an_allocation_failure_while_verifying_the_published_digest_does_not_latch(monkeypatch):
+    """Carbon 12-14 (B-1 review, item 1): ``verify_vector_digest`` caught every exception and latched vector editing
+    off as a restore mismatch, so exhaustion during the pass (now raised by B-1) blocked the session for good.
+    Exhaustion propagates and latches nothing; any other failure still latches."""
+    from model.doc_bytes import is_out_of_memory
+    from model.pdf_model import PDFModel
+    from model.vector_paths import commit_state as cs
+
+    doc = fitz.open()
+    doc.new_page()
+
+    class Host:
+        vector_editing_blocked = None
+        vector_last_pass_ms = 0.0
+
+    host = Host()
+    host.doc = doc
+    table = cs.digest_table(doc)
+
+    def exhausted(*a, **k):
+        raise fitz.mupdf.FzErrorSystem("realloc (43046721 bytes) failed")
+
+    monkeypatch.setattr(cs, "digest_table", exhausted)
+    try:
+        with pytest.raises(Exception) as info:
+            PDFModel.verify_vector_digest(host, table)
+        assert is_out_of_memory(info.value)
+        assert host.vector_editing_blocked is None
+        monkeypatch.setattr(cs, "digest_table", lambda *a, **k: (_ for _ in ()).throw(ValueError("broken")))
+        assert PDFModel.verify_vector_digest(host, table) is False
+        assert host.vector_editing_blocked is not None
+    finally:
+        monkeypatch.undo()
+        doc.close()
+
+
 # ---- 2. no false refusal ---------------------------------------------------------------------------------------
 @pytest.mark.parametrize("fixture", ["floor_raised", "trailing_free"])
 def test_undo_and_redo_verify_with_padding_differences(tmp_path, monkeypatch, fixture):

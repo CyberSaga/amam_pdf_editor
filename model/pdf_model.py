@@ -4836,16 +4836,21 @@ class PDFModel:
 
     def verify_vector_digest(self, table: Any) -> bool:
         """A fresh whole-document pass equals ``table`` (a ``DigestTable`` or a stored ``PackedTable``); a mismatch
-        latches vector editing off.  A check of the PUBLISHED document: Undo/Redo verify their candidate before
-        publication instead (B7 drafts 6a, ``model.vector_paths.history``)."""
+        latches vector editing off.  Exhaustion during the pass (``doc_bytes.is_out_of_memory``) is re-raised and latches
+        nothing.  A check of the PUBLISHED document: Undo/Redo verify their candidate before publication instead (B7
+        drafts 6a, ``model.vector_paths.history``)."""
         from model.vector_paths import commit_state
         from model.vector_paths.commit import LATCH_RESTORE_MISMATCH
 
         if not self.doc:
             return False
+        from model.doc_bytes import is_out_of_memory
+
         try:
             now = commit_state.digest_table(self.doc)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if is_out_of_memory(exc):
+                raise  # exhaustion says nothing about the document: no latch (Carbon 12-14, B-1 review item 1)
             now = None
         if now is not None:
             self.vector_last_pass_ms = now.elapsed_ms
