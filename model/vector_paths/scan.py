@@ -334,7 +334,8 @@ class VectorIndex:
     # read and its ``extgstate.table_digest`` (C-4 (3): the table rides on the index)
     paints: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PAINT_DT))
     paint_id: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_PAINT_ID_DT))
-    extgstate: ExtGStateTable = EMPTY_EXTGSTATE
+    # a factory: Python 3.11 refuses a mappingproxy default (hashable only from 3.12); the one shared EMPTY object stays
+    extgstate: ExtGStateTable = field(default_factory=lambda: EMPTY_EXTGSTATE)
     extgstate_digest: bytes = EMPTY_DIGEST
 
 

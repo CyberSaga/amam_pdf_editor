@@ -7,12 +7,16 @@ Every document is built here (fitz, then saved or serialized), never read from t
 
 from __future__ import annotations
 
+import dataclasses
+import importlib
 import logging
 import math
+import pkgutil
 
 import fitz
 import pytest
 
+import model.vector_paths
 from model.vector_paths import extgstate as eg
 from model.vector_paths.extgstate import (
     EMPTY_EXTGSTATE,
@@ -25,6 +29,7 @@ from model.vector_paths.extgstate import (
     table_from_rows,
     table_rows,
 )
+from utils.pdf_object_source import xref_set_key_exact
 
 KEEP = None
 
@@ -427,3 +432,239 @@ def test_object_streams_are_read_once_and_the_identity_check_only_prints(monkeyp
             calls[key] = 0
         assert identity_holds(doc, capture.deps, attestations, serialized=False)
         assert calls == {"header": 0, "reader": 0, "print": len(capture.deps.objects)}
+
+
+# ----------------------------------------------------------------------------- 6c commit 1 review fixes (F1-F5, N1-N4)
+
+
+def _one_state_pdf(state: str, *, object_streams: bool = False) -> tuple[bytes, int]:
+    """A saved one-page PDF whose ``/ExtGState << /G1 n 0 R >>`` names one indirect state; returns (bytes, n)."""
+    with fitz.open() as doc:
+        page = doc.new_page()
+        xref = doc.get_new_xref()
+        doc.update_object(xref, state)
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState << /G1 {xref} 0 R >> >>")
+        return doc.tobytes(use_objstms=int(object_streams)), xref
+
+
+@pytest.mark.parametrize(
+    ("key", "before", "after", "admitted_after"),
+    [
+        ("LC", "1", "1.0", False),
+        ("LJ", "2", "2.0", False),
+        ("OPM", "1", "1.0", False),
+        ("BM", "[/Normal 1]", "[/Normal 1.0]", True),  # inside an array: the table keeps the state, the record still moves
+        ("LW", "3", "4", True),  # control: a value change the print already shows
+    ],
+)
+def test_f1_an_in_place_int_to_real_write_is_an_identity_miss(key, before, after, admitted_after):
+    source, xref = _one_state_pdf(f"<< /{key} {before} /CA 0.5 >>")
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert b"/G1" in capture.table
+        printed = doc.xref_object(xref, compressed=True)
+        xref_set_key_exact(doc, xref, key, after)  # in place: the xref entry keeps its offset
+        if key != "LW":
+            assert doc.xref_object(xref, compressed=True) == printed  # MuPDF prints the real like the integer
+        assert not identity_holds(doc, capture.deps, attestations, serialized=False)
+        fresh = capture_extgstate(doc, doc[0].xref, attestations=ExtGStateAttestations(), serialized=False)
+        assert fresh.deps.objects != capture.deps.objects
+        assert (b"/G1" in fresh.table) is admitted_after
+
+
+def test_f1_a_real_inside_a_nested_inline_dictionary_is_part_of_the_record():
+    with fitz.open() as doc:
+        page = doc.new_page()
+        holder = doc.get_new_xref()
+        doc.update_object(holder, "<< /G1 << /LW 2 /CA 0.5 >> >>")
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState {holder} 0 R >>")
+        source = doc.tobytes()
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert capture.table[b"/G1"][0] == 2.0
+        xref_set_key_exact(doc, holder, "G1/LW", "2.0")
+        assert doc.xref_object(holder, compressed=True) == "<</G1<</LW 2/CA .5>>>>"
+        assert not identity_holds(doc, capture.deps, attestations, serialized=False)
+
+
+@pytest.mark.parametrize("layout", ["inline", "indirect"])
+def test_f1_an_integral_real_still_reaches_the_draft_through_the_map(layout):
+    """The attestation key stays the print digest: MuPDF serializes /LW 2.0 as /LW 2, and the draft must hit."""
+    state = "<< /LW 2.0 /ca 1.0 /CA 1.0 >>"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        if layout == "indirect":
+            xref = doc.get_new_xref()
+            doc.update_object(xref, state)
+            state = f"{xref} 0 R"
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState << /G1 {state} >> >>")
+        source = doc.tobytes()
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        opened = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        draft = doc.tobytes(garbage=0, no_new_id=1)
+    assert opened.table[b"/G1"] == (2.0, KEEP, KEEP, KEEP, 1.0, 1.0)
+    with fitz.open(stream=draft, filetype="pdf") as doc:
+        again = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=True)
+    assert again.table == opened.table and again.digest == opened.digest
+
+
+def test_f2_every_dataclass_default_in_vector_paths_is_hashable():
+    """Python 3.11 refuses a dataclass default whose class has no __hash__ (mappingproxy gained one only in 3.12, where
+    hashing a proxy over a dict still raises): hashing each default catches on 3.12 what 3.11 refuses at import."""
+    checked = 0
+    for info in pkgutil.iter_modules(model.vector_paths.__path__):
+        module = importlib.import_module(f"{model.vector_paths.__name__}.{info.name}")
+        for obj in vars(module).values():
+            if not (isinstance(obj, type) and dataclasses.is_dataclass(obj) and obj.__module__ == module.__name__):
+                continue
+            for item in dataclasses.fields(obj):
+                if item.default is dataclasses.MISSING:
+                    continue
+                assert type(item.default).__hash__ is not None, f"{obj.__qualname__}.{item.name}"
+                hash(item.default)  # TypeError: an unhashable default such as a mappingproxy over a dict
+                checked += 1
+    assert checked
+
+
+def test_f3_an_unreadable_dependency_is_logged_and_misses(monkeypatch, caplog):
+    source, xref = _one_state_pdf("<< /LW 3 >>")
+    original = eg._fingerprint
+
+    def failing(mu, pdf, num, gen, resolved=None):
+        if num == xref:
+            raise RuntimeError("unreadable")
+        return original(mu, pdf, num, gen, resolved)
+
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        with monkeypatch.context() as patch, caplog.at_level(logging.DEBUG, logger=eg.__name__):
+            patch.setattr(eg, "_fingerprint", failing)
+            capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert any(str(xref) in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records)
+        assert not identity_holds(doc, capture.deps, attestations, serialized=False)
+        caplog.clear()
+        good = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        with monkeypatch.context() as patch, caplog.at_level(logging.DEBUG, logger=eg.__name__):
+            patch.setattr(eg, "_fingerprint", failing)
+            assert not identity_holds(doc, good.deps, attestations, serialized=False)
+        assert any(str(xref) in r.getMessage() and "RuntimeError" in r.getMessage() for r in caplog.records)
+        assert identity_holds(doc, good.deps, attestations, serialized=False)
+
+
+def test_f4_an_in_memory_same_length_container_rewrite_is_a_miss():
+    with fitz.open() as doc:
+        page = doc.new_page()
+        width = doc.get_new_xref()
+        doc.update_object(width, "4")
+        state = doc.get_new_xref()
+        doc.update_object(state, f"<< /LW {width} 0 R /ML 9 >>")
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState << /G1 {state} 0 R >> >>")
+        source = doc.tobytes(use_objstms=1)
+    for compress in (0, 1):
+        attestations = ExtGStateAttestations()
+        with fitz.open(stream=source, filetype="pdf") as doc:
+            capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+            assert capture.table[b"/G1"] == (4.0, KEEP, KEEP, 9.0, KEEP, KEEP)
+            pdf =fitz.mupdf.pdf_document_from_fz_document(doc.this)
+            container = fitz.mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, state).ofs
+            data = doc.xref_stream(container)
+            changed = data.replace(b"/ML 9", b"/LW 9")  # a key twice in the state: MuPDF would keep only one
+            assert len(changed) == len(data) and changed != data
+            doc.update_stream(container, changed, compress=compress)
+            assert not identity_holds(doc, capture.deps, attestations, serialized=False), compress
+
+
+def test_f4_object_stream_identity_holds_after_production_reads():
+    source = _indirect_states_pdf(3, object_streams=True)
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert len(capture.table) == 3
+        page = doc[0]
+        page.read_contents()
+        page.get_pixmap(matrix=fitz.Matrix(0.2, 0.2))
+        assert identity_holds(doc, capture.deps, attestations, serialized=False)
+
+
+@pytest.mark.parametrize("object_streams", [False, True], ids=["plain", "objstm"])
+def test_f5_an_empty_state_name_is_a_name_and_its_siblings_survive(object_streams):
+    source = _with_states("/ << /LW 2 >> /G1 << /LW 3 >>", object_streams=object_streams)
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        capture = capture_extgstate(doc, doc[0].xref, attestations=ExtGStateAttestations(), serialized=False)
+    assert dict(capture.table) == {b"/": (2.0,) + (KEEP,) * 5, b"/G1": (3.0,) + (KEEP,) * 5}
+    rows = table_rows(capture.table)
+    assert rows[0][0] == b"/".hex()
+    back = table_from_rows(rows)
+    assert dict(back) == dict(capture.table) and table_digest(back) == capture.digest
+    assert table_digest({b"/": (KEEP,) * 6}) != table_digest({b"/G1": (KEEP,) * 6})
+
+
+def test_n1_a_value_beyond_float_range_is_a_value_error():
+    for row in (
+        [b"/A".hex(), 10**400, None, None, None, None, None],
+        [b"/A".hex(), None, None, None, None, 10**400, None],
+        [b"/A".hex(), None, 10**400, None, None, None, None],
+        [b"/A".hex(), None, None, None, -(10**400), None, None],
+    ):
+        with pytest.raises(ValueError):
+            table_from_rows([row])
+
+
+def test_n2_the_object_stream_proof_restores_the_file_position():
+    with fitz.open() as doc:
+        page = doc.new_page()
+        holder = doc.get_new_xref()
+        doc.update_object(holder, "<< /G1 << /LW 2 >> >>")
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState {holder} 0 R >>")
+        source = doc.tobytes(use_objstms=1)
+    mu = fitz.mupdf
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        pdf = mu.pdf_document_from_fz_document(doc.this)
+        assert mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, holder).type == "o"
+        resolver = eg._Resolver(mu, pdf, attestations=None, serialized=False)
+        file = pdf.m_internal.file
+        mu.ll_fz_seek(file, 0, 0)
+        assert resolver._duplicate_names(holder, ()) == (set(), set())
+        assert mu.ll_fz_tell(file) == 0
+
+
+def test_n3_a_new_in_memory_document_records_its_proofs():
+    attestations = ExtGStateAttestations()
+    with fitz.open() as doc:
+        page = doc.new_page()
+        doc.xref_set_key(page.xref, "Resources", "<< /ExtGState << /G1 << /LW 8 /ca 0.5 >> >> >>")
+        capture = capture_extgstate(doc, page.xref, attestations=attestations, serialized=False)
+        assert capture.table[b"/G1"] == (8.0, KEEP, KEEP, KEEP, 0.5, KEEP)
+        assert len(attestations) == 1 and attestations.refusals == 0
+        draft = doc.tobytes(garbage=0, no_new_id=1)
+    with fitz.open(stream=draft, filetype="pdf") as doc:
+        again = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=True)
+    assert again.table == capture.table and again.digest == capture.digest
+
+
+def test_n3_a_new_in_memory_document_with_a_full_map_is_over_budget():
+    full = ExtGStateAttestations()
+    for k in range(MAX_ATTESTATIONS):
+        full.record(b"/N%d" % k, b"\1" * 32, refused=False)
+    with fitz.open() as doc:
+        page = doc.new_page()
+        doc.xref_set_key(page.xref, "Resources", "<< /ExtGState << /G1 << /LW 8 >> >> >>")
+        assert capture_extgstate(doc, page.xref, attestations=full, serialized=False).table == EMPTY_EXTGSTATE
+        assert resolve_extgstate(doc, page.xref)[b"/G1"][0] == 8.0  # no map: nothing to record, admitted as before
+
+
+def test_n4_a_holder_over_the_lexed_budget_on_the_first_proof_is_over_budget(caplog):
+    with fitz.open() as doc:
+        page = doc.new_page()
+        doc.xref_set_key(page.xref, "Junk", "(" + "x" * (eg.MAX_LEXED_BYTES + 4096) + ")")
+        doc.xref_set_key(page.xref, "Resources", "<< /ExtGState << /G1 << /LW 8 >> >> >>")
+        source = doc.tobytes()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        with caplog.at_level(logging.DEBUG, logger=eg.__name__):
+            assert resolve_extgstate(doc, doc[0].xref) == EMPTY_EXTGSTATE
+    messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+    assert any(level == logging.INFO and "over budget" in text and "lexed bytes" in text for level, text in messages)
+    assert not any("unreadable" in text for _, text in messages)

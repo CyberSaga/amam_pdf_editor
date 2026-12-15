@@ -140,6 +140,17 @@ def test_empty_table_gives_the_default_paint_and_nan_after_any_gs():
     assert g.extgstate_digest == table_digest(EMPTY_EXTGSTATE)
 
 
+def test_f5_an_empty_state_name_reaches_both_scanners_and_the_transport():
+    table = _resolved("/ << /ca 0.5 >> /G1 << /CA 0.25 >>")
+    assert set(table) == {b"/", b"/G1"}
+    g, f = _both([b"q / gs 0 0 5 5 re f Q /G1 gs 1 1 m 2 2 l S"], table)
+    assert _same_alphas(_alphas(g), [(0.5, 1), (1, 0.25)])
+    for index in (g, f):
+        loaded = _load(_serialized(index))
+        assert dict(loaded.extgstate) == dict(table) and loaded.extgstate_digest == table_digest(table)
+        assert loaded.paints.tobytes() == index.paints.tobytes()
+
+
 def test_a_malformed_table_is_refused_before_the_scan():
     with pytest.raises(ValueError):
         scan_page([b"0 0 5 5 re f"], PAGE, extgstate={b"/A": (None, None, None, None, 2.0, None)})

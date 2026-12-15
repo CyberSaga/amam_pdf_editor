@@ -77,7 +77,8 @@ def _float32(value: float) -> float:
 
 
 def _checked_name(name: object) -> bytes:
-    if type(name) is not bytes or not name.startswith(b"/") or not 1 <= len(name) - 1 <= MAX_NAME_BYTES:
+    """``/`` and 0 to 127 decoded bytes: the empty name ``/`` is a legal PDF name."""
+    if type(name) is not bytes or not name.startswith(b"/") or len(name) - 1 > MAX_NAME_BYTES:
         raise ValueError("an ExtGState table name is /name bytes of at most 127 decoded bytes")
     return name
 
@@ -97,7 +98,10 @@ def _checked_update(update: object) -> StateUpdate:
                 raise ValueError("an ExtGState cap or join is an integer")
             value = int(value)
         else:
-            value = float(value)
+            try:
+                value = float(value)
+            except OverflowError:
+                raise ValueError("ExtGState value beyond float range") from None
             if not math.isfinite(value):
                 raise ValueError("an ExtGState value is finite")
             value = _float32(value)
@@ -210,8 +214,9 @@ class ExtGStateAttestations:
 
 @dataclass(frozen=True)
 class ExtGStateDeps:
-    """What a capture read: per object ``(num, gen, xref entry type, entry gen, entry offset, sha256 of the tight
-    print)`` (``None`` for the digest when it could not be read), the provenance and the map's refusal count."""
+    """What a capture read: per object ``(num, gen, xref entry type, entry gen, entry offset, in-memory stream buffer,
+    reals, sha256 of the tight print)`` (``None`` for the digest when it could not be read, see :func:`_fingerprint`),
+    the provenance and the map's refusal count."""
 
     objects: tuple[tuple[Any, ...], ...]
     serialized: bool
@@ -236,15 +241,57 @@ def _print_tight(mu: Any, obj: Any) -> bytes:
     return bytes(mu.fz_buffer_extract_copy(printer(obj, 1, 0)))
 
 
+def _reals(mu: Any, obj: Any) -> tuple[tuple[int, float], ...]:
+    """(leaf position in print order, value) of every real number inside ``obj``, references not followed.
+
+    The tight print writes an integral real like the integer (``/LC 1.0`` as ``/LC 1``) while ``_valid`` admits only
+    the integer, so the print alone is not a typed encoding; the print plus these positions is.  ``ValueError`` past
+    the source depth (the record is then unreadable: a miss)."""
+    found: list[tuple[int, float]] = []
+    leaf = 0
+    stack = [(obj.m_internal, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if mu.ll_pdf_is_indirect(item):
+            leaf += 1
+        elif mu.ll_pdf_is_real(item):
+            found.append((leaf, mu.ll_pdf_to_real(item)))
+            leaf += 1
+        elif mu.ll_pdf_is_dict(item):
+            if depth == _MAX_SOURCE_DEPTH:
+                raise ValueError("ExtGState dependency nested too deep")
+            children = [mu.ll_pdf_dict_get_val(item, i) for i in range(mu.ll_pdf_dict_len(item))]
+            stack.extend((child, depth + 1) for child in reversed(children))
+        elif mu.ll_pdf_is_array(item):
+            if depth == _MAX_SOURCE_DEPTH:
+                raise ValueError("ExtGState dependency nested too deep")
+            children = [mu.ll_pdf_array_get(item, i) for i in range(mu.ll_pdf_array_len(item))]
+            stack.extend((child, depth + 1) for child in reversed(children))
+        else:
+            leaf += 1
+    return tuple(found)
+
+
+def _unreadable(num: int, gen: int) -> tuple[Any, ...]:
+    """The record of an object that could not be read: it never verifies."""
+    return (num, gen, None, None, None, None, None, None)
+
+
 def _fingerprint(mu: Any, pdf: Any, num: int, gen: int, resolved: Any = None) -> tuple[Any, ...]:
-    """One dependency record; a number outside the xref, a free entry or an unreadable object is recorded as such.
+    """One dependency record ``(num, gen, xref entry type, entry gen, entry offset, the entry holds an in-memory stream
+    buffer, :func:`_reals`, sha256 of the tight print)``; a number outside the xref or a free entry is recorded as such.
+    The print digest stays last and untyped: it is also the attestation key of an indirect state (``_state_digest``),
+    which must not tell ``/LW 2.0`` from the ``/LW 2`` a serialization writes.
     ``resolved``: the object ``num gen R`` already resolved to (the capture has it in hand), else it is resolved here."""
     if not 0 < num < mu.pdf_xref_len(pdf):
-        return (num, gen, "", 0, 0, hashlib.sha256(b"null").digest())
+        return (num, gen, "", 0, 0, False, (), hashlib.sha256(b"null").digest())
     entry = mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, num)
-    kind, entry_gen, offset = ("", 0, 0) if entry is None else (str(entry.type), int(entry.gen), int(entry.ofs))
+    if entry is None:
+        kind, entry_gen, offset, buffered = "", 0, 0, False
+    else:
+        kind, entry_gen, offset, buffered = str(entry.type), int(entry.gen), int(entry.ofs), entry.stm_buf is not None
     obj = mu.pdf_resolve_indirect(mu.pdf_new_indirect(pdf, num, gen)) if resolved is None else resolved
-    return (num, gen, kind, entry_gen, offset, hashlib.sha256(_print_tight(mu, obj)).digest())
+    return (num, gen, kind, entry_gen, offset, buffered, _reals(mu, obj), hashlib.sha256(_print_tight(mu, obj)).digest())
 
 
 def capture_extgstate(
@@ -292,12 +339,14 @@ def identity_holds(
         return True
     from fitz import mupdf
 
+    record: tuple[Any, ...] = (None,)
     try:
         pdf = mupdf.pdf_document_from_fz_document(doc.this)
         for record in deps.objects:
             if record[-1] is None or _fingerprint(mupdf, pdf, record[0], record[1]) != record:
                 return False
-    except (mupdf.FzErrorBase, RuntimeError, ValueError, AttributeError, TypeError):
+    except (mupdf.FzErrorBase, RuntimeError, ValueError, AttributeError, TypeError) as exc:
+        logger.debug("ExtGState identity check could not read object %s (a miss): %s: %s", record[0], type(exc).__name__, exc)
         return False
     return True
 
@@ -349,8 +398,9 @@ class _Resolver:
             return
         try:
             self.deps[num] = _fingerprint(self.mu, self.pdf, num, gen, resolved)
-        except (self.mu.FzErrorBase, RuntimeError, ValueError):
-            self.deps[num] = (num, gen, None, None, None, None)
+        except (self.mu.FzErrorBase, RuntimeError, ValueError) as exc:
+            logger.debug("ExtGState dependency %d %d R unreadable (its identity misses): %s: %s", num, gen, type(exc).__name__, exc)
+            self.deps[num] = _unreadable(num, gen)
 
     def _direct(self, obj: Any) -> Any:
         mu = self.mu
@@ -464,10 +514,11 @@ class _Resolver:
                 raise _OverBudget(f"no attestation for {name!r} on a serialized handle")
             return not refused
         if not file_proof:
-            return True  # a new document has only the current, in-memory dictionary
-        refused = decoded in ambiguous or decoded in repeated or (
-            mu.pdf_is_indirect(raw) and bool(self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0])
-        )
+            refused = False  # a new document has only the current, in-memory dictionary: no key can repeat
+        else:
+            refused = decoded in ambiguous or decoded in repeated or (
+                mu.pdf_is_indirect(raw) and bool(self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0])
+            )
         if self.attestations is not None and not self.attestations.record(
             name, self._state_digest(raw, state), refused=refused,
         ):
@@ -498,6 +549,11 @@ class _Resolver:
             return found
         mu, pdf = self.mu, self.pdf
         self._note(number)
+        if self.deps[number][5]:
+            # The record covers the container's dictionary and xref entry, not its bytes: a second same-length
+            # in-memory rewrite of an already buffered stream would leave it unchanged.  It never verifies.
+            logger.debug("ExtGState object stream %d is held in memory (its identity misses)", number)
+            self.deps[number] = _unreadable(number, 0)
         compressed = mu.pdf_load_object(pdf, number)
         first, count = mu.pdf_dict_gets(compressed, "First"), mu.pdf_dict_gets(compressed, "N")
         if not mu.pdf_is_int(first) or not 0 <= mu.pdf_to_int64(first) < MAX_TABLE_BYTES:
@@ -527,35 +583,38 @@ class _Resolver:
 
         The typed dictionary has already collapsed aliases such as /G1 and /G#31, and /LW 4 /LW 16."""
         mu, pdf = self.mu, self.pdf
-        self._note(holder)
         file = pdf.m_internal.file
-        entry = mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, holder)
-        if entry is None or entry.type not in ("n", "o") or entry.ofs <= 0:
-            # A rewritten holder in an opened PDF no longer has an xref
-            # offset proving that it was free of duplicates.
-            raise _OverBudget("a holder without a file offset")
-        room = self._lex_room()
-        if room <= 0:
-            raise _OverBudget("lexed bytes")
-        if entry.type == "n":
-            position = mu.ll_fz_tell(file)
-            try:
+        position = mu.ll_fz_tell(file)  # the file is shared with every other reader of the handle
+        try:
+            self._note(holder)  # may load an object stream through the same file
+            entry = mu.ll_pdf_get_xref_entry_no_change(pdf.m_internal, holder)
+            if entry is None or entry.type not in ("n", "o") or entry.ofs <= 0:
+                # A rewritten holder in an opened PDF no longer has an xref
+                # offset proving that it was free of duplicates.
+                raise _OverBudget("a holder without a file offset")
+            room = self._lex_room()
+            if room <= 0:
+                raise _OverBudget("lexed bytes")
+            if entry.type == "n":
                 with _source_window(mu, file, entry.ofs, room) as stream:
-                    return self._lex_names(stream, path, holder=(holder, entry.gen))
-            finally:
-                mu.ll_fz_seek(file, position, 0)
-        container = self._container(entry.ofs)
-        ordinal = entry.gen
-        if not 0 <= ordinal < len(container.pairs) or container.pairs[ordinal][0] != holder:
-            raise ValueError("bad ExtGState object stream offset")
-        target = container.first + container.pairs[ordinal][1]
-        if not container.first <= target < container.size:
-            raise ValueError("bad ExtGState object stream offset")
-        source = mu.fz_open_buffer(container.buffer)
-        with _source_window(mu, source.m_internal, target, self._lex_room()) as stream:
-            return self._lex_names(stream, path, holder=None)
+                    return self._lex_names(stream, path, holder=(holder, entry.gen), window=room)
+            container = self._container(entry.ofs)  # loads and inflates through the same file
+            ordinal = entry.gen
+            if not 0 <= ordinal < len(container.pairs) or container.pairs[ordinal][0] != holder:
+                raise ValueError("bad ExtGState object stream offset")
+            target = container.first + container.pairs[ordinal][1]
+            if not container.first <= target < container.size:
+                raise ValueError("bad ExtGState object stream offset")
+            source = mu.fz_open_buffer(container.buffer)
+            room = self._lex_room()
+            with _source_window(mu, source.m_internal, target, room) as stream:
+                return self._lex_names(stream, path, holder=None, window=room)
+        finally:
+            mu.ll_fz_seek(file, position, 0)
 
-    def _lex_names(self, stream: Any, path: tuple[str, ...], *, holder: tuple[int, int] | None) -> tuple[set[str], set[str]]:
+    def _lex_names(
+        self, stream: Any, path: tuple[str, ...], *, holder: tuple[int, int] | None, window: int,
+    ) -> tuple[set[str], set[str]]:
         mu = self.mu
         try:
             reader = _RawStateNames(mu, stream)
@@ -565,7 +624,10 @@ class _Resolver:
                 reader.expect(mu.PDF_TOK_OBJ)
             names = reader.names(path)
         except ValueError:
-            self._charge_lexed(mu.ll_fz_tell(stream))  # a window cut by the budget reads as over budget
+            used = mu.ll_fz_tell(stream)
+            self._charge_lexed(used)
+            if used >= window:  # the source ran on past the window the budget allowed: over budget, not unreadable
+                raise _OverBudget("lexed bytes") from None
             raise
         self._charge_lexed(mu.ll_fz_tell(stream))
         return names, reader.repeated
