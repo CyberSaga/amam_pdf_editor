@@ -1,9 +1,12 @@
-# B7 drafts step 6b: storage ladder (design draft, revision 2)
+# B7 drafts step 6b: storage ladder (design draft, revision 3)
 
 Status: DRAFT by Claude. Rev 1 written 12-09 night; Carbon design review the same night (7 findings, 5 must-fix,
-all checked against the code, see 7). This is rev 2 after that review. Nothing of the ladder is implemented (probe
-P-1 and the 6a MEMORY mapping fix it found landed, D35). Owner items are marked U/R/S and go through the queue
-(`scripts/owner_ask.py`) only when the slice reaches them; none is asked by this draft.
+all checked against the code, see 7). Rev 2 after that review; Carbon re-reviewed rev 2 on 12-13 (all 7 PARTIAL,
+12 new findings B-1..B-12, checked against the code, see 8). This is rev 3; per D21 (one fix round) it is not sent
+to Carbon again: the slice review at the end of the lane covers the implementation. Nothing of the ladder is
+implemented (probe P-1 and the 6a MEMORY mapping fix it found landed, D35; B-1, a hole in that fix, is fixed in
+6a code, 0.1). Owner items are marked U/R/S and go through the queue (`scripts/owner_ask.py`) only when the slice
+reaches them; none is asked by this draft.
 
 ## 0. What is already decided
 
@@ -22,6 +25,12 @@ P-1 and the 6a MEMORY mapping fix it found landed, D35). Owner items are marked 
   `MemoryError`; `doc_bytes.is_out_of_memory(exc)` is the one classifier. Under a 400 MiB cap a Python-object-heavy
   call (`page.get_drawings()` on hvac-dwg) ended the process (exit 5, no exception): the ladder helps only where the
   failure is raised.
+- 0.1 B-1 (12-13, fixed in 6a code, uncommitted): `xref_object_exact` re-raised MuPDF's error as a plain
+  `RuntimeError` (message only, LS-3), which `is_out_of_memory` never accepted, so an allocation failure while
+  printing an object read as a load error (`digest_table`) or "no object" (`commit._read`): every D36 per-slot
+  re-raise was dead for that path (D36's tests injected `FzErrorSystem` above `xref_object_exact`). Now it raises
+  `MuPdfObjectError(RuntimeError)` and the classifier reads its message; red-light tests inject at `_print_object`.
+  The ladder's restart depends on this: without it no allocation failure inside the digest passes reached a rung.
 
 ## 1. Scope
 
@@ -46,7 +55,15 @@ Every site that treats a boundary as `bytes` is listed and moved to the type's A
 `_dedup_top_snapshot_pair` (equality = `(size, hash)` plus `_snapshot_metadata` equality, D26; a RAM side hashes
 lazily, cached; its debug line uses `size`, not `len()`), `_stamp_live_epoch` (sets the epoch on the revision, never
 `bytes(...)`), `_unique_byte_total`, `VectorCommitResult.before_bytes` (becomes the revision), and any test helper
-that reads `cmd._before_bytes` as bytes. A grep pin lists the readers so a new one fails a test.
+that reads `cmd._before_bytes` as bytes. Rev 3 adds the readers rev 2 missed (B-11, checked): `history.py:98`
+(`snapshot = cmd._before_bytes if undo else cmd._after_bytes`, the candidate seam); `SnapshotCommand._byte_size`,
+`execute`, `undo` (edit_commands.py ~1334-1350: `VectorDeleteCommand` subclasses `SnapshotCommand`, so these run
+for vector commands too; a FILE revision must never reach `_restore_doc_from_snapshot`, whose `fitz.open("pdf",
+...)` wants bytes: the vector command's legacy `execute`/`undo` already raise, the size goes through the revision);
+`test_vector_delete_model.py:104` and `:201-204` (bytes assumed); the `bytes` annotations in edit_commands.py,
+commit.py (`VectorCommitResult`) and history.py (`candidate_from`) widen to the revision type so mypy passes in
+step (i). A grep pin lists the readers of `_before_bytes`, `_after_bytes` AND `.before_bytes`, so a new one fails a
+test.
 
 ### 2.2 File lifetime: reachability, one sweep (Carbon 1, 3)
 
@@ -61,6 +78,17 @@ No refcounts and no deletion inside eviction. Eviction and dedup also run on SCR
   (whose manager is then unreachable). One chokepoint, called from those sites; a guard test lists the callers;
 - a file written for an attempt that is then refused is unreachable, so the next sweep removes it; the attempt's own
   `finally` also queues what it wrote (no wait for the next publication).
+- Rev 3 (B-8, checked): reachability also counts the session-less `_legacy_command_manager` (a model with no
+  session keeps its live stacks there; rev 2 would have swept them). In `close_session` the sweep runs AFTER
+  `self._sessions_by_id.pop(session_id, None)` (pdf_model.py ~899; today `_sweep_retired_live_copies` runs just
+  before it), else the closing tab's files stay reachable. `PDFModel.close()` and the `command_manager` setter
+  sweep too. The hook into `CommandManager` is an instance attribute set only on real managers (`on_mutated`,
+  class default `None`), so the scratch `CommandManager()` of `prepare_record` / `prepare_step` never sweeps. The
+  sweep matches `hist_*` and `live_*` with `.part` as well as `.pdf` (a failed write or hash leaves a `.part`).
+- A refused attempt clears its own locals that hold MuPDF objects (`page`, tables, the draft) before closing the
+  draft, and the OUTERMOST entry (`commit_delete`, `step_verified_history`) runs `_sweep_retired_live_copies(
+  collect=True)` after the attempt's frame has returned, so no traceback or `fitz.Page` keeps a Windows handle on
+  the file being deleted.
 
 ### 2.3 Rung choice
 
@@ -70,7 +98,20 @@ discarded (draft closed, buffers dropped) and restarted on FILE from the publish
 (Astra 11-28: restart from the parent). The same rule for Undo/Redo: restart the step on FILE.
 No pre-flight estimate (owner dropped it). Sticky rule (rev 1 used `content_revision`, which only grows, Carbon 5b):
 after a RAM failure the session goes straight to FILE until it is closed (I, reversible; measured in acceptance
-whether it is worth keeping).
+whether it is worth keeping). Rev 3 (B-7): the latch is set only when the FILE rung is permitted for the session (not
+tainted, source not encrypted, private temp dir in use, 2.4); a session where FILE is refused keeps trying RAM
+(else one transient failure refuses every later step). A storage failure on a latched FILE attempt clears the latch.
+
+Rev 3, how a restart runs (B-5, checked against `_run` and `_verify_and_publish`): both bodies become
+`_attempt(baseline, rung)`. The baseline (session id, published handle, handle generation, content revision, history
+revision) is captured ONCE before the RAM attempt; before the FILE attempt starts it is compared with the model
+and a difference refuses STALE (`VECTOR_SELECTION_STALE` / `VECTOR_HISTORY_STALE`): `on_yield` pumps events during
+the RAM attempt, and re-sampling `model.doc` would publish over a change made meanwhile. The FILE attempt starts
+after the `except` clause has ended (the RAM attempt returns a marker), so the exception's traceback does not keep
+the RAM attempt's buffers alive. At most one restart. Undo/Redo restart on ANY allocation failure of the step
+(`candidate_from`, `digest_table`, the exactness and book passes), not only in `candidate_from` (rev 2 said only
+that; `history.py:121` is where a 334k-xref step spends its memory). An allocation failure ON the FILE rung ends the
+attempt: `VECTOR_MEMORY` (delete) / `VECTOR_HISTORY_MEMORY` (history); there is no third rung.
 
 ### 2.4 Encrypted content never spills (Carbon 4)
 
@@ -81,6 +122,21 @@ file), never cleared for the session's lifetime. The FILE rung's first statement
 tainted or the source is encrypted: the outcome is the MEMORY refusal (RAM failed, disk not allowed), not a spill.
 `private_temp_file` is the only path writer; `_initialize_temp_dir`'s fallback to `cwd/pdf_temp` (inherited ACLs)
 disables the FILE rung (refuse, MEMORY) instead of spilling there.
+Rev 3 (B-3, checked): "needed a password" is the wrong signal. An owner-password-only PDF opens with `needs_pass`
+and `is_encrypted` both False (pdf_model.py ~1811), so the taint is set from `source_is_encrypted(foreign)` (the
+trailer's encryption string in `metadata`, the signal `_doc_is_encrypted` already uses) on every grafted foreign
+handle. It is set by the MUTATING callers only (`insert_pages_from_file`, `merge_ordered_sources_into_current`,
+opening an encrypted file): `compose_merged_document_with_origins` also serves the read-only
+`save_ordered_sources_as_new`, so it reports "a source was encrypted" to its caller and never taints by itself
+(reader purity, test_live_handle_isolation). A cross-window tab transfer copies session state field by field
+(`SessionTransferPayload`, controller/session_transfer.py ~73); the taint is one more field there, restored by
+`import_session_transfer`.
+Refusal codes (B-4, checked: `ObjectOpRefusal` has `VECTOR_HISTORY_MEMORY` but nothing for a delete, and today a
+delete's allocation failure ends in `commit_delete`'s `except Exception` = `OPERATION_FAILED` with the selection
+cleared): 6b adds `VECTOR_MEMORY` (delete: RAM failed and FILE refused or failed); it KEEPS the selection like
+`VECTOR_DISK_FULL` (retry = press Del again). An encrypted SOURCE never reaches a rung: `_run` refuses it first
+with `VECTOR_PAGE_UNSUPPORTED` (commit.py ~354, pinned); MEMORY is only for a plain source in a tainted session or
+with the fallback temp dir.
 Pre-existing, NOT 6b's to fix but logged in TODOS (Carbon 4 found it, checked 12-09): an ordinary session's snapshot
 goes through the model temp dir (`serialize_doc` default sink), so grafted encrypted pages already reach disk briefly
 today; the taint becomes the chokepoint the fix uses (`in_memory=True` when tainted).
@@ -88,10 +144,19 @@ today; the taint becomes the chokepoint the fix uses (`in_memory=True` when tain
 ### 2.5 Delete on the FILE rung
 
 1. Before-image: `doc_bytes.save_private(source, path, garbage=0, no_new_id=1, encryption=KEEP)`, a new function in
-   doc_bytes (the D15 serializer chokepoint, added to `SERIALIZER_ROOTS`; never `source.save` in commit.py, Carbon 6).
-2. `_with_trailer` on a file: it replaces only the bytes between `trailer` and `startxref` (commit.py ~220-241), so
-   the FILE form patches the file's tail (read the tail, rewrite it) and checks by reopening BY PATH. Both rungs then
-   hold byte-identical boundaries (test 1 compares the hashes; Carbon 5d).
+   doc_bytes (the D15 serializer chokepoint; never `source.save` in commit.py, Carbon 6). Rev 3 (B-10, checked):
+   `SERIALIZER_ROOTS` / `DECRYPT_ROOTS` (test_live_handle_isolation.py ~623, ~638) are the PATHS the guard scans and
+   neither holds `model/vector_paths`; 6b adds `model/vector_paths` to both, `save_private` to `SERIALIZERS` and to
+   `DECRYPT_DOC_ARG` (argument 0), and a non-vacuity check that commit.py's serializer calls are visited.
+2. `_with_trailer` on a file: it replaces only the bytes between `trailer` and `startxref` (commit.py ~228-257), so
+   the FILE form patches the file's tail and checks by reopening BY PATH. Both rungs then hold byte-identical
+   boundaries (test 1 compares the hashes; Carbon 5d). Rev 3 (B-9): the tail is located as in RAM (`startxref`'s
+   offset, then `trailer` after it: on the 334k-xref file the classic table is ~6.7 MB, so the search reads from
+   `xref_at`, not a fixed window); the original bytes from `trailer_at` to EOF are kept in memory (a few KB), the
+   replacement plus `[tail_at:]` written and the file TRUNCATED (a shorter trailer must not leave bytes after
+   `%%EOF`); the reopen check names the type (`fitz.open(path, filetype="pdf")`, the name ends `.part`); a check that
+   does not read back restores the kept bytes and truncates, as RAM returns `data` unchanged; only then hash and
+   rename.
 3. The draft opens from a private COPY (`live_<uuid>.pdf`), never from the history file: the published handle reads
    its own file, retired by the existing `_retire_replaced_handle` when replaced; history files are never held open
    by a published handle. One extra file copy on the disk rung only.
@@ -116,6 +181,20 @@ command's RAM chunks plus the older commands' would exceed the budget, the new c
 FILE first (private, unreachable until published), then dedup, then trim. Older commands are evicted only if the
 total still exceeds the budget after that. A FILE boundary that equals the neighbour RAM boundary dedups by hash
 (2.1). If the spill cannot be written (disk full, tainted), the command stays in RAM and today's rule applies.
+
+Rev 3 (B-2, B-6, checked):
+- Redo never changes a shared command. `prepare_step` copies the stack LISTS only (edit_commands.py ~1686-1687;
+  its docstring: "nothing here may change an existing command"); writing the popped command's boundaries to FILE
+  in place would change the live `_redo_stack[-1]`, and a refused step's `finally` would then delete the files
+  that live command points to. A spilled redo puts a CLONE of the command (same digests and metadata, FILE
+  revisions) on the draft's undo stack; the live command stays as it is until `install_prepared` swaps the lists.
+  `prepare_record` spills only the NEW command, which no live stack holds yet.
+- Order: dedup first, then the budget decision, then trim. Dedup against `prev._after_bytes` runs on the RAM form;
+  the budget test counts the deduped total (`_unique_byte_total`), so an equal shared boundary is not counted
+  twice (rev 2's order spilled when the deduped total fit). If the deduped total still exceeds the budget, the new
+  command's boundaries go to FILE, its before-image included (un-aliased: `prev` may then be evicted, and an alias
+  would keep `prev`'s RAM alive through it); a FILE boundary dedups with a FILE neighbour by hash. Dedup never
+  re-points a FILE boundary back to a RAM one (rev 2's order would have undone the spill).
 
 ### 2.8 Disk full / I/O failure
 
@@ -173,6 +252,30 @@ Model (no Qt):
 11. Readers pin: every reader of `_before_bytes` / `_after_bytes` is in the listed set (2.1).
 12. FILE-rung nth-call fault matrix over the new seams (like test_vector_commit_fault_matrix).
 
+Rev 3 changes and additions (section 8):
+- Test 3 split (B-4): delete on an encrypted SOURCE -> `VECTOR_PAGE_UNSUPPORTED` before any rung (today's pin);
+  delete in a tainted session or with the fallback temp dir -> `VECTOR_MEMORY`, selection kept; Undo/Redo there ->
+  `VECTOR_HISTORY_MEMORY`. Taint cases: an owner-password-only source (no user password) grafted by insert and by
+  merge; a tainted tab moved to another window keeps the taint; `save_ordered_sources_as_new` taints nothing.
+- Test 11 also lists `.before_bytes` readers (B-11).
+13. B-1 (written, green 12-13): an allocation failure injected in `_print_object` is out-of-memory at
+    `xref_object_exact`, `digest_table` and `commit._read`; a non-allocation MuPDF error stays a load error.
+14. B-2: a redo that spills, refused at admission: the live `_redo_stack[-1]` is the same object with the same
+    RAM boundaries, no live file is deleted, and the redo works afterwards.
+15. B-5: a state change during the RAM attempt's `on_yield`, then an allocation failure -> STALE, no FILE attempt,
+    nothing published; an allocation failure in `digest_table` during Undo restarts on FILE; an allocation failure
+    on the FILE rung -> MEMORY, no third attempt.
+16. B-6: dedup then budget: two boundaries whose deduped total fits do not spill; a spilled command's before-image
+    is not aliased to a RAM neighbour.
+17. B-7: a tainted session after a RAM failure still tries RAM next time.
+18. B-8: a session-less model's history files survive a publication; `close_session` removes the closing tab's
+    files; a `.part` left by a failed hash is swept.
+19. B-9: FILE tail patch with a shorter trailer (no bytes after `%%EOF`, hash equals RAM's) and with a check that
+    does not read back (file equals the writer's bytes).
+20. B-10: the D15 guard visits `model/vector_paths` serializer calls (non-vacuity).
+Controller (Qt, B-12): `VECTOR_DISK_FULL` and `VECTOR_MEMORY` keep the selection drawn (`pdf_controller.py`
+~5525); `VECTOR_HISTORY_DISK` uses the undo/redo wording swap (`object_op_refusals.py` ~49).
+
 Acceptance (CAD qualification, measured, Windows):
 - hvac-dwg and the 334k-xref sample, each rung: delete + undo + redo time, peak RAM, temp-disk use, longest unpumped
   call (heartbeat row); two save/reopen cycles after delete-undo-redo, digests equal; sparse xref and ObjStm samples.
@@ -182,10 +285,13 @@ Acceptance (CAD qualification, measured, Windows):
 
 ## 5. Ordering
 
-Step order inside 6b: (i) `StoredRevision` + reader migration with RAM only (no behaviour change, suite green);
-(ii) sweep + taint; (iii) FILE rung for history (Undo/Redo); (iv) FILE rung for delete + restart; (v) spill before
-eviction; (vi) disk-full refusals (needs U-6b-1 sentences before the flag, drafts meanwhile). The flag stays OFF
-until 6a's acceptance run, 6b, 6c and the Carbon slice review (D21).
+Step order inside 6b (rev 3, B-12: the rungs need the writer and the classifier first): (i) `StoredRevision` +
+reader migration with RAM only (no behaviour change, suite green, mypy clean); (ii) `doc_bytes.save_private`,
+`is_storage_failure` (`f?seek` in its pattern), the refusal codes `VECTOR_MEMORY` / `VECTOR_DISK_FULL` /
+`VECTOR_HISTORY_DISK` with draft sentences, the D15 guard roots; (iii) sweep + taint; (iv) FILE rung for history
+(Undo/Redo) + restart; (v) FILE rung for delete + restart; (vi) spill before eviction; (vii) controller tests and
+the final sentences (U-6b-1 before the flag). The flag stays OFF until 6a's acceptance run, 6b, 6c and the Carbon
+slice review (D21).
 
 ## 6. Open points
 
@@ -207,3 +313,23 @@ until 6a's acceptance run, 6b, 6c and the Carbon slice review (D21).
 | 5 must | `after` serialize not routed; `content_revision` never shrinks; disk full is `FzErrorBase`; `_with_trailer` breaks hash equality | a, b, d true; c plausible, probe P-2 | 2.3, 2.5.2, 2.8 |
 | 6 should | disk-full clears the selection; `source.save` bypasses D15; redo wording | true (`_Refused` clears, commit.py ~510) | 2.8, 2.5.1 |
 | 7 should | missing tests | accepted | 4 |
+
+## 8. Carbon review of rev 2 (12-13) and what changed
+
+Carbon (agy plan mode, read-only) judged rev-1 findings 1-7 all PARTIAL; what remained is in its new findings
+below. Each was checked against the code before rev 3; Carbon's severities are replaced by these.
+
+| # | Carbon | Checked against the code | Verdict | Rev 3 |
+|---|---|---|---|---|
+| B-1 | `xref_object_exact` turns MuPDF's OOM into `RuntimeError`; `is_out_of_memory` misses it | true (pdf_object_source.py ~112, ~140; doc_bytes.py ~71); red test reproduced it (`digest_table` logged a load error, `_read` returned None) | must, 6a code | 0.1, fixed, test 13 |
+| B-2 | redo spill mutates a shared command; refused step deletes live files | true (edit_commands.py ~1686-1703) | must | 2.7 clone, test 14 |
+| B-3 | taint misses owner-only encryption, tab transfer, shared compose function | owner-only true (pdf_model.py ~1811); transfer copies fields explicitly (session_transfer.py ~73), so a new field is needed; compose function shared, true | must | 2.4, test 3 |
+| B-4 | no delete MEMORY code; test 3 contradicts the pre-rung encrypted refusal | true (object_op_refusal.py ~55-58; commit.py ~307-311, ~354) | must | 2.4 `VECTOR_MEMORY`, test 3 split |
+| B-5 | restart only in `candidate_from`; baseline re-sampled; traceback pins RAM | true by reading (history.py ~121-131; commit.py ~369-381) | should (baseline = the key point) | 2.3, test 15 |
+| B-6 | dedup after spill re-points FILE to RAM; pre-dedup budget over-spills | true (edit_commands.py ~1870-1873) | should | 2.7 order, test 16 |
+| B-7 | sticky latch on a tainted session refuses every later step | true by reading 2.3 + 2.4 | should | 2.3, test 17 |
+| B-8 | close_session order, legacy manager, Windows handles, `.part` | order true (pdf_model.py ~898-899); others by reading | should | 2.2, test 18 |
+| B-9 | file tail patch: truncate, restore, `.part` type, tail window | truncate/restore true by reading commit.py ~228-257; `.part` open failure NOT verified (named type anyway) | should | 2.5.2, test 19 |
+| B-10 | `SERIALIZER_ROOTS` is a path list without `model/vector_paths` | true (test_live_handle_isolation.py ~623, ~638) | should | 2.5.1, test 20 |
+| B-11 | reader list incomplete; annotations | true (history.py ~98; `VectorDeleteCommand(SnapshotCommand)`) | should | 2.1, test 11 |
+| B-12 | step order needs writer + classifier first; no controller tests | true by reading 5 | should | 5, controller tests |
