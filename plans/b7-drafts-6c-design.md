@@ -451,3 +451,35 @@ dependency (pinned by a counter test, not by wall time).
 - commit 3 = production wiring: the capture on the model cache entry, the identity check at click, plan, commit and
   ink build, eviction, the publish rebind (R4, R5, R6, R8, R8c, the no-evict-after-delete test); the click-latency
   gate re-measured on the final code.
+
+### 9.6 After the commit 1 review (12-16): R1, and the live handle that serializes itself
+
+Found by the re-review of f3110b7b and a probe on the acceptance files; fixed in the commit after f3110b7b.
+
+- **R1.** A capture whose object-stream container already held its bytes in memory (`stm_buf`) built a full table but
+  its record was marked unreadable, so it never verified, even on the untouched handle. Now such a container is "no file
+  proof" (`_NoFileProof`): the bytes in memory prove nothing about the holder, the record keeps the buffered flag and
+  verifies on the untouched handle, and the state is decided by the attestation map (a miss: the page is bytes-only).
+  A test now captures then runs `identity_holds` on the untouched handle for every layout (inline or indirect state,
+  plain or object streams).
+- **Live-handle serialization (found 12-16, pre-existing in the model).** `serialize_in_memory`, `open_isolated_copy` and
+  `serialize_doc` run on the LIVE handle (`model/doc_bytes.py:244`; callers: the commit D15 draft,
+  `cached_isolated_copy`, the text-commit snapshots, Save, the optimizer). Serializing rewrites the source's xref:
+  object-stream entries go from `o` (container, ordinal) to `n` with the container number as offset. Measured on
+  `before.pdf` (`[/GS0]` to `[]`), `hvac-dwg.pdf` (`[/GS7, /GS8]` to `[]`) and `cad_vector/before.pdf`: after one
+  snapshot a fresh capture read the holder at that bogus offset ("expected integer"), the page went bytes-only and the
+  known pens would have dropped from 95.6 % to 0 %. Fix: a holder the file cannot prove (offset gone, container in
+  memory, bytes that do not parse) is no longer a reason to give up the page; the attestation map decides each state
+  there, by name and print digest, recorded while the entries were still the file's. The identity check misses once
+  after a serialization (the entries changed), the recapture reads the same table (same `table_digest`), and a second
+  serialization changes nothing. An edit the map never saw is a miss and the page is bytes-only. The three files above
+  keep their tables after a snapshot (probe in the session scratchpad), and `commit_state.slot_kind` (D16) only tests
+  for a listed entry (`n` or `o`), so it is unaffected.
+- **Commit 3 must.** (a) Capture a page (which records its verdicts in the map) before the live handle is first
+  serialized, or accept that a page first read after a snapshot is bytes-only: it cannot be proved any more. Capturing
+  when the page index is built is the cheap place; recording the original object-stream locations at open would remove
+  the limit and is the next step if the corpus shows it matters. (b) Count a never-verifying capture as bytes-only with
+  one rescan per revision, never per click. (c) Add the PITFALLS entry's rule to the commit review list.
+- **Numbers (dev machine, noisy fast/slow states, an idle rerun is owed):** issue840 page 1 capture 23.7 ms (9.3 limit
+  17.6 ms), identity check 3.5 ms; 4,096 states capture about 210 ms (51-53 us per state, inside the 0.08 ms), identity
+  check 32 ms, up to 54 ms in the slow state; the 9.2 prototype figure of 6.7 ms was 5 to 8 times low. Rulings: D40.

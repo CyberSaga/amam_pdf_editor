@@ -668,3 +668,111 @@ def test_n4_a_holder_over_the_lexed_budget_on_the_first_proof_is_over_budget(cap
     messages = [(r.levelno, r.getMessage()) for r in caplog.records]
     assert any(level == logging.INFO and "over budget" in text and "lexed bytes" in text for level, text in messages)
     assert not any("unreadable" in text for _, text in messages)
+
+# ----------------------------------------------------------------------------- R1 and the live-handle serialization
+
+
+def _objstm_states_source(count: int = 2) -> tuple[bytes, list[int]]:
+    """A one-page PDF in object streams: ``count`` indirect states, one of them naming an indirect width."""
+    with fitz.open() as doc:
+        page = doc.new_page()
+        width = doc.get_new_xref()
+        doc.update_object(width, "4")
+        states = []
+        for k in range(count):
+            xref = doc.get_new_xref()
+            doc.update_object(xref, f"<< /LW {width} 0 R /ML {9 + k} >>" if k == 0 else f"<< /LW {k + 1} /ca 0.5 >>")
+            states.append(xref)
+        names = " ".join(f"/G{k} {xref} 0 R" for k, xref in enumerate(states))
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState << {names} >> >>")
+        return doc.tobytes(use_objstms=1), states
+
+
+def _container_of(doc, number):
+    pdf = fitz.mupdf.pdf_document_from_fz_document(doc.this)
+    return fitz.mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, number).ofs
+
+
+@pytest.mark.parametrize("layout", ["inline", "indirect"])
+@pytest.mark.parametrize("object_streams", [False, True], ids=["plain", "objstm"])
+def test_r1_a_capture_verifies_on_the_untouched_handle_for_every_layout(layout, object_streams):
+    with fitz.open() as doc:
+        page = doc.new_page()
+        state = "<< /LW 3 /ca 0.5 >>"
+        if layout == "indirect":
+            xref = doc.get_new_xref()
+            doc.update_object(xref, state)
+            state = f"{xref} 0 R"
+        doc.xref_set_key(page.xref, "Resources", f"<< /ExtGState << /G1 {state} >> >>")
+        source = doc.tobytes(use_objstms=int(object_streams))
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert capture.table[b"/G1"] == (3.0, KEEP, KEEP, KEEP, 0.5, KEEP)
+        assert identity_holds(doc, capture.deps, attestations, serialized=False)
+
+
+def test_r1_an_object_stream_held_in_memory_at_capture_is_bytes_only_and_still_verifies(caplog):
+    source, states = _objstm_states_source()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        container = _container_of(doc, states[0])
+        doc.update_stream(container, doc.xref_stream(container), compress=0)  # the same bytes, now held in memory
+        attestations = ExtGStateAttestations()
+        with caplog.at_level(logging.DEBUG, logger=eg.logger.name):
+            capture = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert capture.table is EMPTY_EXTGSTATE  # the bytes prove nothing and the map has no verdict yet
+        assert "held in memory" in caplog.text
+        assert identity_holds(doc, capture.deps, attestations, serialized=False)
+
+
+def test_r1_a_container_buffered_after_the_proof_keeps_the_table_through_the_map():
+    source, states = _objstm_states_source()
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        first = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert len(first.table) == 2
+        container = _container_of(doc, states[0])
+        doc.update_stream(container, doc.xref_stream(container), compress=0)
+        assert not identity_holds(doc, first.deps, attestations, serialized=False)
+        second = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert second.digest == first.digest and len(second.table) == 2
+        assert identity_holds(doc, second.deps, attestations, serialized=False)
+
+
+@pytest.mark.parametrize("compress", [0, 1])
+def test_serialization_of_the_live_handle_keeps_the_table_through_the_map(tmp_path, compress):
+    """``serialize_in_memory`` runs on the open document and rewrites its object-stream entries (``o`` to ``n`` with the
+    container number as offset): the identity misses once, the recapture reads the same table from the map."""
+    from model.doc_bytes import serialize_in_memory
+
+    source, states = _objstm_states_source()
+    path = tmp_path / "objstm.pdf"
+    path.write_bytes(source)
+    attestations = ExtGStateAttestations()
+    with fitz.open(str(path)) as doc:
+        before = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert len(before.table) == 2
+        serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+        pdf = fitz.mupdf.pdf_document_from_fz_document(doc.this)
+        assert fitz.mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, states[0]).type == "n"  # the flip
+        assert not identity_holds(doc, before.deps, attestations, serialized=False)
+        after = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert after.digest == before.digest and dict(after.table) == dict(before.table)
+        assert identity_holds(doc, after.deps, attestations, serialized=False)
+        serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+        assert identity_holds(doc, after.deps, attestations, serialized=False)  # a second serialization changes nothing
+        doc.update_object(states[1], "<< /LW 9 /ca 0.5 >>")  # an edit the map never saw
+        edited = capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False)
+        assert edited.table is EMPTY_EXTGSTATE
+
+
+def test_a_page_first_captured_after_the_live_handle_was_serialized_is_bytes_only(tmp_path):
+    from model.doc_bytes import serialize_in_memory
+
+    source, _ = _objstm_states_source()
+    path = tmp_path / "objstm.pdf"
+    path.write_bytes(source)
+    with fitz.open(str(path)) as doc:
+        serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+        capture = capture_extgstate(doc, doc[0].xref, attestations=ExtGStateAttestations(), serialized=False)
+        assert capture.table is EMPTY_EXTGSTATE  # nothing proved it while the entries were the file's

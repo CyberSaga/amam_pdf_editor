@@ -65,6 +65,12 @@ class _OverBudget(Exception):
     """Discard the whole snapshot and scan the page with bytes only."""
 
 
+class _NoFileProof(Exception):
+    """The file cannot prove a holder free of repeated keys (its xref entry no longer says where it was read from, its
+    object stream is held in memory, the bytes do not parse): the attestation map decides instead, or the page is over
+    budget."""
+
+
 # ----------------------------------------------------------------------------- the table, its rows and its digest
 
 
@@ -391,6 +397,7 @@ class _Resolver:
         self.inflated = 0
         self.lexed = 0
         self.containers: dict[int, _Container] = {}
+        self.attested_only = serialized
 
     def _note(self, num: int, gen: int = 0, resolved: Any = None) -> None:
         """Record one indirect object the resolve dereferenced or lexed (design 9.2)."""
@@ -466,9 +473,9 @@ class _Resolver:
             return EMPTY_EXTGSTATE
         path = () if mu.pdf_is_indirect(ref) else (*path, "ExtGState")
         file_proof = not self.serialized and self.pdf.m_internal.file is not None
-        ambiguous, repeated = (
-            self._duplicate_names(mu.pdf_obj_parent_num(states), path) if file_proof else (set(), set())
-        )
+        found = self._proof(mu.pdf_obj_parent_num(states), path) if file_proof else (set(), set())
+        self.attested_only = self.serialized or found is None  # no proof from the file: the map decides every state
+        ambiguous, repeated = found or (set(), set())
         table: dict[bytes, StateUpdate] = {}
         seen: set[bytes] = set()
         size = 2  # brackets around the encoded list
@@ -506,24 +513,43 @@ class _Resolver:
     ) -> bool:
         """The duplicate-key verdict of one admitted state (design C-6): True = proved free of duplicates."""
         mu = self.mu
-        if self.serialized:
-            if self.attestations is None:
-                raise _OverBudget("a serialized handle without an attestation map")
-            refused = self.attestations.refused(name, self._state_digest(raw, state))
-            if refused is None:
-                raise _OverBudget(f"no attestation for {name!r} on a serialized handle")
-            return not refused
+        if self.attested_only:
+            return self._attested(name, raw, state)
         if not file_proof:
             refused = False  # a new document has only the current, in-memory dictionary: no key can repeat
         else:
-            refused = decoded in ambiguous or decoded in repeated or (
-                mu.pdf_is_indirect(raw) and bool(self._duplicate_names(mu.pdf_obj_parent_num(state), ())[0])
-            )
+            refused = decoded in ambiguous or decoded in repeated
+            if not refused and mu.pdf_is_indirect(raw):
+                inner = self._proof(mu.pdf_obj_parent_num(state), ())
+                if inner is None:
+                    return self._attested(name, raw, state)
+                refused = bool(inner[0])
         if self.attestations is not None and not self.attestations.record(
             name, self._state_digest(raw, state), refused=refused,
         ):
             raise _OverBudget("the attestation map is full")
         return not refused
+
+    def _attested(self, name: bytes, raw: Any, state: Any) -> bool:
+        """The map's verdict for this name and printed state (a serialized handle, or a holder the file cannot prove)."""
+        if self.attestations is None:
+            raise _OverBudget("no file proof and no attestation map")
+        refused = self.attestations.refused(name, self._state_digest(raw, state))
+        if refused is None:
+            raise _OverBudget(f"no file proof and no attestation for {name!r}")
+        return not refused
+
+    def _proof(self, holder: int, path: tuple[str, ...]) -> tuple[set[str], set[str]] | None:
+        """:meth:`_duplicate_names`, or ``None`` when the file cannot prove this holder (budget overruns still raise).
+
+        A document serialized while open has its object-stream entries rewritten to point at the container number, so
+        the bytes at that offset are not the holder's; the same holder then falls back to the attestations recorded
+        while the entries were the file's."""
+        try:
+            return self._duplicate_names(holder, path)
+        except (_NoFileProof, ValueError) as exc:
+            logger.debug("ExtGState holder %d has no file proof (the attestation map decides): %s: %s", holder, type(exc).__name__, exc)
+            return None
 
     def _state_digest(self, raw: Any, state: Any) -> bytes:
         """sha256 of the state dictionary's tight print: an indirect state's is its dependency record's."""
@@ -550,10 +576,9 @@ class _Resolver:
         mu, pdf = self.mu, self.pdf
         self._note(number)
         if self.deps[number][5]:
-            # The record covers the container's dictionary and xref entry, not its bytes: a second same-length
-            # in-memory rewrite of an already buffered stream would leave it unchanged.  It never verifies.
-            logger.debug("ExtGState object stream %d is held in memory (its identity misses)", number)
-            self.deps[number] = _unreadable(number, 0)
+            # Its bytes are in memory, not the file's: they prove nothing about the holder.  The record keeps the
+            # buffered flag (a fresh capture takes the same way), so this verifies on the untouched handle.
+            raise _NoFileProof(f"object stream {number} is held in memory")
         compressed = mu.pdf_load_object(pdf, number)
         first, count = mu.pdf_dict_gets(compressed, "First"), mu.pdf_dict_gets(compressed, "N")
         if not mu.pdf_is_int(first) or not 0 <= mu.pdf_to_int64(first) < MAX_TABLE_BYTES:
@@ -591,7 +616,7 @@ class _Resolver:
             if entry is None or entry.type not in ("n", "o") or entry.ofs <= 0:
                 # A rewritten holder in an opened PDF no longer has an xref
                 # offset proving that it was free of duplicates.
-                raise _OverBudget("a holder without a file offset")
+                raise _NoFileProof("a holder without a file offset")
             room = self._lex_room()
             if room <= 0:
                 raise _OverBudget("lexed bytes")
