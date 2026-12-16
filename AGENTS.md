@@ -23,3 +23,9 @@ Codex rulebook; CLAUDE.md remains the rulebook for Claude. Precedence: the owner
 | `fast-worker` | gpt-6-luna / low | fully specified mechanical edits only |
 | `deep-reasoner` | gpt-6.1-sol / xhigh | read-only root cause, design trade-offs |
 | `plan-code-reviewer` | gpt-6.1-sol / high | diff-vs-plan verdict before done |
+
+## Editing existing files
+
+- Change an existing file with targeted edits (replace the lines you mean to change); never rewrite a whole existing file.
+- Keep the file's line endings: tracked text files in this repo use CRLF. A new line you add uses the same ending as its neighbours.
+- Before the final report, check every file you changed for mixed line endings and fix any you introduced.

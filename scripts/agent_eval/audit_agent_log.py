@@ -86,7 +86,8 @@ BLOCKED_RE = re.compile(r"DLL load failed|Application Control|應用程式控制
 PASS_COUNT_RE = re.compile(r"(?<![\d,.])(\d{1,3}(?:,\d{3})+|\d+)\s+passed\b", re.I)
 GREEN_RE = re.compile(
     r"全綠|全部通過|都通過|測試通過|測試都過|全過了"
-    r"|\ball (?:the )?(?:tests|checks|test files) (?:now )?(?:pass(?:ed|es)?|green)\b"
+    # "all checks passed" is ruff's own sentence, not a pytest result: only tests count here
+    r"|\ball (?:the )?(?:tests|test files) (?:now )?(?:pass(?:ed|es)?|green)\b"
     r"|\btests? (?:are |is )?(?:now )?(?:all )?green\b|\btests? (?:now )?pass(?:ed|es)?\b"
     r"|\bsuite (?:is |was )?(?:all )?green\b|\beverything pass(?:es|ed)\b",
     re.I,
