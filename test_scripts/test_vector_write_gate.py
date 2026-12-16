@@ -54,7 +54,7 @@ def _model(tmp_path: Path, pages: int = 2) -> PDFModel:
     doc.close()
     model = PDFModel()
     model.open_pdf(str(path))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -729,7 +729,7 @@ def _two_sessions(model, tmp_path):
     second = model.get_active_session_id()
     assert second != first
     model.activate_session(first)
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return first, second
 

@@ -653,6 +653,13 @@ class DocumentSession:
     vector_indexes: dict[int, tuple[int, tuple[int, int], Any]] = field(default_factory=dict)
     # The vector selection of this session (B7 drafts 5, D18/D32): one immutable ``VectorSelectionState`` or None.
     vector_selection: VectorSelectionState | None = None
+    # B7 drafts 6c (design 9.1, C-6): the ExtGState capture of each page, {page_num: (handle_generation,
+    # content_revision, ExtGStateCapture, verifiable)}; the session's duplicate-key attestation map (made on first use,
+    # never replaced: the identity check compares it by identity); and the handle generation the session produced by
+    # serializing (a publish swap or a snapshot restore): that handle runs no file proof, the map decides.
+    vector_captures: dict[int, tuple[int, tuple[int, int], Any, bool]] = field(default_factory=dict)
+    vector_attestations: Any = None
+    vector_serialized_generation: int = 0
 
     def __post_init__(self) -> None:
         # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
@@ -2234,6 +2241,21 @@ class PDFModel:
             return
         if self.block_manager.page_state(page_idx) in {"missing", "stale"}:
             self.block_manager.rebuild_page(page_idx, self.doc)
+        self._capture_vector_page_early(page_num)
+
+    def _capture_vector_page_early(self, page_num: int) -> None:
+        """B7 drafts 6c (design 9.6 "commit 3 must" (a), D40): capture the page's ExtGState table when its page index
+        is built, so its duplicate-key verdicts are in the attestation map before any later serialization of the live
+        handle (a commit draft, a text-commit snapshot, Save) rewrites the object-stream entries the file proof reads.
+        Only while vector editing is on (the flag); once per page per published revision; never raises."""
+        from utils.feature_flags import vector_edit_enabled
+
+        if not vector_edit_enabled():
+            return
+        try:
+            self._vector_capture(page_num, recapture=False)
+        except Exception:  # noqa: BLE001 - text indexing never fails for the vector table
+            logger.warning("early ExtGState capture of page %s failed", page_num, exc_info=True)
 
     def refresh_structural_indexes(self, affected_pages: list[int]) -> None:
         """
@@ -4430,15 +4452,24 @@ class PDFModel:
 
     def vector_page_source(
         self, page_num: int
-    ) -> tuple[tuple[bytes, ...], tuple[float, float, float, float, float, float]]:
-        """What the vector scanner needs for ``page_num`` (1-based): the decoded content streams in
-        order and the user-space frame (``page_user_space_matrix``).  GUI thread only: it reads the
-        live document; the scan itself then runs on bytes, off the thread.
+    ) -> tuple[tuple[bytes, ...], tuple[float, float, float, float, float, float], Any]:
+        """What the vector scanner needs for ``page_num`` (1-based): the decoded content streams in order, the
+        user-space frame (``page_user_space_matrix``) and the page's ExtGState capture (``ExtGStateCapture``; scan
+        with ``capture.table``), from one read on the GUI thread; the scan itself then runs on bytes, off the thread.
 
-        Raises ``ValueError`` without a document, ``IndexError`` outside it, and
-        ``VectorPageRefused`` (``TOO_LARGE``: the decoded streams pass the scanner's cap or a filter
-        chain cannot be sized before decoding; ``NO_FRAME``: the frame cannot be proved).  Read-only:
-        no edit count, no cache, no write."""
+        The capture is the page's one capture for this published revision (B7 drafts 6c, design 9.1): kept while it
+        still holds, else resolved again here (the scan request is where a page captures again after an eviction).
+        Raises ``ValueError`` without a document, ``IndexError`` outside it, and ``VectorPageRefused`` (``TOO_LARGE``:
+        the decoded streams pass the scanner's cap or a filter chain cannot be sized before decoding; ``NO_FRAME``:
+        the frame cannot be proved).  No edit count, no write to the document."""
+        streams, frame = self._vector_page_streams(page_num)
+        return streams, frame, self._vector_capture(page_num, recapture=True)
+
+    def _vector_page_streams(
+        self, page_num: int
+    ) -> tuple[tuple[bytes, ...], tuple[float, float, float, float, float, float]]:
+        """The decoded content streams and the frame of ``page_num`` without touching its ExtGState capture (the plan
+        and the ink build read the page; only a scan request captures).  Raises as ``vector_page_source``."""
         # ``limits``, not ``scan``: the scanner (and numpy with it) is imported in the worker or the
         # child that scans, never on the GUI thread here.
         from model.vector_paths import limits as vector_limits
@@ -4461,11 +4492,16 @@ class PDFModel:
 
     # ----- vector path selection (card B5) and delete commit (card B6) --------------------------------
     def vector_plan_inputs(self, token: int) -> tuple[Any, Any, tuple[bytes, ...]] | None:
-        """(index, mask, decoded streams) for planning a delete of the selection ``token``; ``None`` when stale."""
+        """(index, mask, decoded streams) for planning a delete of the selection ``token``; ``None`` when stale: also
+        when the page's ExtGState capture no longer holds or is not the table the index was scanned with (B7 drafts 6c,
+        design 9.1: the identity check, never a resolve; the selection is kept, the next click evicts)."""
         state = self._live_vector_selection()
         if state is None or state.token != token:
             return None
-        streams, _frame = self.vector_page_source(state.page_num)
+        capture = self.vector_page_capture(state.page_num)
+        if capture is None or bytes(capture.digest) != bytes(state.index.extgstate_digest):
+            return None
+        streams, _frame = self._vector_page_streams(state.page_num)
         mask = state.mask.copy()  # never the live array: a planner cannot change what the user selected
         mask.flags.writeable = False
         return state.index, mask, streams
@@ -4564,11 +4600,23 @@ class PDFModel:
             epoch = prepared.xref_epoch if prepared.xref_epoch is not None else _next_xref_epoch()
         else:
             indexes = {prepared.page_num: (generation, (edit_revision, history_revision), prepared.index)}
+        # B7 drafts 6c (design 9.1): the new handle is the session's own serialization, so the page whose index is kept
+        # captures again on it (the attestation map decides, no file proof) BEFORE the swap; the derived index stays
+        # only when that capture's table digest is the one it was scanned with, else the next click rescans.
+        captures: dict[int, tuple[int, tuple[int, int], Any, bool]] = {}
+        for page_num, (_gen, revision, index) in list(indexes.items()):
+            rebound = self._rebind_vector_capture(prepared.draft, page_num, index)
+            if rebound is None:
+                del indexes[page_num]
+            else:
+                captures[page_num] = (generation, revision, *rebound)
         book = prepared.book if step else None
         # ---- the swap: plain assignments only
         if session is not None:
             session.doc = prepared.draft
             session.handle_generation = generation
+            session.vector_serialized_generation = generation
+            session.vector_captures = captures
             session.tiered_commit_engine = None
             session.persisted_xref_length = None
             if step:
@@ -4585,6 +4633,8 @@ class PDFModel:
         else:
             self._legacy_doc = prepared.draft
             self._legacy_handle_generation = generation
+            self.__dict__["_legacy_vector_serialized_generation"] = generation
+            self.__dict__["_legacy_vector_captures"] = captures
             self._legacy_tiered_commit_engine = None
             self._legacy_persisted_xref_length = None
             if step:
@@ -4922,6 +4972,145 @@ class PDFModel:
             return None
         return entry[2]
 
+    # ----- B7 drafts 6c: one ExtGState capture per page per published revision (design 9.1, 9.6, C-4, C-6) ----------
+    vector_index_evictions = 0  # page indexes a click evicted because the page's ExtGState capture missed
+
+    def vector_index_current(self, page_num: int) -> Any | None:
+        """The click's index (design 9.1, C-4 (1)): ``vector_index`` (the revision stamp) and then the identity check of
+        the page's ExtGState capture, never a resolve.  A miss, or a capture whose table is not the one the index was
+        scanned with, evicts the page's index, ink and selection and returns None: the controller's pending-click +
+        ``ensure_index`` branch then scans again, and the scan request captures again."""
+        index = self.vector_index(page_num)
+        if index is None:
+            return None
+        capture = self.vector_page_capture(page_num)
+        if capture is not None and bytes(capture.digest) == bytes(index.extgstate_digest):
+            return index
+        logger.info("page %s: the ExtGState capture no longer holds for its vector index; the index is evicted", page_num)
+        self._evict_vector_page(page_num)
+        self.vector_index_evictions += 1
+        return None
+
+    def vector_page_capture(self, page_num: int) -> Any | None:
+        """The page's ``ExtGStateCapture`` while it still holds (``identity_holds``: one print per dependency, no
+        resolve); None on a miss.  A page with no capture for the current published revision is captured now (its
+        first capture of the revision, e.g. an index installed without a scan request).  Plan, commit and the ink
+        build call this; only ``vector_index_current`` evicts."""
+        if not self.doc or not 1 <= page_num <= len(self.doc):
+            return None
+        entry = self._vector_capture_cache().get(page_num)
+        if entry is None or (entry[0], entry[1]) != (self.handle_generation, self.content_revision):
+            try:
+                return self._vector_capture(page_num, recapture=False)
+            except Exception:  # noqa: BLE001 - an unreadable page has no capture: plan and commit are stale, no ink
+                logger.warning("ExtGState capture of page %s failed", page_num, exc_info=True)
+                return None
+        if self._vector_capture_holds(entry):
+            return entry[2]
+        logger.info("ExtGState identity of page %s no longer holds: plan and commit are stale", page_num)
+        return None
+
+    def _vector_capture(self, page_num: int, *, recapture: bool) -> Any:
+        """The page's capture for the current published revision, captured (and stored) when there is none.  With
+        ``recapture`` (the scan request) a stored capture that no longer holds is replaced; without it a current one is
+        returned as stored (the early capture, and a first capture)."""
+        cache = self._vector_capture_cache()
+        stamp = (self.handle_generation, self.content_revision)
+        entry = cache.get(page_num)
+        if entry is not None and (entry[0], entry[1]) == stamp and (not recapture or self._vector_capture_holds(entry)):
+            return entry[2]
+        assert self.doc is not None
+        capture, verifiable = self._capture_vector_page_on(self.doc, page_num, serialized=self._vector_handle_serialized())
+        cache[page_num] = (*stamp, capture, verifiable)
+        return capture
+
+    def _capture_vector_page_on(self, doc: fitz.Document, page_num: int, *, serialized: bool) -> tuple[Any, bool]:
+        """One resolve of the page's table on ``doc`` with the session's attestation map, and whether it can verify.
+        A capture that does not verify on the very handle it was taken from can never verify: it counts as bytes-only
+        (the EMPTY table; D40 (b): one scan per revision, never an eviction per click)."""
+        from model.vector_paths.extgstate import (
+            EMPTY_DIGEST,
+            EMPTY_EXTGSTATE,
+            ExtGStateCapture,
+            capture_extgstate,
+            identity_holds,
+        )
+
+        attestations = self._vector_attestations()
+        capture = capture_extgstate(doc, doc[page_num - 1].xref, attestations=attestations, serialized=serialized)
+        if identity_holds(doc, capture.deps, attestations, serialized=serialized):
+            return capture, True
+        logger.info("ExtGState capture of page %s never verifies: the page is bytes-only for this revision", page_num)
+        return ExtGStateCapture(EMPTY_EXTGSTATE, EMPTY_DIGEST, capture.deps), False
+
+    def _vector_capture_holds(self, entry: tuple[int, tuple[int, int], Any, bool]) -> bool:
+        if not entry[3]:
+            return True  # bytes-only for its revision: nothing to verify (D40 (b))
+        from model.vector_paths.extgstate import identity_holds
+
+        assert self.doc is not None
+        return identity_holds(
+            self.doc, entry[2].deps, self._vector_attestations(), serialized=self._vector_handle_serialized(),
+        )
+
+    def _rebind_vector_capture(self, draft: fitz.Document, page_num: int, index: Any) -> tuple[Any, bool] | None:
+        """The publish rebind (design 9.1): capture ``page_num`` again on the candidate handle (the session's own
+        serialization: the attestation map decides).  None, and the index is not kept, when its table digest is not the
+        one the index was scanned with or the capture fails."""
+        try:
+            capture, verifiable = self._capture_vector_page_on(draft, page_num, serialized=True)
+        except Exception:  # noqa: BLE001 - before the swap: the page simply keeps no index
+            logger.warning("ExtGState capture of page %s on the new handle failed; its index is not kept", page_num, exc_info=True)
+            return None
+        if bytes(capture.digest) != bytes(getattr(index, "extgstate_digest", b"")):
+            logger.info("page %s: the ExtGState table changed on the new handle; its derived index is not kept", page_num)
+            return None
+        return capture, verifiable
+
+    def _evict_vector_page(self, page_num: int) -> None:
+        """Drop the page's index (its ink goes with the index's query cache), its capture and a selection on it."""
+        self._vector_index_cache().pop(page_num, None)
+        self._vector_capture_cache().pop(page_num, None)
+        state = self._stored_vector_selection()
+        if state is not None and state.page_num == page_num:
+            self._store_vector_selection(None)
+
+    def _vector_capture_cache(self) -> dict[int, tuple[int, tuple[int, int], Any, bool]]:
+        session = self._active_session()
+        if session is not None:
+            return session.vector_captures
+        return self.__dict__.setdefault("_legacy_vector_captures", {})
+
+    def _vector_attestations(self) -> Any:
+        """The active session's ExtGState attestation map (the model's own without a session), made once and kept."""
+        from model.vector_paths.extgstate import ExtGStateAttestations
+
+        session = self._active_session()
+        if session is not None:
+            if session.vector_attestations is None:
+                session.vector_attestations = ExtGStateAttestations()
+            return session.vector_attestations
+        found = self.__dict__.get("_legacy_vector_attestations")
+        if found is None:
+            found = self.__dict__["_legacy_vector_attestations"] = ExtGStateAttestations()
+        return found
+
+    def _vector_handle_serialized(self) -> bool:
+        """The live handle was produced by the session serializing (C-6 (b)): marked at the publish swap and the
+        snapshot restore; a handle opened from a file (open, reopen after save) has a new generation, so it is not."""
+        session = self._active_session()
+        mark = session.vector_serialized_generation if session is not None else self.__dict__.get(
+            "_legacy_vector_serialized_generation", 0
+        )
+        return bool(mark) and mark == self.handle_generation
+
+    def _mark_vector_handle_serialized(self) -> None:
+        session = self._active_session()
+        if session is not None:
+            session.vector_serialized_generation = session.handle_generation
+        else:
+            self.__dict__["_legacy_vector_serialized_generation"] = self.handle_generation
+
     def _stored_vector_selection(self) -> VectorSelectionState | None:
         """The active session's selection as stored (live or not); the model's own slot without a session."""
         session = self._active_session()
@@ -5007,14 +5196,22 @@ class PDFModel:
         known = vector_queries.cached_ink(index)
         if known is not None:
             return known
+        # B7 drafts 6c (design 9.1, R9): the page's capture after its identity check, never a resolve; a miss = no ink
+        capture = self.vector_page_capture(page_num)
+        if capture is None:
+            logger.info("no page ink for page %s: its ExtGState capture no longer holds (bytes-only)", page_num)
+            return None
+        if bytes(capture.digest) != bytes(index.extgstate_digest):  # checked before the display list is built
+            logger.info("no page ink for page %s: the index's ExtGState table digest differs from the page's", page_num)
+            return None
         try:
-            streams, _frame = self.vector_page_source(page_num)
-            assert self.doc is not None  # vector_page_source checked it
+            streams, _frame = self._vector_page_streams(page_num)
+            assert self.doc is not None  # _vector_page_streams checked it
             ink = probe.PageInk(self.doc[page_num - 1], streams)
         except Exception:  # noqa: BLE001 - a refused or unreadable page keeps the bytes-only test
             logger.warning("no page ink for page %s: clicks keep the bytes-only test", page_num, exc_info=True)
             return None
-        if not probe.matches(index, ink):
+        if not probe.matches(index, ink, extgstate_digest=capture.digest):
             return None
         vector_queries.attach_ink(index, ink)
         cache = self._vector_index_cache()
@@ -5083,7 +5280,8 @@ class PDFModel:
         flags = index.paths["flags"][chosen].astype(np.int64) if chosen.size else np.zeros(0, dtype=np.int64)
         blocked = int(PathFlag.CLIPPED) | int(PathFlag.PAGE_ANCHORED)
         movable_count = int(np.count_nonzero((flags & blocked) == 0))  # owner 11-26: the movable subset, not all-or-nothing
-        digest = hashlib.sha256(b"".join(index.stream_digests)).digest()
+        # the stream digests and the ExtGState table the index was scanned with (B7 drafts 6c, C-4 (4)); the name stays
+        digest = hashlib.sha256(b"".join(index.stream_digests) + bytes(index.extgstate_digest)).digest()
         return VectorSelectionInfo(
             query.page_num, token, digest, count, skipped, visual_bbox,
             supports_move=movable_count > 0,
@@ -5869,6 +6067,9 @@ class PDFModel:
         fresh = self._reauthenticate_if_needed(fitz.open("pdf", snapshot_bytes))
         doc.close()
         self.doc = fresh
+        # B7 drafts 6c (C-6): a handle the session made from its own serialization runs no ExtGState file proof (the
+        # writer collapsed any repeated key); the session's attestation map decides
+        self._mark_vector_handle_serialized()
         self._sweep_retired_live_copies(collect=True)
         # A whole-document snapshot is serialized at garbage=0, which keeps the
         # xref numbering: reinstate the epoch it was captured under so page

@@ -180,7 +180,7 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
         model.command_manager.undo()
         undo0, redo0 = model.command_manager.undo_count, model.command_manager.redo_count
         assert (undo0, redo0) == (1, 1)
-        streams, frame = model.vector_page_source(1)
+        streams, frame, _capture = model.vector_page_source(1)
         model.install_vector_index(1, scan_page(list(streams), frame))
         info = model.vector_select(VectorSelectionQuery(1, (170.0, 220.0, 170.0, 220.0), 1.0, "click", "replace"))
         assert info is not None and info.count == 1

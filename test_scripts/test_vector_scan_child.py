@@ -26,11 +26,13 @@ from controller.vector_edit_coordinator import VectorEditCoordinator
 from controller.worker_registry import get_registry
 from model.vector_paths import VectorPageRefused, scan_page
 from model.vector_paths import transport
+from model.vector_paths.extgstate import EMPTY_DIGEST, EMPTY_EXTGSTATE
 from src.object_probe import helper_main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAME = (1.0, 0.0, 0.0, -1.0, 0.0, 100.0)
 STREAM = b"q 1 0 0 1 5 5 cm 10 10 m 90 90 l S Q\n0 0 m 50 0 50 50 0 50 c f\n"
+EMPTY_CAPTURE = SimpleNamespace(table=EMPTY_EXTGSTATE, digest=EMPTY_DIGEST)
 
 
 def _index():
@@ -251,9 +253,12 @@ def _request(payloads, kind="vector-scan", mem=1 << 30) -> bytes:
 def _job_payloads(directory: Path, frame=FRAME, streams=(STREAM,)):
     head = json.dumps(
         {
+            "schema": 2,  # B7 drafts 6c: job schema 2 carries the ExtGState rows and their digest
             "frame": list(frame) if frame is not None else None,
             "dir": str(directory),
             "lengths": [len(s) for s in streams],
+            "extgstate": [],
+            "extgstate_digest": EMPTY_DIGEST.hex(),
         }
     ).encode("ascii")
     return [head, b"".join(streams)]
@@ -301,7 +306,8 @@ def test_the_child_answers_analysis_failed_for_a_malformed_job_header(monkeypatc
     "lengths", [None, "x", [True], [-1], [3, 4], [len(STREAM) + 1], [len(STREAM) - 1], [0] * 200_001]
 )
 def test_the_child_rejects_a_manifest_that_does_not_describe_the_blob(monkeypatch, tmp_path, lengths):
-    head = json.dumps({"frame": list(FRAME), "dir": str(tmp_path), "lengths": lengths}).encode("ascii")
+    job = json.loads(_job_payloads(tmp_path)[0])  # a valid job schema 2 head: only the manifest is wrong
+    head = json.dumps({**job, "lengths": lengths}).encode("ascii")
     exit_code, answers = _run_main(monkeypatch, _request([head, STREAM]))
     assert exit_code == 0
     assert answers == [{"v": 2, "status": "analysis_failed"}]
@@ -443,7 +449,7 @@ class _Model:
         self.calls.append(page_num)
         if self.raises is not None:
             raise self.raises
-        return self.result
+        return (*self.result, EMPTY_CAPTURE)  # B7 drafts 6c: + the page's ExtGState capture (no table here)
 
 
 class _Recorder:

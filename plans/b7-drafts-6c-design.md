@@ -483,3 +483,8 @@ Found by the re-review of f3110b7b and a probe on the acceptance files; fixed in
 - **Numbers (dev machine, noisy fast/slow states, an idle rerun is owed):** issue840 page 1 capture 23.7 ms (9.3 limit
   17.6 ms), identity check 3.5 ms; 4,096 states capture about 210 ms (51-53 us per state, inside the 0.08 ms), identity
   check 32 ms, up to 54 ms in the slow state; the 9.2 prototype figure of 6.7 ms was 5 to 8 times low. Rulings: D40.
+
+### 9.7 After the commit 3 review (12-17)
+
+Commit 2 = 371a5642, commit 3 as in D41. The review found no wrong hit, no stale capture reused after a write, no eviction or rescan loop and no thread-safety problem; one must-fix (a plan or commit identity miss refused STALE with no log line) is fixed with a log and a test. Open, owner-gated before the flag (TODOS, D41): the click-latency gate is red by margin on the lane since commit 1; the identity check at 4,096 plain states is 52.6 ms; the D40 (a) premise (capture when the page index is built) does not hold in vector mode; `/LC 1.0` after a MuPDF write is an app-wide serializer bug; R8's offset-0 premise was wrong for `xref_set_key_exact` (measured, test pins it).
+Idle-machine numbers (12-17, two runs): issue840 page 1 capture 24.5 / 23.9 ms, identity check 3.6 / 3.5 ms; 4,096 states with object streams capture 221-224 ms (54 us per state), identity check 33 ms; plain objects capture 260-283 ms, identity check 33-34 ms in the first run and 52.6 ms in the implementer's. Unchanged from 9.6: the earlier slow numbers were machine noise.

@@ -5395,7 +5395,7 @@ class PDFController:
         if model.vector_editing_blocked:
             self._vector_toast(str(model.vector_editing_blocked))
             return
-        if model.vector_index(int(page_num)) is None:
+        if model.vector_index_current(int(page_num)) is None:  # 6c: an ExtGState identity miss evicts, then rescans
             # keep only the latest click; it is answered when the index of that page arrives for this intent and
             # this published revision (a newer intent or any publication in between drops it)
             self._vector_pending = (

@@ -348,6 +348,13 @@ def _run(
     if page_user_space_matrix(page) != tuple(plan.frame):
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
+    # B7 drafts 6c (design 9.1): the page's ExtGState capture still holds (identity check, no resolve) and is the table
+    # the plan was made under; a raw write that bypassed the revision is refused here, before the draft opens
+    capture = model.vector_page_capture(page_num)
+    if capture is None or bytes(capture.digest) != bytes(plan.extgstate_digest):
+        logger.info("vector commit refused: the page's ExtGState capture is %s", "gone" if capture is None else "another table than the plan's")
+        _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
+        return None
     if len(set(xrefs)) != len(xrefs) or sum(1 for i in range(len(source)) if source.page_xref(i) == page.xref) != 1:
         _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
         return None

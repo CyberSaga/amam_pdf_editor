@@ -2170,3 +2170,10 @@ make it a named function the whole pipeline consults, not a local of stage one.
 - Cause: MuPDF's write on the LIVE handle turns the xref entries of compressed objects from `o` (container, ordinal) into `n` with the container number as the offset, so a proof that lexes "the holder at its offset" reads the wrong place; and an object stream already held in memory (`stm_buf`) is not the file's bytes either
 - Fix: a holder the file cannot prove is decided by the attestation map (name plus print digest, recorded while the entries were the file's), or the page is bytes-only; never lex a holder at an offset the entry no longer proves. A page first captured after a serialization cannot be proved
 - File: model/vector_paths/extgstate.py, test_scripts/test_vector_extgstate_capture.py
+
+## A MuPDF write retypes integral reals, so an untouched /LC or /LJ renders differently after Save, delete or undo (B7 drafts 6c, D41)
+- Area: every MuPDF write path (Save As, `serialize_in_memory`, the commit draft), model/vector_paths/extgstate.py
+- Symptom: after any write, a source `/LC 1.0` state prints as `/LC 1`; MuPDF renders `1.0` as a butt cap and `1` as a round cap, so an untouched line's end caps change; the 6c resolver refuses `/LC 1.0` at the source but admits `/LC 1` on the draft, the attestation map misses and the page table is empty
+- Cause: the writer prints integral reals as integers; D23's canonical-text exactness compares printed text, which is `/LC 1` on both sides, so it cannot see it
+- Fix: not fixed (TODOS, owner). Never normalise 1.0 to 1 in the resolver (it would be wrong for the source). A page that hits it is bytes-only until a rescan, logged
+- File: model/vector_paths/extgstate.py, test_scripts/test_vector_extgstate_wiring.py

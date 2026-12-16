@@ -53,7 +53,7 @@ def _build(tmp_path: Path, shared: bool) -> PDFModel:
     doc.close()
     model = PDFModel()
     model.open_pdf(str(path))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 

@@ -45,7 +45,7 @@ def _make_pdf(path: Path, pages: int = 1) -> str:
 
 
 def _index(model: PDFModel, page_num: int = 1):
-    streams, frame = model.vector_page_source(page_num)
+    streams, frame, _capture = model.vector_page_source(page_num)
     return scan_page(list(streams), frame)
 
 
@@ -59,7 +59,7 @@ def _click(model: PDFModel, point: fitz.Point, combine: str = "replace", page_nu
 def test_plan_delete_freezes_the_mask_before_the_first_cancel_callback(tmp_path):
     model = PDFModel()
     model.open_pdf(_make_pdf(tmp_path / "a.pdf"))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     index = scan_page(list(streams), frame)
     assert len(index.paths) == 2
     honest = np.array([False, True])  # the square
@@ -93,7 +93,7 @@ def test_plan_delete_freezes_the_mask_before_the_first_cancel_callback(tmp_path)
 def test_plan_delete_validates_the_mask_before_any_callback(tmp_path, bad):
     model = PDFModel()
     model.open_pdf(_make_pdf(tmp_path / "a.pdf"))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     index = scan_page(list(streams), frame)
     calls: list[int] = []
     with pytest.raises((TypeError, ValueError)):

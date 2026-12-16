@@ -47,7 +47,7 @@ def _pdf(tmp_path: Path, *, pages: int = 1, shared: bool = False) -> Path:
 def _model(tmp_path: Path, **kw) -> PDFModel:
     model = PDFModel()
     model.open_pdf(str(_pdf(tmp_path, **kw)))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -232,7 +232,7 @@ def test_an_authenticated_encrypted_document_is_refused(tmp_path):
     src.close()
     model = PDFModel()
     model.open_pdf(str(enc), password="u")
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     info = _select_row(model, 1)
     plan = _plan(model, info.token)
@@ -317,7 +317,7 @@ def test_a_copied_stream_with_a_non_scalar_reference_is_refused_before_anything_
     doc.close()
     model = PDFModel()
     model.open_pdf(str(out))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     info = _select_row(model, 1)
     plan = _plan(model, info.token)

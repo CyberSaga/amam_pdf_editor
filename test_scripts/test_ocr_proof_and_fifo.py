@@ -100,7 +100,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
     from controller.pdf_controller import PDFController
 
     monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
-    streams, frame = scan.vector_page_source(1)
+    streams, frame, _capture = scan.vector_page_source(1)
     scan.install_vector_index(1, scan_page(list(streams), frame))
     selected = scan.vector_select(VectorSelectionQuery(1, (170, 220, 170, 220), 1.0, "click", "replace"))
     snapshot = scan.capture_worker_snapshot_bytes()

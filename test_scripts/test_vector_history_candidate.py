@@ -107,7 +107,7 @@ def _open(tmp_path: Path, data: bytes | None = None, name: str = "a.pdf", model:
 
 
 def _index(model: PDFModel) -> None:
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
 
 

@@ -123,7 +123,7 @@ class VectorSelectionQuery:
 class VectorSelectionInfo:
     page_num: int
     token: int
-    stream_digest: bytes
+    stream_digest: bytes  # sha256(the index's stream digests + its ExtGState table digest) (B7 drafts 6c, C-4 (4))
     count: int
     skipped: int
     bbox: tuple[float, float, float, float] | None  # visual coordinates

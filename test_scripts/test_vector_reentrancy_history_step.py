@@ -63,7 +63,7 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
         cm = model.command_manager
         base = model._capture_doc_snapshot()
         cm.record(SnapshotCommand(model, "prior_kept", [0], base, base, "prior_kept"))  # an Undo during a Redo takes it
-        streams, frame = model.vector_page_source(1)
+        streams, frame, _capture = model.vector_page_source(1)
         model.install_vector_index(1, scan_page(list(streams), frame))
         info = model.vector_select(VectorSelectionQuery(1, (170.0, 220.0, 170.0, 220.0), 1.0, "click", "replace"))
         assert model.record_vector_delete(plan_delete(*model.vector_plan_inputs(info.token)), info.token) is not None

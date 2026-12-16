@@ -10,8 +10,10 @@ answer is one JSON line on stdout and exit code 0: ``{"v": 2, "status": S, ...}`
 decoded content streams in, ``scans`` out (one ``model.content_scan.to_json`` per stream; no PyMuPDF).
 Kind ``text``: one one-page PDF and the 0-based page index (ASCII) in, ``entry`` out
 (``model.text_block.page_entry_to_json``).
-Kind ``vector-scan`` (card B3, H21): two payloads in, a JSON job header ``{"frame": [6 numbers] | null,
-"dir": D, "lengths": [stream byte lengths]}`` and the decoded content streams concatenated (the manifest
+Kind ``vector-scan`` (card B3, H21): two payloads in, a JSON job header ``{"schema": 2, "frame": [6 numbers] |
+null, "dir": D, "lengths": [stream byte lengths], "extgstate": [rows], "extgstate_digest": hex}`` (job schema 2,
+B7 drafts 6c: a head over 4 MiB is refused ``TOO_LARGE`` before it is parsed; rows that do not validate or a digest
+that does not match them are refused ``SCAN_ERROR``) and the decoded content streams concatenated (the manifest
 keeps the wire header small for a page of many streams); the child writes ONE ``numpy.save`` file ``D/index.npy``
 (``model.vector_paths.transport``) and answers ``complete`` with ``scan_file`` (the file name), or
 ``refused`` with ``code`` (the scanner's ``VectorPageRefused.code``).  ``D`` is a directory the parent
@@ -108,6 +110,7 @@ def _answer_text(payloads: list[bytes]) -> dict:
 
 
 _VECTOR_INDEX_NAME = "index.npy"
+_VECTOR_JOB_SCHEMA = 2  # B7 drafts 6c: + the ExtGState rows and their digest
 
 
 def _answer_vector_scan(payloads: list[bytes]) -> dict:
@@ -115,13 +118,28 @@ def _answer_vector_scan(payloads: list[bytes]) -> dict:
     import os
 
     from model.vector_paths import limits, transport
+    from model.vector_paths.extgstate import table_digest, table_from_rows
     from model.vector_paths.scan import VectorPageRefused, scan_page
 
     if len(payloads) != 2:
         raise ValueError("vector-scan takes a job header payload and one concatenated stream payload")
+    if len(payloads[0]) > limits.MAX_JOB_HEAD_BYTES:  # refused before the head is parsed (B7 drafts 6c)
+        return {"v": PROTOCOL_VERSION, "status": "refused", "code": "TOO_LARGE"}
     job = json.loads(payloads[0].decode("ascii"))
     if not isinstance(job, dict):
         raise ValueError("malformed vector-scan job")
+    if type(job.get("schema")) is not int or job.get("schema") != _VECTOR_JOB_SCHEMA:
+        raise ValueError("unsupported vector-scan job schema")
+    # job schema 2: the ExtGState rows the parent captured, checked as the transport loader checks them, and their
+    # digest recomputed; a mismatch is a SCAN_ERROR refusal and nothing is scanned
+    try:
+        extgstate = table_from_rows(job.get("extgstate"))
+        digest = job.get("extgstate_digest")
+        if type(digest) is not str or table_digest(extgstate).hex() != digest:
+            raise ValueError("the ExtGState digest does not match the rows")
+    except ValueError as exc:
+        logger.warning("vector-scan job refused: %s", exc)
+        return {"v": PROTOCOL_VERSION, "status": "refused", "code": "SCAN_ERROR"}
     directory, frame = job.get("dir"), job.get("frame")
     if not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory):
         raise ValueError("malformed target directory")
@@ -150,6 +168,7 @@ def _answer_vector_scan(payloads: list[bytes]) -> dict:
             tuple(streams),
             tuple(frame) if frame is not None else None,  # type: ignore[arg-type]
             accelerated=sum(lengths) > limits.ACCELERATE_ABOVE_BYTES,
+            extgstate=extgstate,
         )
     except VectorPageRefused as exc:
         return {"v": PROTOCOL_VERSION, "status": "refused", "code": exc.code}

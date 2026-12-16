@@ -42,7 +42,7 @@ def _make(tmp_path: Path, rotation: int, cropbox: bool) -> Path:
 def _open(tmp_path: Path, rotation: int, cropbox: bool):
     model = PDFModel()
     model.open_pdf(str(_make(tmp_path, rotation, cropbox)))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     idx = scan_page(list(streams), frame)
     model.install_vector_index(1, idx)
     return model, idx
@@ -106,7 +106,7 @@ def test_no_index_installed_returns_none_and_a_content_change_invalidates(tmp_pa
     model.open_pdf(str(_make(tmp_path, 0, False)))
     assert model.vector_index(1) is None
     assert model.vector_select(VectorSelectionQuery(1, (0, 0, 9, 9), 0.0, "touch", "replace")) is None
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     assert model.vector_index(1) is not None
     model.edit_count += 1  # any content write moves content_revision

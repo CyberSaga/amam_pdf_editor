@@ -16,6 +16,7 @@ from typing import Literal
 
 import numpy as np
 
+from model.vector_paths.extgstate import EMPTY_DIGEST
 from model.vector_paths.scan import PathFlag, VectorIndex, VectorScanCancelled, scan_page
 
 _EDITABLE = int(PathFlag.EDITABLE)
@@ -34,6 +35,9 @@ class VectorPlan:
     planned_digests: tuple[bytes | None, ...]
     derived: VectorIndex
     selection_digest: bytes = b""  # sha256 of the selection mask this plan was computed from (G3: commit re-checks it)
+    # the ExtGState table digest of the index the plan was made from (B7 6c, design 2.6): the commit compares it with
+    # the page's capture before the draft opens, and the derived index was scanned with that same table
+    extgstate_digest: bytes = EMPTY_DIGEST
 
 
 def selection_digest(mask: np.ndarray) -> bytes:
@@ -145,8 +149,10 @@ def plan_delete(
         new_streams.append(b"".join(pieces))
 
     final = [n if n is not None else s for n, s in zip(new_streams, streams, strict=True)]
+    # the table the index was scanned with (C-4 (3)): the derived index then equals a fresh scan of the new bytes
     derived = scan_page(
-        final, index.frame, cancel=cancel, accelerated=sum(len(s) for s in final) > _FAST_SCAN_BYTES
+        final, index.frame, cancel=cancel, accelerated=sum(len(s) for s in final) > _FAST_SCAN_BYTES,
+        extgstate=index.extgstate,
     )
     return VectorPlan(
         kind="delete",
@@ -158,4 +164,5 @@ def plan_delete(
         planned_digests=tuple(None if n is None else hashlib.sha256(n).digest() for n in new_streams),
         derived=derived,
         selection_digest=selection_digest(mask),
+        extgstate_digest=bytes(index.extgstate_digest),
     )

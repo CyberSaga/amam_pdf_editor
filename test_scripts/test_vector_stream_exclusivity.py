@@ -192,7 +192,7 @@ def _model(tmp_path: Path, data: bytes) -> PDFModel:
     model = PDFModel()
     model.open_pdf(str(path))
     assert not model.doc.is_repaired
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 

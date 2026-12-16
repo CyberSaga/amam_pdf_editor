@@ -41,7 +41,7 @@ def _open(tmp_path: Path) -> PDFModel:
     doc.close()
     model = PDFModel()
     model.open_pdf(str(path))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -90,7 +90,7 @@ def test_a_no_pick_click_reports_the_live_token_or_zero_when_the_selection_died(
     try:
         first = _selected_line(model)
         assert _click(model, DOT).token == first.token  # alive: the caller keeps showing it
-        streams, frame = model.vector_page_source(1)
+        streams, frame, _capture = model.vector_page_source(1)
         model.install_vector_index(1, scan_page(list(streams), frame))  # a new index (as after a cache eviction)
         assert model.vector_selection_page(first.token) is None
         info = _click(model, DOT)

@@ -46,10 +46,10 @@ def test_the_product_delete_passes_every_oracle(tmp_path, label, scene, op):
     model.open_pdf(str(path))
     page_num = op.page + 1
     try:
-        streams, frame = model.vector_page_source(page_num)
+        streams, frame, _capture = model.vector_page_source(page_num)
     except VectorPageRefused:
         pytest.skip("page refused by the scanner source")
-    index = scan_page(list(streams), frame)
+    index = scan_page(list(streams), frame, extgstate=_capture.table)  # 6c: the page's table, as production scans
     model.install_vector_index(page_num, index)
     rows = sorted(vir.selected_rows(scene.pages[op.page], op.selected))
     mask = np.zeros(len(index.paths), dtype=bool)
