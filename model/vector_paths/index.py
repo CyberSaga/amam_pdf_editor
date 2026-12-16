@@ -6,7 +6,10 @@ rendered around the click decides whether there is ink at all (no ink: no pick),
 picked only where its own ink meets that real ink (B7 D8): fill-only rows, and stroking rows with a known pen.  Every
 other row keeps the bytes-only test behind that gate; without ``ink`` every row keeps it, ungated: a stroke within max(tolerance, half its page-space
 width) of a segment or a round dot, and the fill (non-zero or even-odd by the paint operator) with segments.subpath
-as the contour topology.  Touch and contain are marquee tests.  Design: plans/b5-fill-topology-clipped-design.md.
+as the contour topology.  In that test a part whose KNOWN alpha (the paint table, 6c C-1) is below ``probe.VISIBLE``
+/ 255 never hits: the fill part by its fill alpha, the stroke part and the round dots by the stroke alpha, judged
+apart; an unknown alpha (NaN) keeps the hit (C-5).  Touch and contain are marquee tests.  Design:
+plans/b5-fill-topology-clipped-design.md.
 
 numpy is imported here only; the module is imported lazily by the model.
 """
@@ -122,6 +125,26 @@ def _click_arrays(index: VectorIndex) -> tuple:
             probe.probeable(index, np.arange(len(paths)), known),
         )
     return cache["click"]
+
+
+def _invisible(index: VectorIndex) -> tuple[np.ndarray, np.ndarray]:
+    """(fill part invisible, stroke part invisible) per row: the KNOWN alpha of the row's paint is below VISIBLE / 255
+    (6c C-1).  NaN (unknown) compares False and keeps today's hit (C-5); an index without a paint id per row has no
+    known alpha."""
+    cache = _cached(index)
+    if "invisible" not in cache:
+        n = len(index.paths)
+        fill = np.zeros(n, dtype=bool)
+        stroke = np.zeros(n, dtype=bool)
+        if n and len(index.paint_id) == n and len(index.paints):
+            ids = index.paint_id.astype(np.int64)
+            ok = (ids >= 0) & (ids < len(index.paints))
+            limit = probe.VISIBLE / 255.0
+            with np.errstate(invalid="ignore"):
+                fill[ok] = index.paints["fill_alpha"][ids[ok]].astype(np.float64) < limit
+                stroke[ok] = index.paints["stroke_alpha"][ids[ok]].astype(np.float64) < limit
+        cache["invisible"] = (fill, stroke)
+    return cache["invisible"]
 
 
 def _editable(index: VectorIndex) -> np.ndarray:
@@ -377,9 +400,10 @@ def _click(
         if gated and source is not None and region is not None:
             if probed[row]:
                 if not has_dot[row] and not _row_hits(
-                    index, row, PAINT_NAMES[int(codes[row])], px, py, tol + float(reach[row]), 0.0,
+                    index, row, PAINT_NAMES[int(codes[row])], px, py, tol + float(reach[row]), 0.0, alpha_gate=False,
                 ):
                     continue  # no segment within its reach of the click: its ink cannot be there (exact lower bound)
+                # (geometry only: the probe draws the row's own alpha and decides, design 2.4)
                 found = region.row_meets_ink(index, row)
                 if found is not None:
                     if found:
@@ -420,7 +444,8 @@ def _dot_click_rows(index: VectorIndex, px: float, py: float, tol: float, half: 
         return rows
     owner = dots["path"]
     dx, dy = px - dots["x"], py - dots["y"]
-    rows[owner[(dx * dx + dy * dy <= np.maximum(tol, half[owner]) ** 2) & editable[owner]]] = True
+    visible = ~_invisible(index)[1][owner]  # a dot is stroke ink: an invisible stroke alpha never hits (C-1)
+    rows[owner[(dx * dx + dy * dy <= np.maximum(tol, half[owner]) ** 2) & editable[owner] & visible]] = True
     return rows
 
 
@@ -445,13 +470,21 @@ def _point_segment_distance(px: float, py: float, a: np.ndarray, b: np.ndarray) 
     return np.hypot(px - cx, py - cy)
 
 
-def _row_hits(index: VectorIndex, i: int, name: str, px: float, py: float, tol: float, half: float) -> bool:
+def _row_hits(
+    index: VectorIndex, i: int, name: str, px: float, py: float, tol: float, half: float, *, alpha_gate: bool = True,
+) -> bool:
+    """The bytes-only test of row ``i``.  ``alpha_gate``: a part whose known alpha is below VISIBLE never hits (C-1);
+    False for the probe's broad-phase reach bound, which is geometry only."""
     row = index.paths[i]
     a0, k = int(row["seg_start"]), int(row["seg_count"])
     seg = index.segments[a0 : a0 + k]
-    if name in _STROKE and _stroke_hits(seg, px, py, tol, half):
+    fill_off = stroke_off = False
+    if alpha_gate:
+        fill_rows, stroke_rows = _invisible(index)
+        fill_off, stroke_off = bool(fill_rows[i]), bool(stroke_rows[i])
+    if name in _STROKE and not stroke_off and _stroke_hits(seg, px, py, tol, half):
         return True
-    if name in _FILL:
+    if name in _FILL and not fill_off:
         return _fill_hits(index, i, seg, a0, name in _EVEN_ODD, px, py, tol)
     return False
 

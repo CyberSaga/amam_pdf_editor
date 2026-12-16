@@ -10,9 +10,11 @@ A click:
 1. renders the real page into the click square (tolerance plus a pad for stroke reach) on a transparent background.
    Ink = a pixel anything painted (alpha above 0): a white fill is ink, bare paper is not.  No ink near the click:
    nothing is selected, whatever any other test says (the gate covers every row).
-2. probes broad-phase candidates topmost first: the row alone, black, opaque, its own pen and path bytes, under
-   ``cm`` = its paint-time CTM.  The first row whose own ink meets the real ink near the click wins.  A row the probe
-   cannot draw keeps the bytes-only test (still behind the gate).
+2. probes broad-phase candidates topmost first: the row alone, black, its own pen and path bytes, under ``cm`` = its
+   paint-time CTM, at the fill and stroke alpha of its paint row (6c, design 2.4: one private ExtGState resource per
+   distinct alpha pair; an unknown alpha draws opaque, C-5; an opaque row draws no ``gs``, today's bytes).  The first
+   row whose own ink meets the real ink near the click wins.  A row the probe cannot draw keeps the bytes-only test
+   (still behind the gate).
 
 The probe document is never saved and is not the live handle: a probe can neither dirty nor reflow the user's file.
 Model layer: no Qt.  PyMuPDF is not thread-safe: one lock around every render here.
@@ -30,6 +32,7 @@ from typing import Any
 import numpy as np
 
 from model.vector_paths.scan import PAINT_NAMES, VectorIndex
+from utils.pdf_object_source import xref_set_key_exact
 
 logger = logging.getLogger(__name__)
 
@@ -64,14 +67,19 @@ def _box(values: Sequence[float]) -> bytes | None:
     return b"[" + b" ".join(parts) + b"]"  # type: ignore[arg-type]
 
 
+_PROBE_EXTGSTATE = 5  # the probe page's one indirect /ExtGState dictionary (C-3): alpha resources go in there
+
+
 def _probe_pdf(media: bytes, crop: bytes, rotate: int) -> bytes:
-    """One page with the real page's boxes and its own (empty) /Contents stream."""
+    """One page with the real page's boxes, its own (empty) /Contents stream and an empty indirect /ExtGState
+    dictionary (object ``_PROBE_EXTGSTATE``) the alpha resources are added to, never the page object (C-3)."""
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox " + media + b" /CropBox " + crop
-        + b" /Rotate %d /Resources << >> /Contents 4 0 R >>" % rotate,
+        + b" /Rotate %d /Resources << /ExtGState %d 0 R >> /Contents 4 0 R >>" % (rotate, _PROBE_EXTGSTATE),
         b"<< /Length 0 >>\nstream\n\nendstream",
+        b"<< >>",
     ]
     out = bytearray(b"%PDF-1.7\n")
     offsets = []
@@ -94,7 +102,12 @@ class PageInk:
         self.streams: tuple[bytes, ...] = tuple(streams)
         self.digests = tuple(hashlib.sha256(s).digest() for s in self.streams)
         self.last_probe_count = 0  # distinct renders the last click made (identical rows share one)
-        self.seen: dict[bytes, bool] = {}  # this click's verdicts by probe content: identical rows render once
+        # this click's verdicts by (paint id, probe content): identical rows render once
+        self.seen: dict[tuple[int, bytes], bool] = {}
+        # (fill alpha, stroke alpha) -> the probe page's ExtGState name drawing it; written lazily under the lock,
+        # kept for the life of this ink (design 2.4)
+        self.alpha_names: dict[tuple[float, float], bytes] = {}
+        self._pending: dict[bytes, bytes] = {}  # name -> state, written into the probe page by the next render
         with _lock:
             self._list = page.get_displaylist(annots=False)
         self._rect = fitz.Rect(page.rect)
@@ -121,6 +134,23 @@ class PageInk:
                 doc.close()
         # what this object keeps beyond the index: the streams, and the display list (measured below)
         self.nbytes = sum(len(s) for s in self.streams) * 3
+
+    def alpha_operator(self, index: VectorIndex, i: int) -> bytes | None:
+        """``/Ak gs `` drawing row ``i`` at its paint row's alphas; ``b""`` when both are 1 (or unknown: C-5 keeps the
+        opaque probe); None when an alpha cannot be written.  A new pair gets its name here and its resource is
+        written into the probe page by the next render (under the probe lock)."""
+        fill, stroke = _row_alphas(index, i)
+        if fill == 1.0 and stroke == 1.0:
+            return b""
+        name = self.alpha_names.get((fill, stroke))
+        if name is None:
+            ca, cas = _num(fill), _num(stroke)
+            if ca is None or cas is None:
+                return None
+            name = b"/A%d" % len(self.alpha_names)
+            self.alpha_names[(fill, stroke)] = name
+            self._pending[name] = b"<</ca %s /CA %s>>" % (ca, cas)
+        return name + b" gs "
 
     def begin_click(self) -> None:
         """A new click: one render cache and count for all of its passes (the click deadline bounds them, D9)."""
@@ -177,6 +207,10 @@ class PageInk:
         doc, page, xref = self._probe
         with _lock:
             try:
+                while self._pending:  # new alpha resources go into the probe's own ExtGState dictionary (C-3)
+                    name, state = next(iter(self._pending.items()))
+                    xref_set_key_exact(doc, _PROBE_EXTGSTATE, name[1:].decode("ascii"), state.decode("ascii"))
+                    del self._pending[name]
                 doc.update_stream(xref, content)
                 grey = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=False)
                 cover = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, colorspace=fitz.csGRAY, alpha=True)
@@ -214,13 +248,16 @@ class Region:
         click decides; rows above it were probed first."""
         if not self.owner.can_probe:
             return None
-        content = _content(index, i, self.owner.streams)
+        alpha = self.owner.alpha_operator(index, i)
+        if alpha is None:
+            return None
+        content = _content(index, i, self.owner.streams, alpha)
         if content is None:
             return None
-        dots = _dot_content(index, i)
+        dots = _dot_content(index, i, alpha)
         if dots is None:
             return None
-        key = content + dots
+        key = (_paint_id(index, i), content + dots)
         known = self.owner.seen.get(key)
         if known is not None:
             return known
@@ -260,9 +297,28 @@ def _pen_operators(index: VectorIndex, i: int) -> bytes | None:
     )
 
 
-def _content(index: VectorIndex, i: int, source: tuple[bytes, ...]) -> bytes | None:
-    """``q <ctm> cm 0 G 0 g <pen> <the row's own path bytes and paint> Q``: the probe page has the real boxes, so the
-    row's paint-time CTM (PDF user space) is all the transform it needs."""
+def _paint_id(index: VectorIndex, i: int) -> int:
+    """Row ``i``'s paint id; -1 for an index without a paint table per row (built by hand, or before schema 4)."""
+    if len(index.paint_id) != len(index.paths) or not len(index.paints):
+        return -1
+    return int(index.paint_id[i])
+
+
+def _row_alphas(index: VectorIndex, i: int) -> tuple[float, float]:
+    """(fill alpha, stroke alpha) the probe draws row ``i`` at: its paint row's values (float32), an unknown (NaN) or
+    missing one drawn as 1 (C-5: unknown alpha keeps today's opaque probe)."""
+    k = _paint_id(index, i)
+    if not 0 <= k < len(index.paints):
+        return 1.0, 1.0
+    paint = index.paints[k]
+    fill, stroke = float(paint["fill_alpha"]), float(paint["stroke_alpha"])
+    return (fill if math.isfinite(fill) else 1.0), (stroke if math.isfinite(stroke) else 1.0)
+
+
+def _content(index: VectorIndex, i: int, source: tuple[bytes, ...], alpha: bytes = b"") -> bytes | None:
+    """``q <ctm> cm 0 G 0 g <alpha gs> <pen> <the row's own path bytes and paint> Q``: the probe page has the real
+    boxes, so the row's paint-time CTM (PDF user space) is all the transform it needs.  ``alpha``: the row's
+    ``/Ak gs `` (``PageInk.alpha_operator``), ``b""`` for an opaque row (today's bytes)."""
     row = index.paths[i]
     start, end = int(row["path_start"]), int(row["paint_end"])
     gstart = index.streams["global_start"]
@@ -279,11 +335,12 @@ def _content(index: VectorIndex, i: int, source: tuple[bytes, ...]) -> bytes | N
     cm = [_num(float(v)) for v in row["ctm"]]
     if any(v is None for v in cm):
         return None
-    return b"q %s cm 0 G 0 g %s\n%s\nQ" % (b" ".join(cm), pen, buf[start - base : end - base])  # type: ignore[arg-type]
+    return b"q %s cm 0 G 0 g %s%s\n%s\nQ" % (b" ".join(cm), alpha, pen, buf[start - base : end - base])  # type: ignore[arg-type]
 
 
-def _dot_content(index: VectorIndex, i: int) -> bytes | None:
-    """The stored round-cap dots of row ``i`` as zero-length strokes in its user space (b"" without dots)."""
+def _dot_content(index: VectorIndex, i: int, alpha: bytes = b"") -> bytes | None:
+    """The stored round-cap dots of row ``i`` as zero-length strokes in its user space (b"" without dots), drawn
+    under ``alpha`` (the row's ``/Ak gs ``, as in :func:`_content`)."""
     dots = index.dots
     if not len(dots):
         return b""
@@ -314,7 +371,7 @@ def _dot_content(index: VectorIndex, i: int) -> bytes | None:
         if ux is None or uy is None:
             return None
         parts.append(b"%s %s m %s %s l" % (ux, uy, ux, uy))
-    return b"\nq %s cm 0 G %s%s S\nQ" % (b" ".join(cm), pen, b" ".join(parts))  # type: ignore[arg-type]
+    return b"\nq %s cm 0 G %s%s%s S\nQ" % (b" ".join(cm), alpha, pen, b" ".join(parts))  # type: ignore[arg-type]
 
 
 def probeable(index: VectorIndex, rows: np.ndarray, stroke_known: np.ndarray) -> np.ndarray:
@@ -329,6 +386,13 @@ def probeable(index: VectorIndex, rows: np.ndarray, stroke_known: np.ndarray) ->
     return ((flags & blocked) == 0) & (fill_only | stroke_known[rows])
 
 
-def matches(index: VectorIndex, ink: PageInk) -> bool:
-    """The ink object was built from the very streams this index was scanned from."""
-    return len(ink.digests) == len(index.stream_digests) and ink.digests == tuple(index.stream_digests)
+def matches(index: VectorIndex, ink: PageInk, extgstate_digest: bytes | None = None) -> bool:
+    """The ink object was built from the very streams this index was scanned from and, when ``extgstate_digest`` (the
+    live page's ExtGState table digest) is given, the index was scanned with that table (R9).  False = no ink: the
+    click keeps the bytes-only test."""
+    if not (len(ink.digests) == len(index.stream_digests) and ink.digests == tuple(index.stream_digests)):
+        return False
+    if extgstate_digest is not None and bytes(extgstate_digest) != bytes(index.extgstate_digest):
+        logger.info("page ink: the index's ExtGState table digest differs from the page's; clicks keep the bytes-only test")
+        return False
+    return True
