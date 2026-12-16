@@ -47,6 +47,8 @@ from model.vector_paths.scan import scan_page
 from src.object_probe import helper_main
 from utils.pdf_object_source import xref_set_key_exact
 
+pytestmark = pytest.mark.qt_serial  # the clock is only a wait-until deadline; serial keeps the guard honest
+
 SIZE = 200.0
 ZOOM = 4  # the probe's grid at a tolerance up to 6 pt
 _KEEP: list = []
