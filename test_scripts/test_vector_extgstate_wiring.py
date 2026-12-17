@@ -1180,3 +1180,43 @@ def test_a_capture_that_never_verifies_is_bytes_only_with_one_scan_per_revision(
         assert set(model.vector_index(2).extgstate) == {b"/GS1"} and _picked(model) == 0
     finally:
         _close(qapp, view, model, controller)
+
+
+def test_a_state_holder_that_is_also_a_pages_node_is_not_hidden_by_the_memo():
+    """Carbon slice review 12-18: the page's own walk reads the /Pages node, which here is also the /ExtGState dictionary
+    (its keys are the states); a memo hit must not replay the entry's old record over the live one."""
+    from model.vector_paths.extgstate import ResourcesMemo, capture_extgstate
+
+    with fitz.open() as doc:
+        doc.new_page()
+        doc.new_page()
+        node = int(doc.xref_get_key(doc[0].xref, "Parent")[1].split()[0])
+        resources = doc.get_new_xref()
+        doc.update_object(resources, f"<< /ExtGState {node} 0 R >>")
+        for page in (doc[0], doc[1]):
+            doc.xref_set_key(page.xref, "Resources", "null")  # inherited from the /Pages node
+        doc.xref_set_key(node, "Resources", f"{resources} 0 R")
+        doc.xref_set_key(node, "GS1", "<< /ca 0.2 >>")
+        source = doc.tobytes()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        memo = ResourcesMemo()
+        first = capture_extgstate(doc, doc[0].xref, attestations=None, serialized=False, memo=memo)
+        assert first.table[b"/GS1"][4] == pytest.approx(0.2)
+        xref_set_key_exact(doc, node, "GS1", "<< /ca 0.9 >>")
+        second = capture_extgstate(doc, doc[1].xref, attestations=None, serialized=False, memo=memo)
+        fresh = capture_extgstate(doc, doc[1].xref, attestations=None, serialized=False)
+        assert fresh.table[b"/GS1"][4] == pytest.approx(0.9)
+        assert second.table == fresh.table
+
+
+def test_the_trim_drops_an_index_of_a_gone_handle_even_when_it_is_the_only_one(qapp, tmp_path, monkeypatch):
+    """Carbon slice review 12-18: the "keep the newest index" rule must not keep one that can never be served."""
+    path = _objstm_two_pages(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    _scan(qapp, model, page=1)
+    cache = model._vector_index_cache()
+    cache[1] = (model.handle_generation - 1, *cache[1][1:])  # a handle swap left it behind
+    monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)
+    model._trim_vector_cache()
+    assert model._vector_index_cache() == {}
+

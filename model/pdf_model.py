@@ -5046,7 +5046,9 @@ class PDFModel:
         # then pages without an index, other sessions first, oldest first.  A dropped capture costs a read at first
         # use; its duplicate-key verdicts stay in the session's attestation map, so a page dropped before any
         # serialization of the live handle is still table-backed after it.
-        for _, captures, generation in pairs:
+        for indexes, captures, generation in pairs:
+            for page in [p for p, e in indexes.items() if generation is not None and e[0] != generation]:
+                total -= cost(indexes.pop(page))  # an index of a handle that is gone is never served: not the "kept" one
             for page in [p for p, e in captures.items() if generation is not None and e[0] != generation]:
                 drop_capture(captures, page)
         for indexes, captures, _ in pairs:

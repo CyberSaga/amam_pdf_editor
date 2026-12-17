@@ -370,6 +370,13 @@ def _fingerprint(mu: Any, pdf: Any, num: int, gen: int, resolved: Any = None) ->
     return (num, gen, kind, entry_gen, offset, buffered, _reals(mu, obj), hashlib.sha256(_print_tight(mu, obj)).digest())
 
 
+def _pdf_of(mupdf: Any, doc: fitz.Document) -> Any:
+    """The MuPDF PDF document of an open PDF; a closed or non-PDF handle would be a NULL pointer in C (a segfault)."""
+    if doc.is_closed or not doc.is_pdf:
+        raise ValueError("not an open PDF document")
+    return mupdf.pdf_document_from_fz_document(doc.this)
+
+
 def capture_extgstate(
     doc: fitz.Document,
     page_xref: int,
@@ -393,7 +400,7 @@ def capture_extgstate(
     resolver = _Resolver(mupdf, None, attestations=attestations, serialized=serialized, memo=memo)
     hit = fresh = None
     try:
-        resolver.pdf = mupdf.pdf_document_from_fz_document(doc.this)
+        resolver.pdf = _pdf_of(mupdf, doc)
         resolved = resolver.resolve(page_xref)
         hit, fresh = resolver.hit, resolver.fresh
         table = hit.table if hit is not None else frozen_table(resolved)  # a hit's table is already frozen
@@ -441,7 +448,7 @@ def identity_holds(
 
     record: tuple[Any, ...] = (None,)
     try:
-        pdf = mupdf.pdf_document_from_fz_document(doc.this)
+        pdf = _pdf_of(mupdf, doc)
         for record in deps.objects:
             if record[-1] is None or _fingerprint(mupdf, pdf, record[0], record[1]) != record:
                 return False
@@ -577,7 +584,12 @@ class _Resolver:
         chain = tuple(self.deps.get(num) for num in self.resources_chain)
         refusals = self.attestations.refusals if self.attestations is not None else 0
         entry = self.memo.entries.get(key)
-        if entry is not None and entry.chain == chain and entry.refusals == refusals:
+        # an object the page's own walk read (its Pages node) may also be part of the entry's suffix: the live record
+        # must still equal the entry's, or the replay below would hide the edit from the page's identity check
+        if (
+            entry is not None and entry.chain == chain and entry.refusals == refusals
+            and all(self.deps.get(num, record) == record for num, record in entry.suffix.items())
+        ):
             self.memo.hits += 1
             self.hit = entry
             for num, record in entry.suffix.items():

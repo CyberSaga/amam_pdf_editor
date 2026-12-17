@@ -838,3 +838,15 @@ def test_f_an_inline_extgstate_added_where_the_old_bytes_had_none_is_read():
         table = capture_extgstate(doc, page, attestations=ExtGStateAttestations(), serialized=False).table
         assert table[b"/G1"][0] == 6.0 and table[b"/G0"][0] == 2.0
 
+
+def test_a_closed_or_non_pdf_handle_is_bytes_only_not_a_segfault():
+    """Carbon slice review 12-18 (3): ``pdf_document_from_fz_document`` hands C a NULL pointer for these."""
+    doc = fitz.open()
+    page = doc.new_page().xref
+    attestations = ExtGStateAttestations()
+    held = capture_extgstate(doc, page, attestations=attestations, serialized=False)
+    doc.close()
+    assert capture_extgstate(doc, page, attestations=attestations, serialized=False).table == EMPTY_EXTGSTATE
+    assert not identity_holds(doc, dataclasses.replace(held.deps, objects=held.deps.objects or ((1,) * 7 + (b"x",),)), attestations, serialized=False)
+    with fitz.open(stream=b"plain text", filetype="txt") as text:
+        assert capture_extgstate(text, 1, attestations=None, serialized=False).table == EMPTY_EXTGSTATE

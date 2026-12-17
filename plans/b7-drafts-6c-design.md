@@ -583,3 +583,8 @@ make every edited page attestation-only and empty its table. Pinned by `test_f_*
 Neon (12-17) found no counter-example and asked for the two link/inline tests, which were added.
 
 Final tree (e)+(f), 12-17 night: whole suite 18,582 passed, 0 failed (stamp 3ed025fd1947); click latency on before.pdf p1, two idle runs (impl_d42 click_latency_d42.py): 3 pt max 41-56 ms (gate 60), 30 pt max 104-108 ms (gate 120), no evictions, no unresolved clicks.
+
+### 9.11 Carbon slice review (12-18, D43)
+
+Three defects confirmed and fixed (closed-handle segfault, memo-hit replay over a live record, a gone handle's only
+index never trimmed), the rest rejected or left as bytes-only degradations; see D43 for each and the reason.
