@@ -776,3 +776,65 @@ def test_a_page_first_captured_after_the_live_handle_was_serialized_is_bytes_onl
         serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
         capture = capture_extgstate(doc, doc[0].xref, attestations=ExtGStateAttestations(), serialized=False)
         assert capture.table is EMPTY_EXTGSTATE  # nothing proved it while the entries were the file's
+
+# ----------------------------------------------------------------------------- (f) a holder edited in place
+
+_STALE_API = "xref_set_key_exact keeps the xref offset, so the file proof lexes the bytes the file had"
+
+
+def _entry_offset(doc, xref):
+    from pymupdf import mupdf
+
+    pdf = mupdf.pdf_specifics(doc)
+    return int(mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, xref).ofs)
+
+
+def test_f_an_in_place_edit_keeps_the_xref_offset():
+    """The premise of (f): nothing clears the offset, so ``_NoFileProof`` never fires for an edited holder."""
+    source, xref = _one_state_pdf("<< /LW 3 /CA 0.5 >>")
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        before = _entry_offset(doc, xref)
+        assert before > 0
+        xref_set_key_exact(doc, xref, "LW", "4")
+        assert _entry_offset(doc, xref) == before, _STALE_API
+
+
+def test_f_a_stale_file_proof_only_over_refuses():
+    """A state whose bytes repeat a key stays refused after an in-place edit collapsed it, and a name added by the
+    edit is admitted: the writer API cannot create a repeated key, so the old bytes can only refuse more, never less."""
+    source = _duplicate_lw_pdf("indirect")
+    attestations = ExtGStateAttestations()
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        page = doc[0].xref
+        opened = capture_extgstate(doc, page, attestations=attestations, serialized=False)
+        assert b"/G1" not in opened.table  # /LW 4 /LW 16: refused
+        state = int(doc.xref_get_key(page, "Resources/ExtGState/G1")[1].split()[0])
+        xref_set_key_exact(doc, state, "CA", "0.5")  # the typed dictionary now holds one /LW, in place
+        xref_set_key_exact(doc, page, "Resources/ExtGState/G2", "<< /LW 7 >>")
+        after = capture_extgstate(doc, page, attestations=attestations, serialized=False)
+        assert b"/G1" not in after.table, _STALE_API  # over-refused: the live object has no repeated key left
+        assert after.table[b"/G2"][0] == 7.0  # the name the edit added has no repeat in any bytes
+        assert after.deps.objects != opened.deps.objects
+
+
+def test_f_a_bad_state_linked_into_an_edited_holder_stays_refused():
+    """Neon 12-17: the edited holder's stale bytes say nothing about a state it now points to; that state's own
+    unedited bytes (a key twice) are lexed at its own, valid offset."""
+    source = _duplicate_lw_pdf("indirect")
+    with fitz.open(stream=source, filetype="pdf") as doc:
+        page = doc[0].xref
+        bad = int(doc.xref_get_key(page, "Resources/ExtGState/G1")[1].split()[0])
+        xref_set_key_exact(doc, page, "Resources/ExtGState/G1", "<< /LW 5 >>")  # inline, clean: admitted
+        xref_set_key_exact(doc, page, "Resources/ExtGState/G2", f"{bad} 0 R")  # the unedited bad object
+        table = capture_extgstate(doc, page, attestations=ExtGStateAttestations(), serialized=False).table
+        assert table[b"/G1"][0] == 5.0
+        assert b"/G2" not in table
+
+
+def test_f_an_inline_extgstate_added_where_the_old_bytes_had_none_is_read():
+    with fitz.open(stream=_with_states("/G0 << /LW 2 >>"), filetype="pdf") as doc:
+        page = doc[0].xref
+        xref_set_key_exact(doc, page, "Resources/ExtGState/G1", "<< /LW 6 >>")
+        table = capture_extgstate(doc, page, attestations=ExtGStateAttestations(), serialized=False).table
+        assert table[b"/G1"][0] == 6.0 and table[b"/G0"][0] == 2.0
+

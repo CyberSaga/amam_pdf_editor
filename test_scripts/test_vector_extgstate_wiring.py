@@ -846,6 +846,231 @@ def test_open_survives_a_page_whose_capture_fails_and_logs_it(qapp, tmp_path, mo
     assert any("open-time ExtGState capture of page 1 failed" in r.getMessage() for r in caplog.records)
 
 
+# ------------------------------------------------------------------------------------------------ 6c (e): shared /Resources, D26
+
+
+def _shared_resources_pdf(tmp_path: Path, pages: int = 4, states: int = 6):
+    """``pages`` pages that share ONE indirect /Resources whose ExtGState holds ``states`` indirect states, all in
+    object streams.  Returns (path, state xrefs, ExtGState dict xref, /Resources xref)."""
+    with fitz.open() as doc:
+        for _ in range(pages):
+            doc.new_page()
+        refs = []
+        for i in range(states):
+            xref = doc.get_new_xref()
+            doc.update_object(xref, f"<< /Type /ExtGState /LW {2 + i} >>")
+            refs.append(xref)
+        egs = doc.get_new_xref()
+        doc.update_object(egs, "<< " + " ".join(f"/G{i} {x} 0 R" for i, x in enumerate(refs)) + " >>")
+        res = doc.get_new_xref()
+        doc.update_object(res, f"<< /ExtGState {egs} 0 R >>")
+        for page in doc:
+            doc.xref_set_key(page.xref, "Resources", f"{res} 0 R")
+        path = tmp_path / "shared.pdf"
+        doc.save(str(path), use_objstms=1, garbage=0)
+    return path, refs, egs, res
+
+
+def _open_flagged(monkeypatch, path: Path) -> PDFModel:
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
+    model = PDFModel()
+    _KEEP.append(model)
+    model.open_pdf(str(path))
+    return model
+
+
+def test_pages_that_share_a_resources_object_share_one_table_and_one_set_of_records(qapp, tmp_path, monkeypatch):
+    path, refs, _egs, _res = _shared_resources_pdf(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    captures = [model._vector_capture_cache()[page][2] for page in (1, 2, 3, 4)]
+    assert len(captures[0].table) == len(refs)
+    assert all(c.table is captures[0].table and c.digest == captures[0].digest for c in captures)
+    shared = [id(r) for r in captures[0].deps.objects]
+    assert all(len({id(r) for r in c.deps.objects} & set(shared)) >= len(refs) for c in captures[1:])
+    assert captures[0].table == _fresh_capture(model.doc, 1).table  # what an unshared resolve reads
+
+
+def test_a_shared_resources_object_is_resolved_once_for_the_whole_document(qapp, tmp_path, monkeypatch):
+    from model.vector_paths import extgstate
+
+    calls = []
+    real = extgstate._Resolver._state
+
+    def counting(self, obj):
+        calls.append(1)
+        return real(self, obj)
+
+    monkeypatch.setattr(extgstate._Resolver, "_state", counting)
+    path, refs, _egs, _res = _shared_resources_pdf(tmp_path, pages=6)
+    _open_flagged(monkeypatch, path)
+    assert len(calls) == len(refs)  # not pages x states
+
+
+def test_pages_that_share_a_table_are_counted_once_in_the_capture_bytes(qapp, tmp_path, monkeypatch):
+    one, *_ = _shared_resources_pdf(tmp_path, pages=1, states=40)
+    single = _open_flagged(monkeypatch, one).vector_capture_bytes()
+    (tmp_path / "many").mkdir()
+    many, *_ = _shared_resources_pdf(tmp_path / "many", pages=8, states=40)
+    shared = _open_flagged(monkeypatch, many).vector_capture_bytes()
+    assert single > 10_000  # the estimate sees a dense table
+    assert shared < 2 * single  # eight pages cost one table and a pointer array each, not eight tables
+
+
+def test_a_state_edited_after_the_first_resolve_is_not_served_from_the_memo(qapp, tmp_path, monkeypatch):
+    path, refs, _egs, _res = _shared_resources_pdf(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    model.doc.update_object(refs[0], "<< /Type /ExtGState /LW 9 >>")  # in place, the revision is not bumped
+    model._vector_capture_cache().pop(3)
+    capture = model._vector_capture(3, recapture=False)
+    assert capture.table == _fresh_capture(model.doc, 2).table
+    assert capture.table.get(b"/G0") != (2.0, None, None, None, None, None)  # never the table read before the edit
+
+
+def test_a_resources_object_redirected_after_the_first_resolve_gets_the_new_table(qapp, tmp_path, monkeypatch):
+    path, refs, _egs, res = _shared_resources_pdf(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    other = model.doc.get_new_xref()
+    model.doc.update_object(other, "<< /G0 << /Type /ExtGState /LW 33 >> >>")
+    model.doc.update_object(res, f"<< /ExtGState {other} 0 R >>")  # the states and their dictionary are untouched
+    model._vector_capture_cache().pop(3)
+    capture = model._vector_capture(3, recapture=False)
+    assert capture.table == _fresh_capture(model.doc, 2).table
+    assert capture.table != model._vector_capture_cache()[1][2].table
+
+
+def test_over_the_byte_budget_captures_without_an_index_go_first_and_the_verdicts_stay(qapp, tmp_path, monkeypatch):
+    """D26: the captures are counted with the indexes; a dropped one costs a read at first use, and a page read before
+    any serialization is still table-backed after it, because its verdicts are in the attestation map."""
+    path = _objstm_two_pages(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    assert sorted(model._vector_capture_cache()) == [1, 2] and model.vector_capture_bytes() > 0
+    monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)
+    model._trim_vector_cache()
+    assert model._vector_capture_cache() == {} and model.vector_capture_bytes() == 0
+    doc_bytes.serialize_in_memory(model.doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    for page, width in ((2, 6.0), (1, 8.0)):
+        assert dict(_scan(qapp, model, page=page).extgstate) == {b"/GS1": (width, None, None, None, None, None)}, page
+
+
+def test_a_capture_whose_page_has_an_index_survives_the_budget_trim(qapp, tmp_path, monkeypatch):
+    path = _objstm_two_pages(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    _scan(qapp, model, page=1)
+    monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)
+    model._trim_vector_cache()
+    assert sorted(model._vector_capture_cache()) == [1]
+
+
+def test_an_index_the_trim_evicts_takes_the_capture_it_pinned_with_it(qapp, tmp_path, monkeypatch):
+    """The trim drops unindexed captures first, then indexes; the captures those indexes pinned are dropped too when
+    the model is still over its budget (the active session's newest index is the one that stays)."""
+    path = _objstm_two_pages(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    _scan(qapp, model, page=1)
+    _scan(qapp, model, page=2)
+    assert sorted(model._vector_capture_cache()) == [1, 2] and sorted(model._vector_index_cache()) == [1, 2]
+    monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)
+    model._trim_vector_cache()
+    assert len(model._vector_index_cache()) == 1
+    assert set(model._vector_capture_cache()) == set(model._vector_index_cache())
+
+
+def test_the_trim_drops_only_as_many_captures_as_the_budget_needs_and_counts_a_shared_table_once(
+    qapp, tmp_path, monkeypatch,
+):
+    path, _refs, _egs, _res = _shared_resources_pdf(tmp_path, pages=6, states=40)
+    model = _open_flagged(monkeypatch, path)
+    held = model.vector_capture_bytes()
+    own = model._vector_capture_cache()[1][2].own_bytes
+    monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", held - own)  # room for five pages' pointers, one table
+    model._trim_vector_cache()
+    assert len(model._vector_capture_cache()) == 5  # one page dropped: the table is still held by the others
+    monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)
+    model._trim_vector_cache()
+    assert model._vector_capture_cache() == {} and model.vector_capture_bytes() == 0  # the last page took it along
+
+
+def test_a_new_refusal_in_the_map_misses_the_memo(qapp, tmp_path):
+    """Only the refusal count guards this: ``identity_holds`` takes the count it checks from the capture itself."""
+    from model.vector_paths.extgstate import ResourcesMemo
+
+    path, *_ = _shared_resources_pdf(tmp_path)
+    memo, attestations = ResourcesMemo(), ExtGStateAttestations()
+    with fitz.open(path) as doc:
+        capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False, memo=memo)
+        capture_extgstate(doc, doc[1].xref, attestations=attestations, serialized=False, memo=memo)
+        assert memo.hits == 1  # control: the second page reuses the first
+        attestations.record(b"/Other", b"x" * 32, refused=True)
+        capture_extgstate(doc, doc[2].xref, attestations=attestations, serialized=False, memo=memo)
+        assert memo.hits == 1  # the refusal count moved: resolved again
+
+
+def test_a_serialized_resolve_never_reuses_an_entry_of_a_file_resolve(qapp, tmp_path):
+    from model.vector_paths.extgstate import ResourcesMemo
+
+    path, *_ = _shared_resources_pdf(tmp_path)
+    memo, attestations = ResourcesMemo(), ExtGStateAttestations()
+    with fitz.open(path) as doc:
+        capture_extgstate(doc, doc[0].xref, attestations=attestations, serialized=False, memo=memo)
+        capture_extgstate(doc, doc[1].xref, attestations=attestations, serialized=True, memo=memo)
+        assert memo.hits == 0
+        capture_extgstate(doc, doc[2].xref, attestations=attestations, serialized=True, memo=memo)
+        assert memo.hits == 1  # its own kind is reused
+
+
+def test_the_rebind_on_a_candidate_handle_does_not_use_the_memo(qapp, tmp_path, monkeypatch):
+    path, *_ = _shared_resources_pdf(tmp_path)
+    model = _open_flagged(monkeypatch, path)
+    seen = []
+    real = PDFModel._capture_vector_page_on
+
+    def spy(self, doc, page_num, **kwargs):
+        seen.append(kwargs.get("memo"))
+        return real(self, doc, page_num, **kwargs)
+
+    monkeypatch.setattr(PDFModel, "_capture_vector_page_on", spy)
+    model._rebind_vector_capture(model.doc, 2, SimpleNamespace(extgstate_digest=b""))
+    assert seen == [None]
+
+
+def test_the_resources_memo_stays_inside_its_byte_cap_and_discards_one_entry_at_a_time():
+    from model.vector_paths.extgstate import ResourcesMemo, _MemoEntry
+
+    def entry(nbytes: int) -> _MemoEntry:
+        made = _MemoEntry((), {}, False, 0)
+        made.nbytes = nbytes
+        return made
+
+    memo = ResourcesMemo()
+    again = entry(1000)
+    memo.publish(((9,), False), entry(1000))
+    memo.publish(((9,), False), again)  # the same key again: the replaced entry leaves the count
+    assert memo.nbytes == 1000
+    memo.clear()
+    first, second =entry(ResourcesMemo.MAX_BYTES // 2 + 1), entry(ResourcesMemo.MAX_BYTES // 2 + 1)
+    memo.publish(((1,), False), first)
+    memo.publish(((2,), False), second)  # over the cap: the memo starts over with this one
+    assert list(memo.entries.values()) == [second] and memo.nbytes == second.nbytes
+    memo.discard(first)  # not held: nothing changes
+    assert memo.nbytes == second.nbytes
+    memo.discard(second)
+    assert memo.entries == {} and memo.nbytes == 0
+
+
+def test_the_open_keeps_no_capture_past_its_byte_cap_but_keeps_every_verdict(qapp, tmp_path, monkeypatch, caplog):
+    import model.pdf_model as pdf_model
+
+    monkeypatch.setattr(pdf_model, "_OPEN_CAPTURE_BYTES", 0)
+    path = _objstm_two_pages(tmp_path)
+    with caplog.at_level(logging.INFO, logger="model.pdf_model"):
+        model = _open_flagged(monkeypatch, path)
+    assert model._vector_capture_cache() == {}
+    assert sum("later pages keep their verdicts only" in r.getMessage() for r in caplog.records) == 1  # logged once
+    doc_bytes.serialize_in_memory(model.doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    for page, width in ((2, 6.0), (1, 8.0)):
+        assert dict(_scan(qapp, model, page=page).extgstate) == {b"/GS1": (width, None, None, None, None, None)}, page
+
+
 # ------------------------------------------------------------------------------------------------ controller click path
 
 

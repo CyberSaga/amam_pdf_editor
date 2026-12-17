@@ -330,6 +330,9 @@ _MAX_PAGES = 5_000
 #: D42 (c): wall-clock the open-time ExtGState capture of the whole document may use (the object walk beside it is
 #: capped at about 1 s); the pages past it are captured on first use as before.
 _OPEN_CAPTURE_BUDGET_S = 2.0
+#: 6c (e): resident bytes of the captures the open keeps (a quarter of D26's 256 MB); past it the open still reads
+#: each page (its duplicate-key verdicts go to the attestation map) but drops the capture itself.
+_OPEN_CAPTURE_BYTES = 64 * 1024 * 1024
 # MuPDF can report 0 pages for a file other readers parse fine (e.g. a /Prev loop).
 _ZERO_PAGE_MESSAGE = "無法讀取來源檔案：MuPDF 讀到 0 頁（檔案結構可能損毀），已拒絕處理以免覆蓋或遺漏內容: {path}"
 # _MAX_PIXMAP_PX is re-exported here for backward compatibility: external callers
@@ -662,6 +665,7 @@ class DocumentSession:
     # never replaced: the identity check compares it by identity); and the handle generation the session produced by
     # serializing (a publish swap or a snapshot restore): that handle runs no file proof, the map decides.
     vector_captures: dict[int, tuple[int, tuple[int, int], Any, bool]] = field(default_factory=dict)
+    vector_resources_memo: Any = None  # (stamp, ResourcesMemo) of the live handle: pages sharing a /Resources resolve it once
     vector_attestations: Any = None
     vector_serialized_generation: int = 0
 
@@ -2268,6 +2272,9 @@ class PDFModel:
         attestations = self._vector_attestations()
         started = time.monotonic()
         failures = 0
+        held = 0  # what THIS open keeps (other tabs' captures are the D26 trim's business)
+        shared_seen: set[int] = set()
+        over = False
         for page_num in range(1, len(self.doc) + 1):
             if time.monotonic() - started > _OPEN_CAPTURE_BUDGET_S:
                 logger.info("open-time ExtGState capture stopped before page %s: %.1f s spent", page_num, _OPEN_CAPTURE_BUDGET_S)
@@ -2276,10 +2283,25 @@ class PDFModel:
                 logger.info("open-time ExtGState capture stopped before page %s: the attestation map is nearly full", page_num)
                 break
             try:
-                self._vector_capture(page_num, recapture=False)
+                capture = self._vector_capture(page_num, recapture=False)
             except Exception:  # noqa: BLE001 - opening never fails for the vector table
                 failures += 1
                 logger.warning("open-time ExtGState capture of page %s failed", page_num, exc_info=failures == 1)
+                continue
+            shared = getattr(capture, "shared", None)
+            held += int(getattr(capture, "own_bytes", 0))
+            if shared is not None and id(shared) not in shared_seen:
+                shared_seen.add(id(shared))
+                held += int(shared.nbytes)
+            if held > _OPEN_CAPTURE_BYTES:
+                # keep the verdicts (the attestation map), not the capture: a page read again at first use is still
+                # table-backed after a serialization of the live handle (6c (e), D26)
+                self._vector_capture_cache().pop(page_num, None)
+                held -= int(getattr(capture, "own_bytes", 0))
+                if not over:
+                    over = True
+                    logger.info("open-time ExtGState captures reached %s bytes: later pages keep their verdicts only", _OPEN_CAPTURE_BYTES)
+        self._trim_vector_cache()  # the captures count in D26's budget from the open on
 
     def _capture_vector_page_early(self, page_num: int) -> None:
         """B7 drafts 6c (design 9.6 "commit 3 must" (a), D40): capture the page's ExtGState table when its page index
@@ -4981,24 +5003,86 @@ class PDFModel:
         sessions' first, then the active session's oldest; the active session's newest is always kept."""
         from model.vector_paths import index as vector_queries
 
-        active = self._vector_index_cache()
-        sessions = getattr(self, "_sessions_by_id", {}).values()
-        caches = [s.vector_indexes for s in sessions if s.vector_indexes is not active]
-        legacy = self.__dict__.get("_legacy_vector_indexes")
-        if legacy is not None and legacy is not active:
-            caches.append(legacy)
-        caches.append(active)
+        pairs = self._vector_cache_pairs()
+        caches = [indexes for indexes, _, _ in pairs]
+        active = caches[-1]
 
         def cost(entry: Any) -> int:
             return int(getattr(entry[2], "nbytes", 0)) + (vector_queries.resident_bytes(entry[2]) if hasattr(entry[2], "paths") else 0)
 
         total = sum(cost(entry) for cache in caches for entry in cache.values())
-        for cache in caches:
-            for key in list(cache):
-                if total <= self._VECTOR_CACHE_BYTES or (cache is active and len(cache) <= 1):
+        users: dict[int, int] = {}  # id(shared table) -> how many captures hold it
+        shared_bytes: dict[int, int] = {}
+        for _, captures, _ in pairs:
+            for entry in captures.values():
+                total += int(getattr(entry[2], "own_bytes", 0))
+                shared = getattr(entry[2], "shared", None)
+                if shared is not None:
+                    users[id(shared)] = users.get(id(shared), 0) + 1
+                    shared_bytes[id(shared)] = int(shared.nbytes)
+        total += sum(shared_bytes.values())
+        budget = self._VECTOR_CACHE_BYTES
+        if total <= budget:
+            return
+        for session in getattr(self, "_sessions_by_id", {}).values():  # the memo is a cache: it must not pin what is dropped
+            if session.vector_resources_memo is not None:
+                session.vector_resources_memo[1].clear()
+        legacy_memo = self.__dict__.get("_legacy_vector_resources_memo")
+        if legacy_memo is not None:
+            legacy_memo[1].clear()
+
+        def drop_capture(captures: dict[int, Any], page: int) -> None:
+            """Drop one page's capture; a table that pages share leaves the count when its last page goes."""
+            nonlocal total
+            capture = captures.pop(page)[2]
+            total -= int(getattr(capture, "own_bytes", 0))
+            shared = getattr(capture, "shared", None)
+            if shared is not None:
+                users[id(shared)] -= 1
+                if not users[id(shared)]:
+                    total -= shared_bytes[id(shared)]
+
+        # 6c (e): captures go before any index.  First the ones of a handle that is gone (they can never hold again),
+        # then pages without an index, other sessions first, oldest first.  A dropped capture costs a read at first
+        # use; its duplicate-key verdicts stay in the session's attestation map, so a page dropped before any
+        # serialization of the live handle is still table-backed after it.
+        for _, captures, generation in pairs:
+            for page in [p for p, e in captures.items() if generation is not None and e[0] != generation]:
+                drop_capture(captures, page)
+        for indexes, captures, _ in pairs:
+            for page in list(captures):
+                if total <= budget:
+                    return
+                if page not in indexes:
+                    drop_capture(captures, page)
+        for indexes, captures, _ in pairs:  # then indexes, each with the capture it pinned
+            for key in list(indexes):
+                if total <= budget or (indexes is active and len(indexes) <= 1):
                     break
-                total -= cost(cache[key])
-                del cache[key]
+                total -= cost(indexes.pop(key))
+                if key in captures:
+                    drop_capture(captures, key)
+
+    def _vector_cache_pairs(self) -> list[tuple[dict[int, Any], dict[int, Any], int | None]]:
+        """(index cache, capture cache, its handle generation) of every session: the inactive ones first, then the
+        model's own (no session), the active one last.  One list for the byte accounting and both trims."""
+        active_indexes = self._vector_index_cache()
+        active_captures = self._vector_capture_cache()
+        pairs: list[tuple[dict[int, Any], dict[int, Any], int | None]] = [
+            (s.vector_indexes, s.vector_captures, s.handle_generation)
+            for s in getattr(self, "_sessions_by_id", {}).values()
+            if s.vector_indexes is not active_indexes
+        ]
+        legacy_indexes = self.__dict__.get("_legacy_vector_indexes")
+        legacy_captures = self.__dict__.get("_legacy_vector_captures")
+        if (legacy_indexes is not None or legacy_captures is not None) and legacy_indexes is not active_indexes:
+            pairs.append((
+                legacy_indexes if legacy_indexes is not None else {},
+                legacy_captures if legacy_captures is not None else {},
+                getattr(self, "_legacy_handle_generation", 0),
+            ))
+        pairs.append((active_indexes, active_captures, self.handle_generation))
+        return pairs
 
     def vector_index(self, page_num: int) -> Any | None:
         cache = self._vector_index_cache()
@@ -5058,14 +5142,56 @@ class PDFModel:
         if entry is not None and (entry[0], entry[1]) == stamp and (not recapture or self._vector_capture_holds(entry)):
             return entry[2]
         assert self.doc is not None
-        capture, verifiable = self._capture_vector_page_on(self.doc, page_num, serialized=self._vector_handle_serialized())
+        capture, verifiable = self._capture_vector_page_on(
+            self.doc, page_num, serialized=self._vector_handle_serialized(), memo=self._vector_resources_memo(stamp),
+        )
         cache[page_num] = (*stamp, capture, verifiable)
         return capture
 
-    def _capture_vector_page_on(self, doc: fitz.Document, page_num: int, *, serialized: bool) -> tuple[Any, bool]:
+    def _vector_resources_memo(self, stamp: tuple[int, tuple[int, int]]) -> Any:
+        """The ``ResourcesMemo`` of the active session's live handle at ``stamp`` (made on first use, replaced when the
+        handle or the published revision changes; the rebind on a candidate handle never uses it)."""
+        from model.vector_paths.extgstate import ResourcesMemo
+
+        session = self._active_session()
+        holder = session.vector_resources_memo if session is not None else self.__dict__.get("_legacy_vector_resources_memo")
+        if holder is None or holder[0] != stamp:
+            holder = (stamp, ResourcesMemo())
+            if session is not None:
+                session.vector_resources_memo = holder
+            else:
+                self.__dict__["_legacy_vector_resources_memo"] = holder
+        return holder[1]
+
+    def vector_capture_bytes(self) -> int:
+        """Resident bytes of every session's ExtGState captures, a table or record set that pages share counted once
+        (an estimate; the D26 budget counts it with the indexes)."""
+        total = 0
+        seen: set[int] = set()
+        for captures in self._all_vector_capture_caches():
+            for entry in captures.values():
+                capture = entry[2]
+                total += int(getattr(capture, "own_bytes", 0))
+                shared = getattr(capture, "shared", None)
+                if shared is not None and id(shared) not in seen:
+                    seen.add(id(shared))
+                    total += int(shared.nbytes)
+        return total
+
+    def _all_vector_capture_caches(self) -> list[dict[int, tuple[int, tuple[int, int], Any, bool]]]:
+        """Every session's capture cache (inactive ones first, the active one last), then the legacy one."""
+        return [captures for _, captures, _ in self._vector_cache_pairs()]
+
+    def _capture_vector_page_on(
+        self, doc: fitz.Document, page_num: int, *, serialized: bool, memo: Any = None,
+    ) -> tuple[Any, bool]:
         """One resolve of the page's table on ``doc`` with the session's attestation map, and whether it can verify.
         A capture that does not verify on the very handle it was taken from can never verify: it counts as bytes-only
-        (the EMPTY table; D40 (b): one scan per revision, never an eviction per click)."""
+        (the EMPTY table; D40 (b): one scan per revision, never an eviction per click).
+
+        ``memo`` (6c (e)): the live handle's ``ResourcesMemo``, so pages sharing one ``/Resources`` resolve it once.  A
+        capture that used it and does not verify is taken again without it (the memo is then dropped): a stale entry
+        costs a resolve, never a wrong table."""
         from model.vector_paths.extgstate import (
             EMPTY_DIGEST,
             EMPTY_EXTGSTATE,
@@ -5075,11 +5201,19 @@ class PDFModel:
         )
 
         attestations = self._vector_attestations()
-        capture = capture_extgstate(doc, doc[page_num - 1].xref, attestations=attestations, serialized=serialized)
+        hits = memo.hits if memo is not None else 0
+        capture = capture_extgstate(
+            doc, doc[page_num - 1].xref, attestations=attestations, serialized=serialized, memo=memo,
+        )
         if identity_holds(doc, capture.deps, attestations, serialized=serialized):
             return capture, True
+        if memo is not None and memo.hits != hits and capture.shared is not None:
+            memo.discard(capture.shared)  # the entry this page reused no longer holds; the others stay
+            capture = capture_extgstate(doc, doc[page_num - 1].xref, attestations=attestations, serialized=serialized)
+            if identity_holds(doc, capture.deps, attestations, serialized=serialized):
+                return capture, True
         logger.info("ExtGState capture of page %s never verifies: the page is bytes-only for this revision", page_num)
-        return ExtGStateCapture(EMPTY_EXTGSTATE, EMPTY_DIGEST, capture.deps), False
+        return ExtGStateCapture(EMPTY_EXTGSTATE, EMPTY_DIGEST, capture.deps, capture.own_bytes, capture.shared), False
 
     def _vector_capture_holds(self, entry: tuple[int, tuple[int, int], Any, bool]) -> bool:
         if not entry[3]:

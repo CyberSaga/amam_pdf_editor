@@ -528,3 +528,58 @@ Idle-machine numbers (12-17, two runs): issue840 page 1 capture 24.5 / 23.9 ms, 
 - Tests (`test_vector_extgstate_wiring.py`): `test_open_captures_every_page_before_any_serialization_of_the_live_handle`
   (two object-stream pages with their own states; red on the unfixed model: no capture existed at open), the flag-off
   control, the failing-page test, the time budget (`_OPEN_CAPTURE_BUDGET_S`) and the nearly-full-map stop.
+
+### 9.9 Open item (e), built 12-17: pages that share a table resolve it once; the captures count in D26
+
+- **Memo by `/Resources`.** `_Resolver.resolve` keys everything below an INDIRECT `/Resources` (the ExtGState dictionary,
+  its states, the object streams lexed) by `(numbers of the references from /Resources to its dictionary, serialized)`.
+  The first page that resolves it publishes a `_MemoEntry` (frozen table, digest, the records of what it read, the
+  refusal count) to a per-handle `ResourcesMemo`; the next page reuses the same table and record objects, so they are
+  shared in memory, and still reads its own page and `/Parent` chain. A hit needs the page's own records of the
+  references down to the dictionary to equal the entry's (a `/Resources` redirected to another ExtGState dictionary
+  misses) and the attestation map's refusal count to be unchanged. A direct `/Resources` dictionary is never memoized.
+  Failures and any entry with an unreadable record are never published.
+- **A hit is not trusted by itself.** `_capture_vector_page_on` runs the page's `identity_holds` over all its records
+  (one tight print each, about 3.5 ms for 408 states); when a capture that used the memo does not hold (a state edited
+  in place after the entry was made), that entry is discarded and the page is resolved again without the memo, so a
+  stale entry costs one resolve and never a wrong table. The rebind on a candidate handle never uses the memo. The memo is
+  per (handle generation, published revision) and capped at 16 MiB (`ResourcesMemo.MAX_BYTES`; it starts over past it,
+  the captures that hold an entry keep it alive).
+- **Measured (synthetic, 408 indirect states in object streams, every page shares one `/Resources`):** open of 50 pages
+  1.2 s -> 0.20 s, 200 pages 6.1 s -> 0.71 s with all 200 captured (3.5 ms per page); resident about 250 KB per page ->
+  about 10-15 KB per page. Real documents are unchanged (the 1,444-file sweep: same 408 maximum attestations, the same one
+  broken page tree).
+- **D26.** `vector_capture_bytes()` estimates the captures (a shared table and its records counted once) and
+  `_trim_vector_cache` adds it to the indexes' bytes. Over the budget it drops captures before any index: the ones of a
+  handle that is gone, then pages without an index (other sessions first), a shared table leaving the count when its
+  last page goes; if indexes are then evicted, the captures they pinned go too (`_trim_vector_captures`). A dropped
+  capture costs a read at first use; **its duplicate-key verdicts stay in the session's attestation map, so a page read
+  before any serialization of the live handle is still table-backed after it** (what survives a serialization is the
+  map, not the capture; checked by test). Claude's call (reversible): the open does not stop at a byte cap; past 64 MiB
+  (`_OPEN_CAPTURE_BYTES`, a quarter of the budget) it still reads every page (within the 2 s budget) and drops the
+  capture, so D42 (c)'s purpose holds for every page.
+- **Review.** Neon (gemini-4-neon-high, read-only, code inlined) reviewed the plan: five memo-correctness holes (the
+  `/Resources` records must be compared on a hit; prefix and suffix records must not share one dict; failures are never
+  memoized; the rebind must not use the memo), the double verification, and that a byte cap on the open would cause
+  the bytes-only case it was meant to avoid (so the open drops captures instead). It then reviewed the diff: seven
+  findings (the memo pinned memory outside every count; an unreadable record could be published; the trim counted only a
+  page's own bytes; indexed pages' captures were left behind when their index went; the legacy caches could differ in
+  length; the open counted other tabs' captures; a bytes-only capture reported no bytes), all checked and fixed.
+- Tests (`test_vector_extgstate_wiring.py`): the pages share one table and one set of records; one resolve for the whole
+  document; the bytes of eight pages are less than twice one; a state edited in place and a `/Resources` redirected after
+  the first resolve are not served from the memo; over the budget unindexed captures go first and the verdicts stay;
+  an indexed page keeps its capture; an evicted index takes its capture; a shared table is counted once; the memo cap;
+  the open's byte cap keeps the verdicts. Six of the first eight tests are red on HEAD; the two invalidation tests guard
+  the memo.
+
+### 9.10 (f): a holder edited in place (12-17, D42)
+
+`xref_set_key_exact` keeps the holder's xref offset (measured 284 -> 284, no dirty flag), so the file proof lexes the
+bytes the file had. The writer API cannot create a repeated key, so those bytes can only over-refuse (a state whose old
+bytes repeated a key stays refused after the edit collapsed it); a key added by the edit is not in them, a state the
+edit links to is lexed at its own offset, and a new indirect object has no offset and goes to the attestation map.
+No producer change: clearing the offset needs a MuPDF internal write, and comparing lexed names with live keys would
+make every edited page attestation-only and empty its table. Pinned by `test_f_*` in test_vector_extgstate_capture.py;
+Neon (12-17) found no counter-example and asked for the two link/inline tests, which were added.
+
+Final tree (e)+(f), 12-17 night: whole suite 18,582 passed, 0 failed (stamp 3ed025fd1947); click latency on before.pdf p1, two idle runs (impl_d42 click_latency_d42.py): 3 pt max 41-56 ms (gate 60), 30 pt max 104-108 ms (gate 120), no evictions, no unresolved clicks.

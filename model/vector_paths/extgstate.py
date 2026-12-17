@@ -15,6 +15,7 @@ import logging
 import math
 import numbers
 import struct
+import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -232,9 +233,78 @@ class ExtGStateDeps:
 
 @dataclass(frozen=True)
 class ExtGStateCapture:
+    """``own_bytes``: an estimate of the memory this capture holds alone; ``shared``: the :class:`_MemoEntry` whose table
+    and dependency records it reuses (counted once for all the pages that share it), else None."""
+
     table: ExtGStateTable
     digest: bytes
     deps: ExtGStateDeps
+    own_bytes: int = field(default=0, compare=False)
+    shared: Any = field(default=None, compare=False, repr=False)
+
+
+class _MemoEntry:
+    """What every page that shares one indirect ``/Resources`` object shares: the frozen table, its digest and the
+    records of the objects read below ``/Resources`` (the ExtGState dictionary, the states, the containers lexed)."""
+
+    __slots__ = ("attested_only", "chain", "digest", "nbytes", "refusals", "suffix", "table")
+
+    def __init__(self, chain: tuple[Any, ...], suffix: dict[int, tuple[Any, ...]], attested_only: bool, refusals: int) -> None:
+        self.chain = chain  # the records of the references from the page's /Resources to the dictionary
+        self.suffix = suffix
+        self.attested_only = attested_only
+        self.refusals = refusals
+        self.table: ExtGStateTable = EMPTY_EXTGSTATE
+        self.digest = b""
+        self.nbytes = 0
+
+
+class ResourcesMemo:
+    """Captures that share an indirect ``/Resources`` object resolve it once (B7 drafts 6c (e)).  Valid for ONE live
+    handle and published revision (the model makes one per stamp).  A hit is not trusted by itself: the capture that
+    used it runs the identity check over all its records, and the caller then resolves again without the memo when that
+    fails (:func:`capture_extgstate` reports ``used``)."""
+
+    MAX_BYTES = 16 << 20  # what the memo itself may pin; the captures that use an entry hold it on their own
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[tuple[int, ...], bool], _MemoEntry] = {}
+        self.hits = 0
+        self.nbytes = 0
+
+    def publish(self, key: tuple[tuple[int, ...], bool], entry: _MemoEntry) -> None:
+        """Keep ``entry`` for the pages after it; past ``MAX_BYTES`` the memo starts over (a page that holds an entry
+        keeps it alive, so this only stops the memo pinning tables no capture holds any more)."""
+        old = self.entries.pop(key, None)
+        if old is not None:
+            self.nbytes -= old.nbytes
+        if self.nbytes + entry.nbytes > self.MAX_BYTES:
+            self.clear()
+        self.entries[key] = entry
+        self.nbytes += entry.nbytes
+
+    def discard(self, entry: _MemoEntry) -> None:
+        for key in [k for k, v in self.entries.items() if v is entry]:
+            self.nbytes -= self.entries.pop(key).nbytes
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self.nbytes = 0
+
+
+def _record_bytes(record: tuple[Any, ...]) -> int:
+    """A rough resident size of one dependency record (tuple, reals, 32-byte digest, a few ints)."""
+    reals = record[6] if len(record) > 6 and record[6] else ()
+    return sys.getsizeof(record) + 65 + sys.getsizeof(reals) + 56 * len(reals) + 84
+
+
+def _table_bytes(table: ExtGStateTable) -> int:
+    if not table:
+        return 0
+    total = sys.getsizeof(table) + 232  # the proxy and its dictionary
+    for name, update in table.items():
+        total += sys.getsizeof(name) + sys.getsizeof(update) + 24 * sum(value is not None for value in update) + 64
+    return total
 
 
 def _print_tight(mu: Any, obj: Any) -> bytes:
@@ -306,8 +376,13 @@ def capture_extgstate(
     *,
     attestations: ExtGStateAttestations | None,
     serialized: bool,
+    memo: ResourcesMemo | None = None,
 ) -> ExtGStateCapture:
     """Resolve the page's table once and record every input the resolve read (design 9.1, 9.2).
+
+    ``memo`` (6c (e)): pages that share an indirect ``/Resources`` object reuse the table and the records of the first
+    one that resolved it, when the references down to it and the map's refusal count are unchanged; the caller verifies
+    the whole capture (:func:`identity_holds`) and retries without the memo when it does not hold.
 
     ``serialized``: the handle was produced by the session serializing (a delete draft, an Undo/Redo candidate): no
     file proof runs and ``attestations`` decides each admitted state, a miss making the page over budget.  Otherwise
@@ -315,20 +390,39 @@ def capture_extgstate(
     Over budget or unreadable: the EMPTY table (bytes-only), logged."""
     from fitz import mupdf
 
-    resolver = _Resolver(mupdf, None, attestations=attestations, serialized=serialized)
+    resolver = _Resolver(mupdf, None, attestations=attestations, serialized=serialized, memo=memo)
+    hit = fresh = None
     try:
         resolver.pdf = mupdf.pdf_document_from_fz_document(doc.this)
-        table = frozen_table(resolver.resolve(page_xref))
+        resolved = resolver.resolve(page_xref)
+        hit, fresh = resolver.hit, resolver.fresh
+        table = hit.table if hit is not None else frozen_table(resolved)  # a hit's table is already frozen
     except _OverBudget as exc:
+        hit = fresh = None
         logger.info("ExtGState snapshot of page xref %d over budget (bytes-only): %s", page_xref, exc)
         table = EMPTY_EXTGSTATE
     except (mupdf.FzErrorBase, RuntimeError, ValueError) as exc:
+        hit = fresh = None
         logger.debug("ExtGState snapshot of page xref %d unreadable (bytes-only): %s", page_xref, exc)
         table = EMPTY_EXTGSTATE
-    deps = ExtGStateDeps(
-        tuple(resolver.deps.values()), serialized, attestations.refusals if attestations is not None else 0, attestations,
-    )
-    return ExtGStateCapture(table, _digest_of_frozen(table), deps)
+    refusals = attestations.refusals if attestations is not None else 0
+    shared = hit
+    if fresh is not None and memo is not None and resolver.memo_key is not None:
+        # the first resolve of this /Resources: publish what the pages after it may reuse, when every record in it
+        # could be read (an unreadable one never verifies: no page could reuse it)
+        fresh.table = table
+        fresh.digest = _digest_of_frozen(table)
+        fresh.refusals = refusals
+        fresh.attested_only = resolver.attested_only
+        fresh.nbytes = _table_bytes(table) + sum(_record_bytes(r) for r in fresh.suffix.values())
+        if all(r[-1] is not None for r in fresh.suffix.values()):
+            memo.publish(resolver.memo_key, fresh)
+        shared = fresh
+    deps = ExtGStateDeps(tuple(resolver.deps.values()), serialized, refusals, attestations)
+    digest = shared.digest if shared is not None else _digest_of_frozen(table)
+    own = 8 * len(deps.objects) + (0 if shared is not None else _table_bytes(table))
+    own += sum(_record_bytes(r) for num, r in resolver.deps.items() if shared is None or shared.suffix.get(num) is not r)
+    return ExtGStateCapture(table, digest, deps, own, shared)
 
 
 def identity_holds(
@@ -388,11 +482,20 @@ def _lex_header(mu: Any, buffer: Any, count: int, first: int) -> tuple[list[tupl
 
 
 class _Resolver:
-    def __init__(self, mu: Any, pdf: Any, *, attestations: ExtGStateAttestations | None, serialized: bool) -> None:
+    def __init__(
+        self, mu: Any, pdf: Any, *, attestations: ExtGStateAttestations | None, serialized: bool,
+        memo: ResourcesMemo | None = None,
+    ) -> None:
         self.mu = mu
         self.pdf = pdf
         self.attestations = attestations
         self.serialized = serialized
+        self.memo = memo
+        self.memo_key: tuple[tuple[int, ...], bool] | None = None
+        self.hit: _MemoEntry | None = None  # the memo entry this resolve reused
+        self.fresh: _MemoEntry | None = None  # the entry this resolve fills for the memo (published by the caller)
+        self.suffix_deps: dict[int, tuple[Any, ...]] | None = None  # records of everything read below /Resources
+        self.resources_chain: list[int] = []  # the numbers of the references from /Resources to its dictionary
         self.deps: dict[int, tuple[Any, ...]] = {}
         self.inflated = 0
         self.lexed = 0
@@ -401,19 +504,24 @@ class _Resolver:
 
     def _note(self, num: int, gen: int = 0, resolved: Any = None) -> None:
         """Record one indirect object the resolve dereferenced or lexed (design 9.2)."""
-        if num in self.deps:
-            return
-        try:
-            self.deps[num] = _fingerprint(self.mu, self.pdf, num, gen, resolved)
-        except (self.mu.FzErrorBase, RuntimeError, ValueError) as exc:
-            logger.debug("ExtGState dependency %d %d R unreadable (its identity misses): %s: %s", num, gen, type(exc).__name__, exc)
-            self.deps[num] = _unreadable(num, gen)
+        record = self.deps.get(num)
+        if record is None:
+            try:
+                record = _fingerprint(self.mu, self.pdf, num, gen, resolved)
+            except (self.mu.FzErrorBase, RuntimeError, ValueError) as exc:
+                logger.debug("ExtGState dependency %d %d R unreadable (its identity misses): %s: %s", num, gen, type(exc).__name__, exc)
+                record = _unreadable(num, gen)
+            self.deps[num] = record
+        if self.suffix_deps is not None:  # an object the page itself read first is still part of what the table read
+            self.suffix_deps.setdefault(num, record)
 
-    def _direct(self, obj: Any) -> Any:
+    def _direct(self, obj: Any, chain: list[int] | None = None) -> Any:
         mu = self.mu
         seen: set[tuple[int, int]] = set()
         while mu.pdf_is_indirect(obj):
             ref = (mu.pdf_to_num(obj), mu.pdf_to_gen(obj))
+            if chain is not None:
+                chain.append(ref[0])
             if ref in seen:
                 self._note(*ref)
                 return None
@@ -443,7 +551,8 @@ class _Resolver:
             resources = mu.pdf_dict_gets(page, "Resources")
             if mu.pdf_is_indirect(resources) or not mu.pdf_is_null(resources):
                 path = () if mu.pdf_is_indirect(resources) else ("Resources",)
-                return self._direct(resources), path
+                self.resources_chain = []
+                return self._direct(resources, self.resources_chain), path
             parent = mu.pdf_dict_gets(page, "Parent")
             if not mu.pdf_is_indirect(parent):
                 return None, ()
@@ -462,6 +571,29 @@ class _Resolver:
         resources, path = self._resources(mu.pdf_load_object(self.pdf, page_xref))
         if resources is None or not mu.pdf_is_dict(resources):
             return EMPTY_EXTGSTATE
+        if self.memo is None or path or not self.resources_chain:
+            return self._resolve_states(resources, path)
+        key = (tuple(self.resources_chain), self.serialized)
+        chain = tuple(self.deps.get(num) for num in self.resources_chain)
+        refusals = self.attestations.refusals if self.attestations is not None else 0
+        entry = self.memo.entries.get(key)
+        if entry is not None and entry.chain == chain and entry.refusals == refusals:
+            self.memo.hits += 1
+            self.hit = entry
+            for num, record in entry.suffix.items():
+                self.deps.setdefault(num, record)
+            self.attested_only = entry.attested_only
+            return entry.table
+        self.memo_key = key
+        self.fresh = _MemoEntry(chain, {}, False, 0)
+        self.suffix_deps = self.fresh.suffix
+        try:
+            return self._resolve_states(resources, path)
+        finally:
+            self.suffix_deps = None
+
+    def _resolve_states(self, resources: Any, path: tuple[str, ...]) -> ExtGStateTable:
+        mu = self.mu
         ref = mu.pdf_dict_gets(resources, "ExtGState")
         states = self._direct(ref)
         if states is None or not mu.pdf_is_dict(states):
