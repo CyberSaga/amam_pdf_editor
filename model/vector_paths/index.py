@@ -62,7 +62,7 @@ _HOW = ("replace", "add", "toggle")
 
 
 def _cached(index: VectorIndex) -> dict:
-    """Per-index derived arrays (an index never changes after the scan): computed once, not per query (50 ms gate)."""
+    """Per-index derived arrays (an index never changes after the scan): computed once, not per query."""
     cache = index.__dict__.get("_query_cache")
     if cache is None:
         cache = index.__dict__["_query_cache"] = {}

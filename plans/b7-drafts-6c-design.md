@@ -344,7 +344,8 @@ finding was checked against the code before it was taken; all eight hold. C-n = 
   index's table" fallback is dropped (it would disable C-4's raw-write check). Step 0 adds the worst case: 4,096
   indirect states saved with `use_objstms=1`, budget 10 ms per resolve. The click-latency re-measure on before.pdf
   (95.6 % of rows now probed) is a gate before commit 3: max 50 ms at 3 pt, 107 ms at 30 pt (D12), else the probe
-  for strokes stays off on that page class and the number goes in this file.
+  for strokes stays off on that page class and the number goes in this file. WIDENED 12-17 (D42, owner): the gate is
+  now 60 ms at 3 pt and 120 ms at 30 pt and the probe stays on for every page class (section 9.8).
 
 Ordering after rev 2: commit 1 = resolver alpha, attestation map, one-pass object streams, scanners, schema 4,
 transport (R2, R7, digest unit test); commit 2 = probe alpha with the pre-allocated resource and the bytes-only alpha
@@ -488,3 +489,42 @@ Found by the re-review of f3110b7b and a probe on the acceptance files; fixed in
 
 Commit 2 = 371a5642, commit 3 as in D41. The review found no wrong hit, no stale capture reused after a write, no eviction or rescan loop and no thread-safety problem; one must-fix (a plan or commit identity miss refused STALE with no log line) is fixed with a log and a test. Open, owner-gated before the flag (TODOS, D41): the click-latency gate is red by margin on the lane since commit 1; the identity check at 4,096 plain states is 52.6 ms; the D40 (a) premise (capture when the page index is built) does not hold in vector mode; `/LC 1.0` after a MuPDF write is an app-wide serializer bug; R8's offset-0 premise was wrong for `xref_set_key_exact` (measured, test pins it).
 Idle-machine numbers (12-17, two runs): issue840 page 1 capture 24.5 / 23.9 ms, identity check 3.6 / 3.5 ms; 4,096 states with object streams capture 221-224 ms (54 us per state), identity check 33 ms; plain objects capture 260-283 ms, identity check 33-34 ms in the first run and 52.6 ms in the implementer's. Unchanged from 9.6: the earlier slow numbers were machine noise.
+
+### 9.8 After the owner rulings (12-17, D42): the gate widened, every page captured at open
+
+- **(a) Gate widened; the stroke probe stays on.** C-8's click-latency gate on before.pdf page 1 (414,510 rows, 95.6 %
+  of them probed) is 60 ms at 3 pt and 120 ms at 30 pt instead of 50 / 107. Measured on the final code (three runs of
+  the 205-point D12 method, `select` alone and the production pair `vector_index_current` + `select`): 3 pt max
+  47.6-55.4 ms, 30 pt max 103.4-107.6 ms, medians 23 and 59 ms; all inside the new numbers (3 pt margin 4.6 ms, 30 pt
+  margin 12.4 ms). The worst click is still the one dense cell where 99 rows are probed. No tracked test or script
+  pinned 50 / 107 (the gate lived in this file and the scratchpad scripts), so only this file changes.
+- **(c) Every page is captured at open.** `PDFModel.open_pdf` calls `_capture_vector_pages_at_open` right after the
+  session is registered: one `_vector_capture(page, recapture=False)` per page, before the render worker snapshot, Save,
+  print, OCR, a text commit, a delete on another page or a structural undo can serialize the live handle (design 9.6,
+  D40 (1)). A failed page is logged at WARNING (`open-time ExtGState capture of page N failed`) and the open and the
+  other pages go on. It runs only while `PDF_EDITOR_VECTOR_EDIT` is on, like the early capture it completes (Claude's reversible call; with
+  the flag off the open costs one environment read). The
+  early capture in `ensure_page_index_built` stays (idempotent per revision). The reopen after Save is not captured
+  again: the attestation map (keyed by state name and print digest) already holds the verdicts the open recorded and
+  a Save writes the same prints, so a page first captured on the reopened handle reads the file as written.
+  `import_session_transfer` (a detached window) is not captured (Claude's reversible call): `capture_session_transfer_bytes` writes
+  `garbage=0` without object streams, so the imported pages keep their tables after a serialization anyway (probe in the
+  review: with and without an import-time capture the tables survive; raw object-stream bytes would lose them).
+- **Whole-document cost (12-17, dev machine, not measured before):** before.pdf 1 page 2 ms; issue840 2 pages 61 ms
+  (page 1 31 ms, 408 states); office-report-23p 8 ms; hvac-dwg 50 pages 93 ms; test-large-file 402 pages 245 ms.
+  All 1,444 files of `test_files/mozilla-pdf` under 30 MB (3.2 s in all): worst issue20722 222 pages 398 ms, intelisa
+  424 pages 273 ms, issue16485 636 pages 114 ms; one page of `Pages-tree-refs.pdf` fails to capture (broken page tree,
+  logged, the open succeeds). The attestation map keeps one verdict per (name, print digest), shared across pages: the
+  most any file recorded is 408 (issue840) of 8,192, so the cap does not bind on this corpus.
+- **Bounds added after the review (12-17).** The first version had no limit: a file whose pages all share one dense
+  table (408 indirect states in object streams, synthetic) took 24.6-30.7 ms per page on the GUI thread (50 pages 1.2 s,
+  200 pages 6.1 s, about 2 minutes at the 5,000-page limit) and kept about 230 KB of captures per page; and 10,000
+  distinct states against the 8,192 map cap filled the map in page order at open, so the pages past the cap went EMPTY
+  for the whole session (before (c) only clicked pages used entries). Now `_capture_vector_pages_at_open` stops after
+  `_OPEN_CAPTURE_BUDGET_S` = 2 s, and when `len(map) + MAX_STATE_ENTRIES` would pass the map's limit (a full map makes the
+  next page EMPTY), each stop logged once at INFO; the pages left are captured on first use as before (and are then
+  bytes-only if a serialization came first, the same limit as before (c)). Not built, before the flag (TODOS, with (e)):
+  a memo by `/Resources` xref so pages that share a table resolve it once, and the captures' memory outside D26's budget.
+- Tests (`test_vector_extgstate_wiring.py`): `test_open_captures_every_page_before_any_serialization_of_the_live_handle`
+  (two object-stream pages with their own states; red on the unfixed model: no capture existed at open), the flag-off
+  control, the failing-page test, the time budget (`_OPEN_CAPTURE_BUDGET_S`) and the nearly-full-map stop.

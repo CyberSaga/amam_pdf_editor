@@ -15,6 +15,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -326,6 +327,9 @@ OptimizeOutputCredentials = pdf_optimizer.OptimizeOutputCredentials
 # or render. These cap the worst case; they do not affect any realistic document.
 _MAX_PDF_BYTES = 512 * 1024 * 1024  # 512 MB
 _MAX_PAGES = 5_000
+#: D42 (c): wall-clock the open-time ExtGState capture of the whole document may use (the object walk beside it is
+#: capped at about 1 s); the pages past it are captured on first use as before.
+_OPEN_CAPTURE_BUDGET_S = 2.0
 # MuPDF can report 0 pages for a file other readers parse fine (e.g. a /Prev loop).
 _ZERO_PAGE_MESSAGE = "無法讀取來源檔案：MuPDF 讀到 0 頁（檔案結構可能損毀），已拒絕處理以免覆蓋或遺漏內容: {path}"
 # _MAX_PIXMAP_PX is re-exported here for backward compatibility: external callers
@@ -2127,6 +2131,9 @@ class PDFModel:
             self._path_to_session_id[canonical_path] = session_id
             self._active_session_id = session_id
             self.tools.on_session_open(session_id, doc)
+            # B7 drafts 6c (D42 (c)): every page's ExtGState table is read now, before any later serialization of the
+            # live handle can rewrite the xref entries the file proof reads.
+            self._capture_vector_pages_at_open()
 
             # 文字方塊索引改由 Controller 分批建立（方向 B），開檔不阻塞
             # self.block_manager.build_index(self.doc)
@@ -2242,6 +2249,37 @@ class PDFModel:
         if self.block_manager.page_state(page_idx) in {"missing", "stale"}:
             self.block_manager.rebuild_page(page_idx, self.doc)
         self._capture_vector_page_early(page_num)
+
+    def _capture_vector_pages_at_open(self) -> None:
+        """B7 drafts 6c (D42 (c), design 9.6 D40 (1)): capture the ExtGState table of EVERY page of the document just
+        opened, before anything serializes the live handle (the render worker snapshot, Save, print, OCR, a text commit,
+        a delete on another page, a structural undo).  A page whose first capture comes after such a serialization can no
+        longer be proved from the file and is bytes-only for its revision; recapturing at click does not help it, so the
+        read happens here and not on first use.  Only while vector editing is on (the flag); one page's failure is logged
+        and never stops the open or the other pages (a failed page is captured again, or is bytes-only, on first use).
+        Bounded (review of D42): it stops after ``_OPEN_CAPTURE_BUDGET_S`` seconds, and when the attestation map is too
+        full to take one more page of the largest table (a full map makes the next page EMPTY for the whole session, so
+        the pages left are captured on first use instead); either stop is logged once with the page it stopped at."""
+        from model.vector_paths.extgstate import MAX_STATE_ENTRIES
+        from utils.feature_flags import vector_edit_enabled
+
+        if not vector_edit_enabled() or not self.doc:
+            return
+        attestations = self._vector_attestations()
+        started = time.monotonic()
+        failures = 0
+        for page_num in range(1, len(self.doc) + 1):
+            if time.monotonic() - started > _OPEN_CAPTURE_BUDGET_S:
+                logger.info("open-time ExtGState capture stopped before page %s: %.1f s spent", page_num, _OPEN_CAPTURE_BUDGET_S)
+                break
+            if len(attestations) + MAX_STATE_ENTRIES > attestations.limit:
+                logger.info("open-time ExtGState capture stopped before page %s: the attestation map is nearly full", page_num)
+                break
+            try:
+                self._vector_capture(page_num, recapture=False)
+            except Exception:  # noqa: BLE001 - opening never fails for the vector table
+                failures += 1
+                logger.warning("open-time ExtGState capture of page %s failed", page_num, exc_info=failures == 1)
 
     def _capture_vector_page_early(self, page_num: int) -> None:
         """B7 drafts 6c (design 9.6 "commit 3 must" (a), D40): capture the page's ExtGState table when its page index
@@ -4926,7 +4964,7 @@ class PDFModel:
         cache = self._vector_index_cache()
         cache.pop(page_num, None)
         if hasattr(index, "paths"):
-            vector_queries.warm(index)  # the first click pays no array build (50 ms gate)
+            vector_queries.warm(index)  # the first click pays no array build
         cache[page_num] = (self.handle_generation, self.content_revision, index)
         self._trim_vector_cache()
         return True

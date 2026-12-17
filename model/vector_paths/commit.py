@@ -514,7 +514,7 @@ def _run(
         from model.vector_paths import index as vector_queries
 
         if hasattr(plan.derived, "paths"):
-            vector_queries.warm(plan.derived)  # the first click after the delete pays no array build (50 ms gate)
+            vector_queries.warm(plan.derived)  # the first click after the delete pays no array build
         prepared = PreparedDraft(
             session_id, source, generation, revision, token, page_num, draft, plan.derived, history,
         )

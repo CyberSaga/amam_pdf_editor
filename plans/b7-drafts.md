@@ -71,3 +71,4 @@
 - 12-15: owner adopted A + B (D39); 6c design rev 3 = section 9; commit 1 per 9.5 next.
 - 12-16: 6c commit 1 = dcbf7cd0 (implementer, Opus), review fixes f3110b7b (F1-F5, N1-N4); whole suite green on both (18,431 and 18,451 passed, 0 failed, 26 skipped). Re-review (Opus, high): ship with fixes, R1 plus the live-handle serialization finding; both fixed in the next commit (D40, design 9.6), commit 2 and 3 not started. Nothing pushed.
 - 12-17: 6c commit 2 = 371a5642 (probe draws alpha, bytes-only alpha gate); commit 3 production wiring done and reviewed (D41); click-latency gate red by margin since commit 1, owner items in TODOS; flag off.
+- 12-17: owner ruled 6c (a) widen the click-latency gate to 60/120 ms with the stroke probe on, (c) capture every page at open (D42); (b) and (d) not built (Claude, D42). Explainer pages: new artifacts e1c42f5a (rulings) and 27b10cee (progress). Built 12-17: (a) and (c), design 9.8, uncommitted.

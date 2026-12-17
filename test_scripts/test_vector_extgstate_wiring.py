@@ -760,6 +760,92 @@ def test_a_page_captured_when_its_index_is_built_keeps_its_table_after_the_live_
     assert _click(model, OFF_LINE, 1.0) is not None and _picked(model) == 0
 
 
+def _objstm_two_pages(tmp_path: Path) -> Path:
+    """Two pages, each with its OWN state object in an object stream (page 1 /LW 8, page 2 /LW 6): the attestation
+    map is keyed by (name, print digest), so a verdict recorded for one page cannot stand in for the other."""
+    data = _raw_pdf(
+        [("<< /ExtGState << /GS1 3 0 R >> >>", 0), ("<< /ExtGState << /GS1 4 0 R >> >>", 1)],
+        [_body(GS_LINE_ROWS), _body(GS_LINE_ROWS)],
+        ("<< /Type /ExtGState /LW 8 >>", "<< /Type /ExtGState /LW 6 >>"),
+    )
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        out = doc.tobytes(use_objstms=1)
+    path = tmp_path / "objstm2.pdf"
+    path.write_bytes(out)
+    return path
+
+
+def test_open_captures_every_page_before_any_serialization_of_the_live_handle(qapp, tmp_path, monkeypatch):
+    """D42 (c): a page nobody has clicked yet is still table-backed after a Save-like serialization of the live handle,
+    because the open read every page's table first (no ``ensure_page_index_built``, no click, no scan before it)."""
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
+    path = _objstm_two_pages(tmp_path)
+    model = PDFModel()
+    _KEEP.append(model)
+    model.open_pdf(str(path))
+    assert sorted(model._vector_capture_cache()) == [1, 2]
+    doc_bytes.serialize_in_memory(model.doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    for page, width in ((2, 6.0), (1, 8.0)):
+        index = _scan(qapp, model, page=page)
+        assert dict(index.extgstate) == {b"/GS1": (width, None, None, None, None, None)}, page
+
+
+def test_open_captures_nothing_while_vector_editing_is_off(qapp, tmp_path, monkeypatch):
+    monkeypatch.delenv("PDF_EDITOR_VECTOR_EDIT", raising=False)
+    path = _objstm_two_pages(tmp_path)
+    model = PDFModel()
+    _KEEP.append(model)
+    model.open_pdf(str(path))
+    assert model._vector_capture_cache() == {}
+
+
+def test_open_capture_stops_at_its_time_budget_and_leaves_the_rest_to_first_use(qapp, tmp_path, monkeypatch, caplog):
+    import model.pdf_model as pdf_model
+
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
+    monkeypatch.setattr(pdf_model, "_OPEN_CAPTURE_BUDGET_S", -1.0)
+    path = _objstm_two_pages(tmp_path)
+    model = PDFModel()
+    _KEEP.append(model)
+    with caplog.at_level(logging.INFO, logger="model.pdf_model"):
+        model.open_pdf(str(path))
+    assert model._vector_capture_cache() == {}
+    assert any("open-time ExtGState capture stopped before page 1" in r.getMessage() for r in caplog.records)
+    assert model._vector_capture(2, recapture=False) is not None  # first use still captures
+
+
+def test_open_capture_stops_before_the_attestation_map_could_fill(qapp, tmp_path, monkeypatch, caplog):
+    """A full map makes the next page's table EMPTY for the whole session, so the open stops short of that."""
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
+    monkeypatch.setattr("model.vector_paths.extgstate.MAX_STATE_ENTRIES", 8192)  # the first page's one verdict leaves no room for another full page
+    path = _objstm_two_pages(tmp_path)
+    model = PDFModel()
+    _KEEP.append(model)
+    with caplog.at_level(logging.INFO, logger="model.pdf_model"):
+        model.open_pdf(str(path))
+    assert sorted(model._vector_capture_cache()) == [1]
+    assert any("attestation map is nearly full" in r.getMessage() for r in caplog.records)
+
+
+def test_open_survives_a_page_whose_capture_fails_and_logs_it(qapp, tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
+    real = PDFModel._vector_capture
+
+    def flaky(self, page_num, *, recapture):
+        if page_num == 1:
+            raise RuntimeError("unreadable page")
+        return real(self, page_num, recapture=recapture)
+
+    monkeypatch.setattr(PDFModel, "_vector_capture", flaky)
+    path = _objstm_two_pages(tmp_path)
+    model = PDFModel()
+    _KEEP.append(model)
+    with caplog.at_level(logging.WARNING, logger="model.pdf_model"):
+        model.open_pdf(str(path))
+    assert sorted(model._vector_capture_cache()) == [2]  # the failure of page 1 did not stop page 2
+    assert any("open-time ExtGState capture of page 1 failed" in r.getMessage() for r in caplog.records)
+
+
 # ------------------------------------------------------------------------------------------------ controller click path
 
 
