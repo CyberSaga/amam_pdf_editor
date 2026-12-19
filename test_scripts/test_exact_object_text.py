@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import gc
 import hashlib
+import inspect
 import logging
 import os
 import sys
@@ -1705,7 +1706,7 @@ _SET_KEY_METHODS = {name for name in _PYMUPDF_SET_KEY_CALLERS.values() if name}
 def test_the_guarded_methods_are_every_pymupdf_caller_of_xref_set_key() -> None:
     """Pins the list above to the installed PyMuPDF: a version that adds or
     moves a caller fails here until the list (and the model) is reviewed."""
-    tree = ast.parse(Path(fitz.Document.xref_set_key.__code__.co_filename).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(inspect.unwrap(fitz.Document.xref_set_key).__code__.co_filename).read_text(encoding="utf-8"))
 
     def callers_of(names: set[str]) -> set[str]:
         found: set[str] = set()

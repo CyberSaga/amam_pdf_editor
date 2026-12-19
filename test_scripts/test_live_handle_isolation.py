@@ -70,6 +70,13 @@ def _source_bytes(kind: str) -> bytes:
     doc.new_page().insert_text((72, 200), "page two")
     if kind == "plain":
         data = doc.tobytes(garbage=0)
+    elif kind == "objstm":
+        # Objects live inside /ObjStm containers (xref entry type 'o'), the layout a serialization of the live
+        # handle may rewrite (D40); the classic fixtures never exercise it.
+        data = doc.tobytes(garbage=0, use_objstms=1)
+        assert b"/ObjStm" in data, "fixture: object streams expected"
+        doc.close()
+        return data
     else:
         data = doc.tobytes(
             garbage=0,
@@ -106,9 +113,28 @@ def _assert_grafted_widget(doc: fitz.Document) -> None:
     assert _widget_parent(doc) == ("null", "null")
 
 
-def _live_state(doc: fitz.Document) -> tuple[str, tuple[str, ...], bool]:
-    objects = tuple(doc.xref_object(x, compressed=False) for x in range(1, doc.xref_length()))
-    return doc.pdf_trailer(), objects, bool(doc.is_dirty)
+def _live_state(doc: fitz.Document) -> tuple[str, tuple[str, ...], tuple[bytes, ...], bool]:
+    """What a reader may NEVER change: trailer, every object's text, every stream's raw bytes, ``is_dirty``."""
+    count = doc.xref_length()
+    objects = tuple(doc.xref_object(x, compressed=False) for x in range(1, count))
+    streams = tuple(doc.xref_stream_raw(x) if doc.xref_is_stream(x) else b"" for x in range(1, count))
+    return doc.pdf_trailer(), objects, streams, bool(doc.is_dirty)
+
+
+def _live_layout(doc: fitz.Document) -> tuple[tuple[object, ...], ...]:
+    """Where each object lives: xref entry type, generation, offset, stream offset, loaded stream buffer.
+
+    A serialization of the live handle may move these (it can pack objects into object streams or rewrite the
+    table) without changing any object's content.  Compared apart from ``_live_state`` for that reason.
+    """
+    from fitz import mupdf  # noqa: PLC0415
+
+    pdf = mupdf.pdf_document_from_fz_document(doc.this)
+    rows = []
+    for xref in range(1, doc.xref_length()):
+        entry = mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, xref)
+        rows.append((xref, entry.type, entry.gen, entry.ofs, entry.stm_ofs, entry.stm_buf is not None and bool(entry.stm_buf)))
+    return tuple(rows)
 
 
 def _open_copy(path: Path) -> fitz.Document:
@@ -122,7 +148,7 @@ def _open_model(kind: str, tmp_path: Path) -> PDFModel:
     path = tmp_path / f"{kind}.pdf"
     path.write_bytes(_source_bytes(kind))
     pdf_model = PDFModel()
-    pdf_model.open_pdf(str(path), password=USER_PW if kind != "plain" else None)
+    pdf_model.open_pdf(str(path), password=USER_PW if kind == "aes_repaired" else None)
     live = pdf_model.doc
     assert live is not None
     # The fixture must be able to fail: the live handle carries what the test checks.
@@ -133,12 +159,16 @@ def _open_model(kind: str, tmp_path: Path) -> PDFModel:
         # 1.27.1), so the custom key goes on the live trailer itself.
         live.xref_set_key(-1, TRAILER_KEY, f"({TRAILER_VALUE})")
     assert _widget_parent(live)[0] == "xref", "fixture: widget /P missing on the live handle"
-    assert live.xref_get_key(-1, TRAILER_KEY) == ("string", TRAILER_VALUE)
+    if kind == "objstm":
+        # The fixture must be able to fail here too: the handle really holds objects inside object streams.
+        assert any(entry[1] == "o" for entry in _live_layout(live)), "fixture: no object-stream member on the handle"
+    else:
+        assert live.xref_get_key(-1, TRAILER_KEY) == ("string", TRAILER_VALUE)
     pdf_model.tools.watermark.add_watermark(pages=[1], text="B7 DRAFT")
     return pdf_model
 
 
-@pytest.fixture(params=["plain", "aes_repaired"])
+@pytest.fixture(params=["plain", "aes_repaired", "objstm"])
 def model(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[PDFModel]:
     pdf_model = _open_model(request.param, tmp_path)
     try:
@@ -346,6 +376,26 @@ HELPER_READERS = {
     "build_working_doc_for_optimized_copy": _optimize_working_doc,
 }
 
+# Readers that serialize the live handle: MuPDF may rewrite the handle's xref LAYOUT (entry types, offsets, where
+# an object stream member lives) while no object's content changes (measured 1.27.1, objstm fixture: all of these
+# move it; the classic fixtures never do).  Every other reader must leave the layout alone too.  A reader joins
+# this set only on measurement; the content (``_live_state``) is strict for all of them either way (D15, D40).
+LAYOUT_MOVERS = frozenset(
+    {
+        "build_pdf_audit_report",
+        "build_working_doc_for_optimized_copy",
+        "capture_optimize_source",
+        "capture_print_snapshot_bytes",
+        "capture_published_snapshot",
+        "capture_session_transfer_bytes",
+        "capture_worker_snapshot_bytes",
+        "compose_merged_document",
+        "current_document_size_bytes",
+        "save_optimized_copy",
+        "write_pruned_live_copy",
+    }
+)
+
 
 # Inventory entries the purity matrix does not drive here, with the reason.
 EXEMPT_READERS: dict[str, str] = {
@@ -360,6 +410,8 @@ EXEMPT_READERS: dict[str, str] = {
     "submit_ocr_page": "queues an OCR result; the write is drain_pending_ocr's",
     "drain_pending_ocr": "a writer: takes its own lease for each OCR write",
     "doc": "the live-handle accessor property, not a reader entry point",
+    "prepare_derived_document": "WatermarkTool: bakes into a new derived document, not the live handle",
+    "prepare_doc_for_save": "WatermarkTool: a save-side hook of the gated save entries (write-effect guard)",
 }
 
 
@@ -389,10 +441,29 @@ def test_reader_matrix_covers_the_reader_inventory() -> None:
 def test_reader_leaves_the_live_handle_unchanged(model: PDFModel, tmp_path: Path, reader: str) -> None:
     live = model.doc
     before = _live_state(live)
+    layout = _live_layout(live)
     (READERS | HELPER_READERS)[reader](model, tmp_path)
     assert model.doc is live
     assert _live_state(live) == before
+    if reader not in LAYOUT_MOVERS:
+        assert _live_layout(live) == layout, f"{reader} moved the xref layout of the live handle"
     _assert_keep_save_still_reads(live, tmp_path)
+
+
+@pytest.mark.parametrize("reader", sorted(LAYOUT_MOVERS))
+def test_layout_movers_really_move_the_object_stream_layout(tmp_path: Path, reader: str) -> None:
+    """The layout half of the matrix can fail: on the objstm fixture each listed reader changes the layout, and
+    only the layout (a stale entry here means the reader no longer needs listing)."""
+    assert reader in READERS | HELPER_READERS
+    pdf_model = _open_model("objstm", tmp_path)
+    try:
+        live = pdf_model.doc
+        before, layout = _live_state(live), _live_layout(live)
+        (READERS | HELPER_READERS)[reader](pdf_model, tmp_path)
+        assert _live_state(live) == before
+        assert _live_layout(live) != layout
+    finally:
+        pdf_model.close()
 
 
 @pytest.mark.parametrize(
@@ -581,6 +652,17 @@ def test_command_record_reaches_the_next_overlay_render(model: PDFModel) -> None
     model.command_manager.record(command)
     assert model.write_gate.admissions == admissions, "the test needs a write the gate does not see"
     assert _overlay_red(model) > 1000, "record: the render read a stale cached copy"
+
+
+def test_a_write_under_a_bare_lease_reaches_the_next_overlay_render(model: PDFModel) -> None:
+    """A lease holder's direct write moves neither the admission count nor a history revision (the old key missed
+    it); ``write_epoch`` moves on lease begin and release."""
+    assert _overlay_red(model) == 0  # caches the copy
+    admissions, revision = model.write_gate.admissions, model.content_revision
+    with model.write_gate.begin("test", model.get_active_session_id()):
+        _DirectDraw(model).draw()
+    assert (model.write_gate.admissions, model.content_revision) == (admissions, revision), "the test needs a write the old key missed"
+    assert _overlay_red(model) > 1000, "the render read a stale cached copy"
 
 
 def test_cached_copy_is_closed_with_its_session(model: PDFModel) -> None:

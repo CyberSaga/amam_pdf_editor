@@ -27,6 +27,7 @@ from model.pdf_model import PDFModel  # noqa: E402
 from model.vector_paths import commit_state as cs  # noqa: E402
 from model.vector_paths.edit import plan_delete  # noqa: E402
 from model.vector_paths.scan import scan_page  # noqa: E402
+from scripts import pytest_write_guard  # noqa: E402
 from model.write_gate import (  # noqa: E402
     GATED_MODEL_METHODS,
     GATED_TOOL_METHODS,
@@ -622,6 +623,14 @@ _MUTATORS = frozenset(
     "insert_page add_highlight_annot add_underline_annot add_strikeout_annot add_rect_annot add_text_annot add_redact_annot "
     "apply_redactions set_rotation set_cropbox insert_image move_page copy_page set_flags update_object delete_annot "
     "set_rect save saveIncr".split()
+) | frozenset(
+    # G1 (doc-mutation-gate proposal 3): every mutator the runtime guard watches (scripts/pytest_write_guard.py),
+    # except names an AST scan cannot tell from a dict/list method (``.update(`` / ``.select(`` / ``.reset(``): the
+    # runtime guard alone covers those.
+    name
+    for names in pytest_write_guard.MUTATORS.values()
+    for name in names
+    if name not in {"update", "select", "reset", "update_file", "set_open", "set_name", "set_info", "set_language"}
 )
 # Free-function writers from utils/pdf_object_source (called as helper(doc, ...), not doc.method(...)).
 _EXACT_WRITERS = frozenset({"xref_set_key_exact"})

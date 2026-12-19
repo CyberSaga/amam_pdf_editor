@@ -42,6 +42,7 @@ class Lease:
     def release(self) -> None:
         if self._gate._lease is self:
             self._gate._lease = None
+            self._gate.touch()
 
     def __enter__(self) -> Lease:
         return self
@@ -60,6 +61,14 @@ class DocumentWriteGate:
         # Bumped when a gated write starts and when it ends: a cache of what the document reads like (the
         # render copy, PDFModel.cached_isolated_copy) keys on it, so a write that moves no revision still retires it.
         self.admissions = 0
+        # "The document content may have changed": moves on every admission (entry and exit), lease begin and
+        # release, CommandManager execute / record / undo / redo, an edit_count write and a handle swap.  It only
+        # ever grows, so a cache keyed on it can never see an old value again (doc-mutation-gate proposal 4.1).
+        self.write_epoch = 0
+
+    def touch(self) -> None:
+        """Record that the document content may have changed (see ``write_epoch``)."""
+        self.write_epoch += 1
 
     @property
     def active(self) -> bool:
@@ -77,6 +86,7 @@ class DocumentWriteGate:
         if self._lease is not None:
             raise WriteGateBusy(f"document is busy: {self._lease.kind}")
         self._lease = Lease(self, kind, session_id)
+        self.touch()
         return self._lease
 
     def holds(self, lease: Lease | None) -> bool:
@@ -162,6 +172,10 @@ NOT_A_WRITE_ENTRY: dict[str, str] = {
     "submit_ocr_page": "queues the result and delegates writes to drain_pending_ocr",
     "drain_pending_ocr": "waits for an idle gate, then takes its own lease for each OCR write",
     "doc": "property: the live handle accessor (retires dead handles), not a writer",
+    # G1 (doc-mutation-gate proposal): the widened mutator list reaches the watermark tool's two save-side hooks.
+    "prepare_derived_document": "bakes into a NEW derived document the caller built; the live one is not touched",
+    "prepare_doc_for_save": "runs inside the gated save entries on the document they hand it (the live handle only there); "
+    "watched by the write-effect guard (scripts/pytest_write_guard.py)",
 }
 
 
@@ -210,10 +224,12 @@ def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -
         raise WriteGateBusy(f"a {lease.kind} transaction is pinned to its session")
     gate._admitted.append(lease)
     gate.admissions += 1
+    gate.touch()
     try:
         return call()
     finally:
         gate.admissions += 1
+        gate.touch()
         gate._admitted.pop()
 
 

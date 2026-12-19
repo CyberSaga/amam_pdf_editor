@@ -1494,7 +1494,7 @@ class CommandManager:
         # or failed one (it may have written part of the document).  Unlike ``edit_count`` it
         # moves on undo and redo; the H22 slice guard compares it.  (The table cache keys on the
         # page's scratch-copy bytes instead: ``table_objects.PageInput``, H3.)
-        self.revision: int = next_revision()
+        self._revision: int = next_revision()
         # The saved marker identifies the saved STATE, not a stack length: the command
         # on top of the undo stack when mark_saved() ran (None = the empty base state).
         # A length can't tell "save -> undo -> a different edit" from the saved state,
@@ -1505,6 +1505,18 @@ class CommandManager:
         # place, possibly ones the file on disk holds (a saved edit undone), so
         # the next save back of an unsigned document must not append (CF17).
         self._rewound_since_saved = False
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    @revision.setter
+    def revision(self, value: int) -> None:
+        # Every history step moves it, so it also moves the gate's write_epoch (a step that fails half-way
+        # still counts: it may have written part of the document).
+        self._revision = value
+        if self.write_gate is not None:
+            self.write_gate.touch()
 
     @property
     def rewound_since_saved(self) -> bool:

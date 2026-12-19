@@ -466,11 +466,15 @@ def make_active_audit_cache_key(model: PDFModel) -> tuple | None:
     session = model._sessions_by_id.get(session_id)
     if session is None:
         return None
+    # ``write_epoch``, not ``edit_count``: undo and redo never change the count, so a key ending in it
+    # served the pre-undo audit after an undo (test_audit_cache_follows_undo).  Not ``content_revision``
+    # either: it misses a gated write that records no command (an annotation).
+    revision = model.write_gate.write_epoch
     source_path = model._resolve_file_backed_optimize_source(session_id)
     if source_path is not None:
         stat = source_path.stat()
-        return ("file", session_id, stat.st_size, stat.st_mtime_ns, len(model.doc), model.edit_count)
-    return ("memory", session_id, len(model.doc), model.doc.xref_length(), model.edit_count)
+        return ("file", session_id, stat.st_size, stat.st_mtime_ns, len(model.doc), revision)
+    return ("memory", session_id, len(model.doc), model.doc.xref_length(), revision)
 
 
 def blank_metadata_dict(doc: fitz.Document) -> dict[str, str]:

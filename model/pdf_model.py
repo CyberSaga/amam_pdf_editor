@@ -952,6 +952,9 @@ class PDFModel:
 
     @doc.setter
     def doc(self, value: fitz.Document | None) -> None:
+        gate = getattr(self, "write_gate", None)
+        if gate is not None:
+            gate.touch()  # a handle swap: whatever was derived from the old handle is retired
         session = self._active_session()
         if session:
             if session.doc is not value:
@@ -1436,14 +1439,13 @@ class PDFModel:
 
         For readers that run once per page (the overlay render, the overlay print):
         one whole-document serialization per document revision instead of one per
-        page.  The key is the handle (identity and ``handle_generation``), its
-        ``content_revision`` (the command manager's execute / record / undo / redo
-        move it) and the write gate's admission count, which moves when a
-        ``@gated`` / ``@gated_free`` call is admitted and when it returns
-        (``write_gate._admit``; not on ``DocumentWriteGate.begin``), including calls
-        that bump no revision (annotation tools; the controller records their
-        command afterwards).  A direct write to the handle outside both is not
-        seen.  The copy is
+        page.  The key is the handle (identity and ``handle_generation``) and the write
+        gate's ``write_epoch``, which moves on every admitted ``@gated`` call (entry and
+        exit), lease begin and release, command-manager execute / record / undo / redo,
+        ``edit_count`` write and handle swap, so it covers what ``content_revision`` and
+        the admission count did and the writes neither saw.  A direct write to the handle
+        outside all of them is not seen here; the write-effect guard of the test suite
+        (``scripts/pytest_write_guard.py``) is what finds those.  The copy is
         closed when the key changes, when its handle is retired
         (``_retire_dead_handle_results``) and on :meth:`close`; it never touches disk.
         """
@@ -1451,7 +1453,7 @@ class PDFModel:
         if doc is None:
             raise RuntimeError("沒有開啟的 PDF 文件")
         gate = getattr(self, "write_gate", None)
-        key = (id(doc), self.handle_generation, self.content_revision, getattr(gate, "admissions", 0))
+        key = (id(doc), self.handle_generation, getattr(gate, "write_epoch", 0))
         with self._reader_copies().borrow(doc, self.password_for_handle(doc), key) as copy:
             yield copy
 
@@ -1561,6 +1563,7 @@ class PDFModel:
         else:
             self._legacy_edit_count = value
             self._legacy_edit_revision = next_revision()
+        self.write_gate.touch()
 
     @property
     def content_revision(self) -> tuple[int, int]:
@@ -4708,6 +4711,7 @@ class PDFModel:
                 self._legacy_pending_edits = book[0]
                 self._legacy_fidelity_protected_pages.clear()
                 self._legacy_fidelity_protected_pages.update(book[1])
+        self.write_gate.touch()  # the swap itself: a new handle is the session's document
         if prepared.history is not None:
             history.install_prepared(prepared.history)
         if session is not None:
