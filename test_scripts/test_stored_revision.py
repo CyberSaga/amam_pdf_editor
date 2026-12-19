@@ -265,7 +265,9 @@ _SKIP_DIRS = {"__pycache__", "test_files"}
 # The test files below read a vector command's boundary as bytes (``bytes(...)``, ``in``) on the RAM form; they hold
 # until a FILE revision reaches them (steps iv-vi move them to the API).
 EXPECTED_READERS = {
-    "model/edit_commands.py": 11,  # SnapshotCommand init/chunks/execute/undo, VectorDeleteCommand chunks, dedup
+    # SnapshotCommand init/chunks/execute/undo/stored_boundaries (6b iii: the sweep's one reader), VectorDeleteCommand
+    # chunks, dedup
+    "model/edit_commands.py": 13,
     "model/vector_paths/history.py": 2,  # the candidate seam
     "test_scripts/test_stored_revision.py": 14,
     "test_scripts/test_undo_memory_budget.py": 6,  # identity asserts on dedup

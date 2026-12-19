@@ -7,6 +7,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import fitz
@@ -149,6 +150,11 @@ class EditCommand(ABC):
 
     def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
         """Return all snapshot byte objects held in RAM by this command (for unique-byte accounting)."""
+        return ()
+
+    def stored_boundaries(self) -> tuple[StoredRevision | bytes, ...]:
+        """Every whole-document boundary this command stores, in RAM or not (B7 drafts 6b, design 2.2: the
+        reachability sweep asks each one for its file).  Default: none."""
         return ()
 
 
@@ -1072,6 +1078,9 @@ class StoredRevision:
     book: MaintenanceBook | None = None
     xref_epoch: int | None = None
     page_state: dict[str, object] | None = None
+    # The private temp file holding the content (the FILE form, step iv); None for the RAM form.  The one thing the
+    # reachability sweep reads (``PDFModel._sweep_history_files``, design 2.2): a file no live stack names is deleted.
+    file_path: Path | None = None
 
     @property
     def size(self) -> int:
@@ -1434,6 +1443,9 @@ class SnapshotCommand(EditCommand):
     def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
         return _ram_chunks(self._before_bytes, self._after_bytes)
 
+    def stored_boundaries(self) -> tuple[StoredRevision | bytes, ...]:
+        return (self._before_bytes, self._after_bytes)
+
     def execute(self) -> None:
         """redo：從 after_bytes 還原文件，並重建 TextBlock 索引。"""
         # ram_bytes_of: a non-RAM revision raises here, before it can reach fitz.open (6b, design 2.1)
@@ -1633,6 +1645,35 @@ class CommandManager:
     # manager, no owner check (B7 drafts 3).
     owner_id: Any = None
     active_owner: Callable[[], Any] | None = None
+    # B7 drafts 6b (design 2.2): called after a change of the live stacks that can make a stored boundary unreachable
+    # (record / execute / a legacy undo or redo, which evict and discard the redo stack; clear).  Set only on a REAL
+    # manager, by PDFModel.command_manager (the reachability sweep); a class attribute None, so the scratch manager of
+    # prepare_record / prepare_step never sweeps.  A verified step sweeps in its own publication instead.
+    on_mutated: Callable[[], Any] | None = None
+
+    def _notify_mutated(self) -> None:
+        hook = self.on_mutated
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:  # noqa: BLE001 - the history change is done; a failed sweep only leaves files for the next
+            logger.exception("the history sweep after a history change failed")
+
+    def stored_file_paths(self) -> list[Path]:
+        """The files of every stored boundary the LIVE history can still reach: the undo and redo stacks and the
+        saved marker (design 2.2).  A RAM boundary names none."""
+        commands: list[EditCommand] = [*self._undo_stack, *self._redo_stack]
+        marker = self._saved_marker
+        if isinstance(marker, EditCommand):
+            commands.append(marker)
+        paths: list[Path] = []
+        for cmd in commands:
+            for boundary in cmd.stored_boundaries():
+                path = getattr(boundary, "file_path", None) if isinstance(boundary, StoredRevision) else None
+                if path is not None:
+                    paths.append(Path(path))
+        return paths
 
     def _check_gate(self, lease: Any = None) -> None:
         if self.write_gate is not None:
@@ -1687,6 +1728,7 @@ class CommandManager:
             f"CommandManager.execute(): {cmd.description}，"
             f"undo 堆疊大小={len(self._undo_stack)}"
         )
+        self._notify_mutated()
 
     def record(self, cmd: EditCommand, lease: Any = None) -> None:
         """
@@ -1739,6 +1781,13 @@ class CommandManager:
             f"CommandManager.record(): {cmd.description}，"
             f"undo 堆疊大小={len(self._undo_stack)}"
         )
+        if lease is None:
+            # Under a lease the transaction may still take this record back (``lease.undo_record`` restores the
+            # evicted commands and the discarded redo stack), so this call does not sweep.  NOT a guarantee: any
+            # other sweep during the lease would queue those files (reproduced in review 12-20), so steps iv/v must
+            # either add the lease's pending-restore commands to the reachability set or pin "no sweep while a lease
+            # is held" (D47).  No production caller records under a lease today.
+            self._notify_mutated()
 
     def _stamp_owner(self, cmd: EditCommand) -> None:
         if self.owner_id is not None and getattr(cmd, "history_owner", None) is None:
@@ -1863,6 +1912,7 @@ class CommandManager:
             f"undo 堆疊大小={len(self._undo_stack)}，"
             f"redo 堆疊大小={len(self._redo_stack)}"
         )
+        self._notify_mutated()  # a legacy redo may evict (a verified step sweeps in its publication)
         if on_published is not None:  # one success routine for every step (design 2.4), after the stack move
             try:
                 on_published(cmd)
@@ -1947,6 +1997,7 @@ class CommandManager:
         logger.debug(
             f"CommandManager.clear(): 已清空 undo({undo_count}) + redo({redo_count}) 堆疊"
         )
+        self._notify_mutated()
 
     # ──────────────────────────────────────────────────────────────────────────
     # 狀態查詢

@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -668,6 +668,11 @@ class DocumentSession:
     vector_resources_memo: Any = None  # (stamp, ResourcesMemo) of the live handle: pages sharing a /Resources resolve it once
     vector_attestations: Any = None
     vector_serialized_generation: int = 0
+    # B7 drafts 6b (design 2.4, B-3): the session holds content of a file that was encrypted on disk (it was opened
+    # from one, or a mutating graft copied pages of one in; owner-password-only files too).  Never cleared for the
+    # session's lifetime (an undo of the graft does not clear it); travels with a tab transfer.  While set, the
+    # storage ladder's FILE rung is refused (``PDFModel.file_rung_allowed``): such content never spills to disk.
+    holds_encrypted_content: bool = False
 
     def __post_init__(self) -> None:
         # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
@@ -727,6 +732,7 @@ class PDFModel:
         self._legacy_saved_content_replaced: bool = False
         self._legacy_damaged: bool = False
         self._legacy_damaged_protected_paths: frozenset[str] = frozenset()
+        self._legacy_holds_encrypted_content: bool = False  # DocumentSession.holds_encrypted_content, session-less
         self._legacy_save_lost_error: SaveRecoveryError | None = None
         self._legacy_persisted_xref_length: int | None = None
         self._legacy_opened_xref_length: int | None = None
@@ -910,9 +916,11 @@ class PDFModel:
         self._release_session_file_locks(session)
         if detached_copy is not None:
             self._remove_detached_copy(detached_copy)
-        self._sweep_retired_live_copies(collect=True)
         self._sessions_by_id.pop(session_id, None)
         self._session_ids = [sid for sid in self._session_ids if sid != session_id]
+        # AFTER the pop (design 2.2, B-8): the closing tab's history is unreachable only once the session is gone.
+        # The sweep ends in the retire queue's collect sweep that used to run here.
+        self._sweep_history_files(collect=True)
         self._retire_dead_handle_results()  # D1: the closed handle's results go with it
         # Only while the path still names THIS session: a lost session released
         # it, and a newer tab may own it now.
@@ -1535,6 +1543,7 @@ class PDFModel:
         manager = session.command_manager if session else self._legacy_command_manager
         manager.write_gate = self.write_gate
         manager.history_executor = self._step_verified_history  # B7 drafts 6a: the verified vector undo/redo
+        manager.on_mutated = self._sweep_history_files  # B7 drafts 6b (design 2.2): a real manager only
         if session is not None:
             manager.owner_id = session.session_id
             manager.active_owner = self.get_active_session_id
@@ -1548,6 +1557,7 @@ class PDFModel:
             session.command_manager = value
         else:
             self._legacy_command_manager = value
+        self._sweep_history_files()  # the replaced history is unreachable now (design 2.2, B-8)
 
     @property
     def edit_count(self) -> int:
@@ -1785,6 +1795,9 @@ class PDFModel:
 
     def _initialize_temp_dir(self):
         """初始化臨時目錄，確保可寫入"""
+        # B7 drafts 6b (design 2.4): the cwd/pdf_temp fallback inherits the folder's ACLs, so the storage ladder's
+        # FILE rung never spills there (``file_rung_allowed``).
+        self._temp_dir_is_fallback = False
         try:
             self.temp_dir = tempfile.TemporaryDirectory()
             logger.debug(f"成功創建臨時目錄: {self.temp_dir.name}")
@@ -1796,6 +1809,7 @@ class PDFModel:
             logger.error(f"無法創建臨時目錄: {e!s}")
             # 後備：使用當前工作目錄下的自訂臨時目錄
             fallback_dir = Path.cwd() / "pdf_temp"
+            self._temp_dir_is_fallback = True
             try:
                 fallback_dir.mkdir(exist_ok=True)
                 self.temp_dir = tempfile.TemporaryDirectory(dir=str(fallback_dir))
@@ -2130,6 +2144,8 @@ class PDFModel:
                     int(doc.xref_length()) if self._backing_file(doc) is not None else None
                 ),
                 file_locks=[file_lock],
+                # B7 drafts 6b (design 2.4): an encrypted file (owner-password-only too: the trailer's string)
+                holds_encrypted_content=doc_bytes.source_is_encrypted(doc),
             )
             lock_adopted = True
             self._record_disk_fingerprint(session, src_path)
@@ -2210,6 +2226,10 @@ class PDFModel:
             # source path is the new file, not the original (F14-DMG-1).
             damaged_protected_paths=frozenset(
                 str(p) for p in (getattr(payload, "damaged_protected_paths", ()) or ())
+            ),
+            # The sender's taint travels (design 2.4, B-3); an encrypted document taints like an open of one.
+            holds_encrypted_content=(
+                bool(getattr(payload, "holds_encrypted_content", False)) or doc_bytes.source_is_encrypted(doc)
             ),
         )
         # The baseline is the SENDER's (F11-OPEN-2): measuring the file here
@@ -2599,7 +2619,7 @@ class PDFModel:
         if isinstance(legacy_pending_edits, list):
             legacy_pending_edits.clear()
         self._legacy_edit_count = 0
-        self._sweep_retired_live_copies(collect=True)
+        self._sweep_history_files(collect=True)  # ends in the retire queue's collect sweep
         if getattr(self, "temp_dir", None):
             try:
                 self.temp_dir.cleanup()
@@ -3191,6 +3211,9 @@ class PDFModel:
             # (a clash is renamed, this document's name wins) and the page labels of the
             # whole document are rebuilt so every label stays on its page.
             inserted_positions: list[int] = []
+            if doc_bytes.source_is_encrypted(source_doc):
+                # Before the graft (a graft that fails half-way may still have copied pages in): design 2.4, B-3.
+                self.note_encrypted_content()
             graft = NavigationGraft(self.doc, into_existing=True)
             try:
                 targets = graft.copy_pages(
@@ -3256,6 +3279,44 @@ class PDFModel:
         doc = self.doc
         return doc is not None and self._doc_is_encrypted(doc)
 
+    @property
+    def holds_encrypted_content(self) -> bool:
+        """The active session's taint (``DocumentSession.holds_encrypted_content``; B7 drafts 6b, design 2.4)."""
+        session = self._active_session()
+        if session is not None:
+            return bool(session.holds_encrypted_content)
+        return bool(getattr(self, "_legacy_holds_encrypted_content", False))
+
+    def note_encrypted_content(self) -> None:
+        """Taint the active session: content of a file encrypted on disk entered it (a mutating graft; the merge
+        into the current document calls this from the controller).  Set only, never cleared (design 2.4, B-3)."""
+        session = self._active_session()
+        if session is not None:
+            session.holds_encrypted_content = True
+        else:
+            self._legacy_holds_encrypted_content = True
+
+    def file_rung_allowed(self, session_id: str | None = None) -> bool:
+        """May the storage ladder's FILE rung write this session's content to the private temp dir (B7 drafts 6b,
+        design 2.3 / 2.4; asked by the rungs from step v, nothing calls it in production yet)?  No when the session
+        is tainted, its document is encrypted on disk, the temp dir is the ``cwd/pdf_temp`` fallback or gone, or
+        there is no document.  ``session_id`` defaults to the active session (the legacy document without one)."""
+        if getattr(self, "temp_dir", None) is None or getattr(self, "_temp_dir_is_fallback", False):
+            return False
+        if session_id is None:
+            session = self._active_session()
+            if session is None:
+                doc = getattr(self, "_legacy_doc", None)
+                tainted = bool(getattr(self, "_legacy_holds_encrypted_content", False))
+                return doc is not None and not tainted and not doc_bytes.source_is_encrypted(doc)
+        else:
+            session = getattr(self, "_sessions_by_id", {}).get(session_id)
+            if session is None:
+                return False
+        if session.holds_encrypted_content or session.save_lost_error is not None or session.doc is None:
+            return False
+        return not doc_bytes.source_is_encrypted(session.doc)
+
     def compose_merged_document(
         self,
         ordered_sources: list[dict],
@@ -3275,8 +3336,14 @@ class PDFModel:
         *,
         keep_encryption: bool = False,
         bake_watermarks: bool = True,
+        on_encrypted_source: Callable[[], None] | None = None,
     ) -> tuple[fitz.Document, list[int | None]]:
         """Build the merged document of ``ordered_sources`` (``current`` and ``file`` entries).
+
+        ``on_encrypted_source`` is called (once per such source) when a source it grafts was encrypted on disk
+        (``doc_bytes.source_is_encrypted``, owner-password-only too): this method also serves the read-only
+        ``save_ordered_sources_as_new``, so it only REPORTS; the mutating caller taints its session (B7 drafts 6b,
+        design 2.4, B-3).
 
         Returns it with its page map: ``origins[j]`` is the live page that merged page
         ``j + 1`` was copied from (``None`` for the pages of a file).  A ``current`` entry
@@ -3300,6 +3367,11 @@ class PDFModel:
 
         encrypted = self._doc_is_encrypted(self.doc)
         keep = bool(keep_encryption) and encrypted
+
+        def report(source_doc: fitz.Document) -> None:
+            if on_encrypted_source is not None and doc_bytes.source_is_encrypted(source_doc):
+                on_encrypted_source()
+
         merged = self._open_emptied_encrypted_container() if keep else fitz.open()
         # F16-NAV-3: insert_pdf alone drops every source's outline, page labels,
         # named destinations and its LINK_NAMED links; the graft carries them.
@@ -3313,6 +3385,7 @@ class PDFModel:
                     # source's widget /P, and the undo snapshot this used to read
                     # (``_capture_doc_snapshot``) rewrote the live trailer /ID.
                     live = self.doc
+                    report(live)  # already tainted when opened, unless the session came another way
                     with doc_bytes.isolated_copy(live, self.password_for_handle(live)) as current_doc:
                         targets = graft.copy_pages(current_doc)
                     origins.extend(range(1, len(targets) + 1))
@@ -3331,6 +3404,7 @@ class PDFModel:
                 # _MAX_PDF_BYTES/_MAX_PAGES limits a merge previously bypassed.
                 file_doc = _guard_foreign_doc(Path(str(path)), password=password)
                 try:
+                    report(file_doc)
                     targets = graft.copy_pages(file_doc)
                 finally:
                     file_doc.close()
@@ -4737,7 +4811,8 @@ class PDFModel:
         duties += [
             ("retire per-handle results", self._retire_dead_handle_results),
             ("close the replaced handle", replaced.close),
-            ("sweep retired live copies", lambda: self._sweep_retired_live_copies(collect=True)),
+            # the history files no live stack reaches any more, then the retire queue (design 2.2)
+            ("sweep history files and retired live copies", lambda: self._sweep_history_files(collect=True)),
             ("trim the vector cache", self._trim_vector_cache),
         ]
         for name, duty in duties:
@@ -7066,6 +7141,93 @@ class PDFModel:
             if not remaining or not collect:
                 break
         retired[:] = remaining
+
+    # B7 drafts 6b (design 2.2): the history files the reachability sweep owns.  ``hist_`` = a FILE revision (step iv),
+    # ``live_`` = a private copy a draft or a published handle opens; ``.part`` = a write or hash that never finished.
+    _HISTORY_FILE_PREFIXES = ("hist_", "live_")
+    _HISTORY_FILE_SUFFIXES = (".pdf", ".part")
+
+    def _reachable_temp_file_names(self) -> set[str]:
+        """``os.path.normcase`` names of the temp-dir files something live still holds: every FILE boundary the live
+        stacks (undo, redo, saved marker) of every open session's manager AND of the session-less legacy manager
+        reach (B-8), and the file every open handle reads (a published handle's own ``live_`` copy, design 2.5.3;
+        ``_retire_replaced_handle`` retires it when the handle is replaced).  Names, not paths: one directory, so a name
+        identifies a file whatever spelling (extended-length or not) the path has.  Nothing here touches the
+        disk."""
+        names: set[str] = set()
+        sessions = list(getattr(self, "_sessions_by_id", {}).values())
+        managers = [session.command_manager for session in sessions]
+        legacy = getattr(self, "_legacy_command_manager", None)
+        if legacy is not None:
+            managers.append(legacy)
+        for manager in managers:
+            for path in manager.stored_file_paths():
+                names.add(os.path.normcase(path.name))
+        for doc in [session.doc for session in sessions] + [getattr(self, "_legacy_doc", None)]:
+            # By the handle's NAME only, no stat or resolve: this runs after every legacy edit, and a tab on an
+            # unreachable share would block it.  A user file that happens to carry such a name is only over-kept.
+            try:
+                name = doc.name if doc is not None else None
+            except Exception:  # noqa: BLE001 - a closed or broken handle reads nothing
+                logger.debug("history files sweep: a handle's name could not be read", exc_info=True)
+                continue
+            if name:
+                key = os.path.normcase(os.path.basename(str(name)))
+                if key.startswith(self._HISTORY_FILE_PREFIXES):
+                    names.add(key)
+        return names
+
+    def _sweep_history_files(self, *, collect: bool = False) -> None:
+        """The ONE place a history file is deleted (B7 drafts 6b, design 2.2; never raises, logs).
+
+        Lists the model's private temp dir once and queues every ``hist_*`` / ``live_*`` file (``.pdf`` or
+        ``.part``) nothing live reaches (``_reachable_temp_file_names``) to the retire queue, then sweeps the queue;
+        a file a closed-but-uncollected handle still holds stays queued (Windows), and ``collect`` (or a newly queued
+        file) runs one garbage collection for it.  No refcounts, nothing deleted by eviction or dedup: a scratch
+        manager (``prepare_record`` / ``prepare_step``) evicts before admission, and a refused publication must leave
+        every live file intact.  Called after each history publication (``_publish_candidate``), after a legacy
+        record / execute / undo / redo and ``clear`` (``CommandManager.on_mutated``), by the ``command_manager``
+        setter, by ``close_session`` after the session is gone, and by ``close``."""
+        fresh = 0
+        try:
+            temp_dir = getattr(self, "temp_dir", None)
+            if temp_dir is None:
+                return
+            keep = self._reachable_temp_file_names()
+            retired = getattr(self, "_retired_live_copies", None)
+            if retired is None:
+                retired = self._retired_live_copies = []
+            queued = {os.path.normcase(path.name) for path in retired}
+            try:
+                listing = os.scandir(extended_length_path(Path(temp_dir.name)))
+            except FileNotFoundError:
+                # A temp cleaner removed the idle folder (``private_temp_file`` recreates it), or the interpreter's
+                # finalizer did before a model's ``__del__`` closes: no file of it is left to sweep.
+                logger.debug("history files sweep: the temp dir %s is gone", temp_dir.name)
+                listing = None  # its queued entries are gone with it: the queue sweep below drops them
+            with listing if listing is not None else nullcontext(()) as entries:
+                for entry in entries:
+                    key = os.path.normcase(entry.name)
+                    if (
+                        not key.startswith(self._HISTORY_FILE_PREFIXES)
+                        or not key.endswith(self._HISTORY_FILE_SUFFIXES)
+                        or key in keep
+                        or key in queued
+                        or not entry.is_file()
+                    ):
+                        continue
+                    retired.append(Path(entry.path))
+                    queued.add(key)
+                    fresh += 1
+        except Exception:  # noqa: BLE001 - a sweep only frees disk; the next one retries
+            logger.warning("the sweep of the history files failed", exc_info=True)
+        # The retire queue is swept on EVERY path (a listing error or a gone temp dir included): close_session, close
+        # and the publication duty ran this sweep unconditionally before the history sweep existed (review 12-20).
+        try:
+            if getattr(self, "temp_dir", None) is not None or getattr(self, "_retired_live_copies", None):
+                self._sweep_retired_live_copies(collect=collect or fresh > 0)
+        except Exception:  # noqa: BLE001
+            logger.warning("the sweep of the retired live copies failed", exc_info=True)
 
     def _session_reading_path(
         self, path: str | Path, *, exclude_session_id: str | None = None

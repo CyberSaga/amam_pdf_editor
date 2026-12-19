@@ -2350,9 +2350,17 @@ class PDFController:
         # The result becomes the live (unbaked) document: the watermark list follows
         # its pages through ``page_origins`` instead of being drawn into the copy
         # (F17-COH-3 / F17-COH-4).
+        encrypted_sources: list[bool] = []
         merged_doc, page_origins = self.model.compose_merged_document_with_origins(
-            ordered_sources, keep_encryption=keep, bake_watermarks=False
+            ordered_sources,
+            keep_encryption=keep,
+            bake_watermarks=False,
+            on_encrypted_source=lambda: encrypted_sources.append(True),
         )
+        if encrypted_sources:
+            # B7 drafts 6b (design 2.4, B-3): this merge MUTATES the session, so the session is tainted before the
+            # result is installed (the compose itself only reports: save_ordered_sources_as_new shares it).
+            self.model.note_encrypted_content()
         try:
             # Through the model's native-sink serializer (H10-2 Part B), and in
             # memory: the merge may hold pages decrypted from encrypted sources.

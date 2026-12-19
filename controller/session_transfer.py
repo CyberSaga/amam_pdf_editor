@@ -36,6 +36,9 @@ class SessionTransferPayload:
     # its bytes.  ``None`` = a hand-built payload; the receiver then keeps the file's list.
     watermarks: list[dict] | None = None
     watermarks_modified: bool = False
+    # The sending session holds content of a file encrypted on disk (B7 drafts 6b, design 2.4): the receiving
+    # session keeps the taint, so its storage ladder never spills that content to disk either.
+    holds_encrypted_content: bool = False
 
     @classmethod
     def from_model(
@@ -74,4 +77,5 @@ class SessionTransferPayload:
             damaged_protected_paths=tuple(sorted(model.damaged_protected_paths(session_id))),
             watermarks=model.get_print_watermarks(),
             watermarks_modified=model.tools.watermark.has_unsaved_changes(session_id),
+            holds_encrypted_content=bool(session.holds_encrypted_content),
         )

@@ -1021,9 +1021,9 @@ def _serializer_sites() -> list[tuple[str, str, str, int]]:
 def test_guard_visits_the_vector_commits_serializer_calls() -> None:
     """B7 drafts 6b test 20 (B-10): not vacuous for ``model/vector_paths``: the commit's own whole-document
     serialization (the history ``after`` image) is a call the guard visits, so a FILE-rung ``save_private`` added
-    there is checked too.  NOT covered (reviewer finding 1, 12-19, reproduced): a raw ``source.save(path,
-    no_new_id=1)`` passes both guards; a "no document save outside doc_bytes under model/vector_paths" check is owed
-    before step (v) (TODOS)."""
+    there is checked too.  NOT covered here (reviewer finding 1, 12-19, reproduced): a raw ``source.save(path,
+    no_new_id=1)`` passes both guards; the "no document save outside doc_bytes under model/vector_paths" check is
+    test_vector_paths_raw_save_guard.py (6b step iii, D46 (a))."""
     visited = {(f, q, _call_name(c)) for f, q, c in _serializer_calls()}
     assert ("model/vector_paths/commit.py", "_run", "serialize_in_memory") in visited, sorted(
         v for v in visited if v[0].startswith("model/vector_paths")
