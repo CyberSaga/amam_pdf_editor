@@ -248,6 +248,8 @@ def test_the_history_candidate_opens_the_ram_form_and_refuses_a_non_ram_one(monk
     monkeypatch.setattr(fitz, "open", lambda *a, **k: opened.append(a))
     with pytest.raises(TypeError):
         history.candidate_from(model, _NonRam(data))
+    with pytest.raises(TypeError):  # a non-RAM revision with no file opens on no rung (6b step iv)
+        history.candidate_from(model, _NonRam(data), live_path=Path("live_unused.pdf"))
     assert opened == []
 
 
@@ -262,18 +264,20 @@ _SKIP_DIRS = {"__pycache__", "test_files"}
 
 # Every file that touches a boundary by name, with its count.  A new reader must go through StoredRevision's API
 # (``revision_size`` / ``revision_hash`` / ``ram_bytes_of`` / ``.ram_snapshot()``) and be added here on purpose.
-# The test files below read a vector command's boundary as bytes (``bytes(...)``, ``in``) on the RAM form; they hold
-# until a FILE revision reaches them (steps iv-vi move them to the API).
+# Since 6b step (iv) a FILE revision can reach the history tests, so they read and rebuild a boundary through the API
+# (test_vector_history_candidate.py ``stored_content`` / ``with_content`` / ``as_file``), never ``bytes(...)`` or ``in``.
 EXPECTED_READERS = {
     # SnapshotCommand init/chunks/execute/undo/stored_boundaries (6b iii: the sweep's one reader), VectorDeleteCommand
     # chunks, dedup
     "model/edit_commands.py": 13,
-    "model/vector_paths/history.py": 2,  # the candidate seam
+    "model/vector_paths/history.py": 2,  # the candidate seam (the rung choice picks the boundary once)
     "test_scripts/test_stored_revision.py": 14,
-    "test_scripts/test_undo_memory_budget.py": 6,  # identity asserts on dedup
+    "test_scripts/test_undo_memory_budget.py": 6,  # identity asserts on dedup (form-neutral: ``is`` / ``is not``)
     "test_scripts/test_vector_delete_model.py": 3,
-    "test_scripts/test_vector_history_candidate.py": 16,  # _tamper, metadata, chunks, bytes(...) at 857 / 1039
-    "test_scripts/test_vector_history_controller.py": 4,  # tamper by DocSnapshot.of(bytes(...))
+    # tamper / unreadable / FILE-form swaps through the API helpers, metadata, chunk identities
+    "test_scripts/test_vector_history_candidate.py": 17,
+    "test_scripts/test_vector_history_controller.py": 4,  # tamper through stored_content / with_content
+    "test_scripts/test_vector_history_file_rung.py": 9,  # FILE-backed commands made by the step-iv writer
 }
 
 

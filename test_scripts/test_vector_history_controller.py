@@ -22,8 +22,9 @@ if str(REPO_ROOT) not in sys.path:
 import main  # noqa: E402
 from controller import pdf_controller as controller_module  # noqa: E402
 from controller.vector_edit_coordinator import VectorEditCoordinator  # noqa: E402
-from model.edit_commands import DocSnapshot, SnapshotCommand  # noqa: E402
+from model.edit_commands import SnapshotCommand  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
+from test_scripts.test_vector_history_candidate import stored_content, with_content  # noqa: E402
 
 BODY = b"0 0 0 RG 1 w 20 370 m 120 370 l S 1 0 0 rg 150 160 40 40 re f"
 SQUARE = fitz.Point(170, 220)
@@ -225,10 +226,10 @@ def test_a_refused_undo_toasts_its_sentence_every_time_and_changes_nothing(qapp,
         cmd = _delete_square(qapp, view, model)
         snap = cmd._before_bytes
         box = b"300 400]"
-        assert box in snap
-        cmd._before_bytes = DocSnapshot.of(  # same length: a page box, not the edited stream
-            bytes(snap).replace(box, box.replace(b"400", b"401"), 1), snap.book,
-            xref_epoch=snap.xref_epoch, page_state=snap.page_state,
+        data = stored_content(snap)  # through the StoredRevision API (6b step iv): RAM or FILE alike
+        assert box in data
+        cmd._before_bytes = with_content(  # same length: a page box, not the edited stream
+            snap, data.replace(box, box.replace(b"400", b"401"), 1), model,
         )
         refreshes = _count(monkeypatch, controller, "_refresh_after_command")
         cancels = _count(monkeypatch, controller, "_cancel_search")
@@ -258,10 +259,10 @@ def test_a_refused_redo_toasts_the_redo_wording_and_changes_nothing(qapp, monkey
         assert SQUARE_OP in _stream(model)
         snap = cmd._after_bytes
         box = b"300 400]"
-        assert box in snap
-        cmd._after_bytes = DocSnapshot.of(  # same length: a page box, not the edited stream
-            bytes(snap).replace(box, box.replace(b"400", b"401"), 1), snap.book,
-            xref_epoch=snap.xref_epoch, page_state=snap.page_state,
+        data = stored_content(snap)
+        assert box in data
+        cmd._after_bytes = with_content(  # same length: a page box, not the edited stream
+            snap, data.replace(box, box.replace(b"400", b"401"), 1), model,
         )
         sentence = history_refusal_sentence(ObjectOpRefusal.VECTOR_HISTORY_MISMATCH, "redo")
         assert "重做" in sentence and "復原" not in sentence

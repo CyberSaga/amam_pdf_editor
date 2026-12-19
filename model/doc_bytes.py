@@ -40,6 +40,7 @@ No Qt.
 from __future__ import annotations
 
 import errno
+import hashlib
 import logging
 import os
 import re
@@ -378,6 +379,65 @@ def save_private(
     if source_is_encrypted(source):
         raise ValueError("save_private: an encrypted source never spills to disk")
     _save_to_path(source, str(path), garbage=garbage, no_new_id=no_new_id, encryption=encryption)
+
+
+# B7 drafts 6b step (iv): the byte-level file primitives of the FILE rung (design 2.1, 2.6).  Together with
+# :func:`save_private` they are the only writers of a private history / candidate file (D15: nothing outside this module
+# writes a document).  Every failure propagates unchanged, so the caller classifies it (:func:`is_storage_failure` around
+# a write of its own path, :func:`is_out_of_memory`).
+_FILE_CHUNK = 1 << 20  # a FILE revision is read in chunks: hashing it never allocates the whole document
+
+
+def write_private_bytes(data: bytes | bytearray | memoryview, path: str | Path) -> None:
+    """Write ``data`` to ``path``, a NEW private file of the caller's (exclusive create: an existing file is never
+    overwritten or modified), and close it.  ``TypeError`` for anything but bytes, before anything is created."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"write_private_bytes: not bytes: {type(data).__name__}")
+    with open(path, "xb") as handle:
+        handle.write(data)
+
+
+class PrivateSourceReadError(Exception):
+    """Reading the SOURCE of :func:`copy_private_file` failed (a stored file that cannot be read), as opposed to
+    writing its target.  Deliberately not an ``OSError``: :func:`is_storage_failure` reads an ``OSError`` as a full
+    disk, and only a write of the caller's own path may mean that (design 2.8, D46 c).  ``__cause__`` is the error."""
+
+
+def copy_private_file(source: str | Path, target: str | Path) -> None:
+    """Copy ``source`` to ``target``, a NEW private file (exclusive create), in chunks; both are closed on return.
+
+    The source is opened before the target is created.  A failure to open or read the source raises
+    :class:`PrivateSourceReadError`; a failure to create or write the target propagates unchanged (``OSError`` /
+    MuPDF-free, for :func:`is_storage_failure`).  An allocation failure propagates as it is."""
+    try:
+        reader = open(source, "rb")
+    except OSError as exc:
+        raise PrivateSourceReadError(f"cannot open {source}: {exc}") from exc
+    with reader, open(target, "xb") as writer:
+        while True:
+            try:
+                chunk = reader.read(_FILE_CHUNK)
+            except OSError as exc:
+                raise PrivateSourceReadError(f"cannot read {source}: {exc}") from exc
+            if not chunk:
+                break
+            writer.write(chunk)
+
+
+def hash_private_file(path: str | Path) -> tuple[int, bytes]:
+    """``(size, BLAKE2b-256)`` of the file at ``path``, read in chunks (never the whole file at once)."""
+    digest = hashlib.blake2b(digest_size=32)
+    size = 0
+    with open(path, "rb") as handle:
+        while chunk := handle.read(_FILE_CHUNK):
+            digest.update(chunk)
+            size += len(chunk)
+    return size, digest.digest()
+
+
+def rename_private_file(source: str | Path, target: str | Path) -> None:
+    """Move a finished ``.part`` to its final name (``os.replace``: one rename on the same volume)."""
+    os.replace(source, target)
 
 
 def serialize_in_memory(

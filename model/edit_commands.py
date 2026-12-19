@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import itertools
 import logging
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import fitz
 
+from model import doc_bytes
 from model.text_commit.dto import (
     HIGH_FIDELITY_TIERS,
     CommitOutcome,
@@ -1191,6 +1193,109 @@ class DocSnapshot(bytes, StoredRevision):
         return twin
 
 
+class FileRevision(StoredRevision):
+    """The FILE form of :class:`StoredRevision` (B7 drafts 6b, design 2.1): a private ``hist_<stem>_<uuid>.pdf`` in the
+    model's temp dir, its ``size`` and the BLAKE2b-256 of the file, plus the metadata a :class:`DocSnapshot` carries.
+
+    Made only by :func:`write_file_revision` (written once to ``.part``, closed, re-read to hash, renamed) and never
+    modified afterwards.  It is never read as bytes: ``ram_snapshot()`` raises ``TypeError``, and the history step opens
+    it on the FILE rung only (``vector_paths.history.candidate_from``: existence, size and hash first; a mismatch or a
+    missing file is UNREADABLE, never a repair).  Its file is deleted only by the reachability sweep
+    (``PDFModel._sweep_history_files``) once no live stack names it."""
+
+    is_ram = False
+
+    def __init__(
+        self,
+        path: str | Path,
+        size: int,
+        digest: bytes,
+        book: MaintenanceBook | None = None,
+        xref_epoch: int | None = None,
+        page_state: dict[str, object] | None = None,
+    ) -> None:
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"FileRevision: bad size {size!r}")
+        if not isinstance(digest, bytes) or len(digest) != 32:
+            raise ValueError("FileRevision: the digest is a 32-byte BLAKE2b-256")
+        self.file_path = Path(path)
+        self._size = size
+        self._digest = digest
+        self.book = book
+        self.xref_epoch = xref_epoch
+        self.page_state = page_state
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def content_hash(self) -> bytes:
+        return self._digest
+
+    def with_metadata(
+        self, book: MaintenanceBook | None, xref_epoch: int | None, page_state: dict[str, object] | None,
+    ) -> FileRevision:
+        # the same file: the reachability sweep keeps it while either revision is on a live stack
+        assert self.file_path is not None
+        return FileRevision(self.file_path, self._size, self._digest, book, xref_epoch, page_state)
+
+    def __repr__(self) -> str:
+        name = self.file_path.name if self.file_path is not None else None
+        return f"FileRevision({name!r}, size={self._size})"
+
+
+def write_file_revision(
+    path: str | Path,
+    data: bytes | bytearray | memoryview,
+    *,
+    book: MaintenanceBook | None = None,
+    xref_epoch: int | None = None,
+    page_state: dict[str, object] | None = None,
+) -> FileRevision:
+    """Write ``data`` as a :class:`FileRevision` at ``path`` (a fresh ``hist_<stem>_<uuid>.pdf`` from
+    ``PDFModel.private_temp_file`` / ``reserve_attempt_file``; design 2.1).
+
+    Written once to ``<path stem>.part`` through ``doc_bytes.write_private_bytes`` (the D15 chokepoint) and closed,
+    re-read to hash (``doc_bytes.hash_private_file``: the hash is the FILE's, not the input's), checked for its size,
+    then renamed to ``path``.  ``TypeError`` for anything but bytes, before anything is written.  Any failure propagates
+    unchanged for the caller to classify (``doc_bytes.is_storage_failure`` / ``is_out_of_memory``); the ``.part`` is
+    removed when it can be, else left to the sweep (which matches ``.part`` too).  Step iv writes bytes only; the
+    document form (``save_private`` + the trailer tail patch) is step v's."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"write_file_revision: not bytes: {type(data).__name__}")
+    final = Path(path)
+    part = final.with_suffix(".part")
+    try:
+        doc_bytes.write_private_bytes(data, part)
+        size, digest = doc_bytes.hash_private_file(part)
+        expected = data.nbytes if isinstance(data, memoryview) else len(data)
+        if size != expected:  # the file read back is not what was written: the disk lost bytes
+            raise OSError(errno.EIO, f"wrote {expected} bytes, read back {size}", str(part))
+        doc_bytes.rename_private_file(part, final)
+    except BaseException:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("a failed FILE revision's .part stays for the sweep: %s", part, exc_info=True)
+        raise
+    return FileRevision(final, size, digest, book, xref_epoch, page_state)
+
+
+def stored_file_paths_of(commands: Iterable[Any]) -> list[Path]:
+    """The files of every FILE boundary ``commands`` hold (``EditCommand.stored_boundaries``); a RAM boundary and a
+    non-command name none.  The reachability sweep's one reader (design 2.2)."""
+    paths: list[Path] = []
+    for cmd in commands:
+        boundaries = getattr(cmd, "stored_boundaries", None)
+        if not callable(boundaries):
+            continue
+        for boundary in boundaries():
+            path = getattr(boundary, "file_path", None) if isinstance(boundary, StoredRevision) else None
+            if path is not None:
+                paths.append(Path(path))
+    return paths
+
+
 def _stamp_live_epoch(model: Any, after_bytes: StoredRevision | bytes) -> StoredRevision | bytes:
     """Give a bare ``after`` snapshot the live document's xref epoch.
 
@@ -1667,13 +1772,7 @@ class CommandManager:
         marker = self._saved_marker
         if isinstance(marker, EditCommand):
             commands.append(marker)
-        paths: list[Path] = []
-        for cmd in commands:
-            for boundary in cmd.stored_boundaries():
-                path = getattr(boundary, "file_path", None) if isinstance(boundary, StoredRevision) else None
-                if path is not None:
-                    paths.append(Path(path))
-        return paths
+        return stored_file_paths_of(commands)
 
     def _check_gate(self, lease: Any = None) -> None:
         if self.write_gate is not None:
@@ -1776,6 +1875,9 @@ class CommandManager:
                 self.revision = next_revision()
 
             lease.undo_record = _undo_record
+            # D47 (1) (b): the commands ``_undo_record`` would put back (evicted, discarded redo, the old marker).  The
+            # reachability sweep keeps their files while the live lease can still take this record back.
+            lease.pending_restore = [*undo0, *redo0, *([marker0] if isinstance(marker0, EditCommand) else [])]
             lease.published = True
         logger.debug(
             f"CommandManager.record(): {cmd.description}，"
@@ -1783,10 +1885,10 @@ class CommandManager:
         )
         if lease is None:
             # Under a lease the transaction may still take this record back (``lease.undo_record`` restores the
-            # evicted commands and the discarded redo stack), so this call does not sweep.  NOT a guarantee: any
-            # other sweep during the lease would queue those files (reproduced in review 12-20), so steps iv/v must
-            # either add the lease's pending-restore commands to the reachability set or pin "no sweep while a lease
-            # is held" (D47).  No production caller records under a lease today.
+            # evicted commands and the discarded redo stack), so this call does not sweep.  Any OTHER sweep during the
+            # lease keeps those files too: ``PDFModel._reachable_temp_file_names`` adds the live lease's
+            # ``pending_restore`` commands while its ``undo_record`` is set (D47 (1) (b), pinned in
+            # test_vector_history_sweep.py); after the release the first sweep takes what the published record evicted.
             self._notify_mutated()
 
     def _stamp_owner(self, cmd: EditCommand) -> None:

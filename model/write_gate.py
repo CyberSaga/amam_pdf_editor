@@ -30,6 +30,9 @@ class Lease:
         self.undo_write: Callable[[], None] | None = None  # set by a commit that wrote: puts the document back if it is never published
         self.rebind: list[tuple[int, Any]] = []  # (page, derived index) to install again once the record moved the revision
         self.undo_record: Callable[[], None] | None = None  # set by CommandManager.record: takes the history record back
+        # set with undo_record: the commands it would put back on the live stacks; the history-file sweep keeps their
+        # files while undo_record is set (B7 drafts 6b, D47 (1) (b))
+        self.pending_restore: list[Any] = []
         self.pinned = False  # a pinned lease holds one session: its holder may not switch or close sessions
         self.identity: tuple[Any, ...] | None = None  # (session id, doc id, handle generation) the transaction began on
         self.kind = kind
@@ -73,6 +76,11 @@ class DocumentWriteGate:
     @property
     def active(self) -> bool:
         return self._lease is not None
+
+    @property
+    def lease(self) -> Lease | None:
+        """The live lease (read-only; the history-file sweep reads its pending restore, D47 (1))."""
+        return self._lease
 
     @property
     def kind(self) -> str | None:

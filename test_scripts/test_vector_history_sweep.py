@@ -1,7 +1,9 @@
 """B7 drafts 6b step (iii): the reachability sweep of history files (design 2.2, rev 3 B-8; tests 8, 9, 18).
 
-No FILE revision type exists yet (step iv), so the files here are test-created ``hist_*`` / ``live_*`` files in the
-model's private temp dir, and a FILE boundary is a test double that only names its file (``StoredRevision.file_path``).
+The files here are test-created ``hist_*`` / ``live_*`` files in the model's private temp dir, and a FILE boundary is a
+test double that only names its file (``StoredRevision.file_path``); the real FILE form (step iv) is exercised in
+test_vector_history_file_rung.py.  The D47 (1) invariant (in-flight attempt files, a lease's pending restore) is pinned
+here.
 """
 
 from __future__ import annotations
@@ -430,6 +432,87 @@ def test_a_closed_model_sweeps_nothing_and_does_not_raise():
     model._sweep_history_files()  # temp dir gone: a no-op
     bare = PDFModel.__new__(PDFModel)
     bare._sweep_history_files()  # no __init__: a no-op
+
+
+# ---- D47 (1), the invariant: a sweep never deletes (a) a file an attempt still in progress wrote or opened, nor (b) a
+# file a lease's pending-restore commands reach (``lease.undo_record`` would put them back on the live stacks) -------------
+def test_a_sweep_fired_from_on_yield_keeps_the_running_attempts_live_copy(tmp_path, monkeypatch):
+    from model.vector_paths import history
+
+    monkeypatch.setattr(history, "HISTORY_YIELD_MS", 0)
+    model, _ = _open(tmp_path)
+    try:
+        _delete(model)
+        model.set_file_rung_latch(model.get_active_session_id(), True)  # the RAM boundary goes to a live_ copy
+        seen: list[tuple[list[str], list[bool], list[str]]] = []
+
+        def on_yield(_done: int, _total: int) -> None:
+            live = [p for p in Path(model.temp_dir.name).iterdir() if p.name.startswith("live_")]
+            model._sweep_history_files(collect=True)  # e.g. another tab's legacy edit during the pump
+            seen.append(([p.name for p in live], [p.exists() for p in live], [p.name for p in model._retired_live_copies]))
+
+        assert model.command_manager.undo(on_yield=on_yield)
+        assert seen
+        for names, exists, queued in seen:
+            assert names and all(exists) and not set(names) & set(queued)  # never queued, never deleted
+        published = model._model_temp_file_of(model.doc)
+        assert published is not None and published.exists() and published.name in seen[0][0]
+    finally:
+        model.close()
+
+
+def test_an_in_flight_attempt_file_survives_sweeps_until_it_is_released(tmp_path):
+    model = _plain_model(tmp_path)
+    try:
+        hist = model.reserve_attempt_file("hist_before")
+        part = hist.with_suffix(".part")
+        part.write_bytes(b"%PDF-1.7 being written\n")
+        hist.write_bytes(b"%PDF-1.7 written, not yet on a live stack\n")
+        model.command_manager.record(_plain_cmd(model))  # a sweep (on_mutated)
+        model._sweep_history_files(collect=True)
+        assert _exists([hist, part]) == [True, True]
+        model.release_attempt_file(hist, retire=True)  # a refused attempt: queued for the step entry's sweep
+        model._sweep_retired_live_copies(collect=True)
+        assert _exists([hist, part]) == [False, False]
+        live = model.reserve_attempt_file("live")
+        live.write_bytes(b"%PDF-1.7 copy\n")
+        model.release_attempt_file(live, retire=False)  # published elsewhere or not: from now on reachability decides
+        model._sweep_history_files(collect=True)
+        assert not live.exists()  # nothing live names it
+        assert model._retired_live_copies == []
+    finally:
+        model.close()
+
+
+def test_a_sweep_during_a_lease_keeps_every_file_the_lease_may_restore(tmp_path):
+    model = _plain_model(tmp_path)
+    try:
+        cm = model.command_manager
+        evicted, evicted_files = _file_cmd(model)
+        cm.record(evicted)  # sweeps: ``undone``'s files are made after it
+        undone, undone_files = _file_cmd(model)
+        cm._redo_stack.append(undone)
+        cm.MAX_UNDO_STACK_SIZE = 1
+        files = evicted_files + undone_files
+        first, second = _plain_cmd(model), _plain_cmd(model)
+        with pytest.raises(RuntimeError, match="abort"):
+            with model.write_transaction("vector_test") as lease:
+                cm.record(first, lease)  # evicts ``evicted`` and discards ``undone`` from the live stacks
+                assert cm._undo_stack == [first] and cm._redo_stack == []
+                model._sweep_history_files(collect=True)  # any sweep while the lease may still take the record back
+                assert _exists(files) == [True] * 4
+                raise RuntimeError("abort")
+        assert cm._undo_stack == [evicted] and cm._redo_stack == [undone]  # taken back, files intact
+        model._sweep_history_files(collect=True)
+        assert _exists(files) == [True] * 4
+        with model.write_transaction("vector_test") as lease:
+            cm.record(second, lease)  # published this time
+            model._sweep_history_files(collect=True)
+            assert _exists(files) == [True] * 4
+        model._sweep_history_files(collect=True)  # the first sweep after the release takes them
+        assert _exists(files) == [False] * 4
+    finally:
+        model.close()
 
 
 # ---- the callers of the one chokepoint (design 2.2) ----------------------------------------------------------------------

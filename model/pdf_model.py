@@ -31,7 +31,14 @@ from model import doc_bytes, pdf_object_ops, pdf_optimizer, pdf_text_edit, save_
 from model import content_scan, fitz_setup, outline_ops, page_refs, pdf_content_ops, table_objects, xref_compaction
 from model.content_scan import StreamScan
 from model.navigation_graft import NavigationGraft
-from model.edit_commands import CommandManager, DocSnapshot, EditTextResult, MaintenanceBook, next_revision
+from model.edit_commands import (
+    CommandManager,
+    DocSnapshot,
+    EditTextResult,
+    MaintenanceBook,
+    next_revision,
+    stored_file_paths_of,
+)
 from model.write_gate import Applied, Deferred, DocumentWriteGate, Lease, Stale, TransactionRecoveryFailed, WriteGateBusy
 from model.write_gate import install as _install_write_gate
 from model.object_requests import (
@@ -673,6 +680,11 @@ class DocumentSession:
     # session's lifetime (an undo of the graft does not clear it); travels with a tab transfer.  While set, the
     # storage ladder's FILE rung is refused (``PDFModel.file_rung_allowed``): such content never spills to disk.
     holds_encrypted_content: bool = False
+    # B7 drafts 6b (design 2.3, B-7): after a RAM rung failed on allocation, every later step of this session goes
+    # straight to the FILE rung until the session is closed.  Set only while the FILE rung is allowed
+    # (``PDFModel.file_rung_allowed``); cleared by a storage failure on a FILE attempt.  Not transferred with a tab
+    # (a transferred tab is a new session in another model and starts unlatched, like its history, D24).
+    file_rung_latched: bool = False
 
     def __post_init__(self) -> None:
         # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
@@ -733,6 +745,10 @@ class PDFModel:
         self._legacy_damaged: bool = False
         self._legacy_damaged_protected_paths: frozenset[str] = frozenset()
         self._legacy_holds_encrypted_content: bool = False  # DocumentSession.holds_encrypted_content, session-less
+        self._legacy_file_rung_latched: bool = False  # DocumentSession.file_rung_latched, session-less
+        # normcase names of the hist_/live_ files (.pdf and .part) an attempt still in progress reserved: the history
+        # sweep keeps them until the attempt releases them (D47 (1) (a); ``reserve_attempt_file``)
+        self._in_flight_temp_names: set[str] = set()
         self._legacy_save_lost_error: SaveRecoveryError | None = None
         self._legacy_persisted_xref_length: int | None = None
         self._legacy_opened_xref_length: int | None = None
@@ -3298,7 +3314,7 @@ class PDFModel:
 
     def file_rung_allowed(self, session_id: str | None = None) -> bool:
         """May the storage ladder's FILE rung write this session's content to the private temp dir (B7 drafts 6b,
-        design 2.3 / 2.4; asked by the rungs from step v, nothing calls it in production yet)?  No when the session
+        design 2.3 / 2.4; asked by the history rung since step iv, by the delete rung from step v)?  No when the session
         is tainted, its document is encrypted on disk, the temp dir is the ``cwd/pdf_temp`` fallback or gone, or
         there is no document.  ``session_id`` defaults to the active session (the legacy document without one)."""
         if getattr(self, "temp_dir", None) is None or getattr(self, "_temp_dir_is_fallback", False):
@@ -3316,6 +3332,35 @@ class PDFModel:
         if session.holds_encrypted_content or session.save_lost_error is not None or session.doc is None:
             return False
         return not doc_bytes.source_is_encrypted(session.doc)
+
+    def _latch_owner(self, session_id: str | None) -> tuple[bool, DocumentSession | None]:
+        """``(found, session)`` for the FILE-rung latch ``session_id`` names: the session, ``(True, None)`` for the
+        session-less legacy document, ``(False, None)`` for a session that is gone."""
+        if session_id is None:
+            return True, self._active_session()
+        session = getattr(self, "_sessions_by_id", {}).get(session_id)
+        return session is not None, session
+
+    def file_rung_latched(self, session_id: str | None = None) -> bool:
+        """Does this session's next history step skip the RAM rung (B7 drafts 6b, design 2.3 sticky rule, B-7)?
+        ``session_id`` defaults to the active session (the legacy document without one); a gone session is not."""
+        found, session = self._latch_owner(session_id)
+        if not found:
+            return False
+        if session is None:
+            return bool(getattr(self, "_legacy_file_rung_latched", False))
+        return bool(session.file_rung_latched)
+
+    def set_file_rung_latch(self, session_id: str | None, latched: bool) -> None:
+        """Set or clear the sticky FILE-rung latch (design 2.3).  The rung's caller sets it only while
+        :meth:`file_rung_allowed` holds and clears it on a storage failure; a gone session is ignored."""
+        found, session = self._latch_owner(session_id)
+        if not found:
+            return
+        if session is None:
+            self._legacy_file_rung_latched = bool(latched)
+        else:
+            session.file_rung_latched = bool(latched)
 
     def compose_merged_document(
         self,
@@ -7072,6 +7117,36 @@ class PDFModel:
             logger.warning("model temp dir %s is unavailable: %s", root, exc)
         return Path(extended_length_path(root / f"{stem}_{uuid.uuid4().hex}.pdf"))
 
+    def reserve_attempt_file(self, stem: str) -> Path:
+        """A fresh :meth:`private_temp_file` for a storage-ladder attempt still in progress (B7 drafts 6b, ``hist_`` /
+        ``live_`` stems), registered BEFORE anything is written: until :meth:`release_attempt_file`, the history sweep
+        keeps it and its ``.part`` whatever pumps meanwhile (D47 (1) (a): an ``on_yield`` sweep during the attempt)."""
+        path = self.private_temp_file(stem)
+        names = self.__dict__.setdefault("_in_flight_temp_names", set())
+        names.update(self._attempt_file_names(path))
+        return path
+
+    def release_attempt_file(self, path: Path, *, retire: bool) -> None:
+        """End the attempt's hold on ``path`` (and its ``.part``).  ``retire``: the attempt was refused, so its files are
+        queued to the retire queue now (design 2.5.6 / 2.6: no wait for the next publication); the outermost step entry
+        sweeps the queue with ``collect=True`` once the attempt's frame has returned.  Without ``retire`` reachability
+        decides from now on (a published handle keeps its own copy by name).  Never raises."""
+        names = getattr(self, "_in_flight_temp_names", None)
+        if names is not None:
+            names.difference_update(self._attempt_file_names(path))
+        if not retire:
+            return
+        retired = getattr(self, "_retired_live_copies", None)
+        if retired is None:
+            retired = self._retired_live_copies = []
+        for candidate in (path, path.with_suffix(".part")):
+            if candidate not in retired:
+                retired.append(candidate)
+
+    @staticmethod
+    def _attempt_file_names(path: Path) -> set[str]:
+        return {os.path.normcase(path.name), os.path.normcase(path.with_suffix(".part").name)}
+
     @staticmethod
     def _remove_detached_copy(path: Path) -> None:
         """Best-effort delete of a private live copy.
@@ -7162,6 +7237,14 @@ class PDFModel:
             managers.append(legacy)
         for manager in managers:
             for path in manager.stored_file_paths():
+                names.add(os.path.normcase(path.name))
+        # D47 (1), the invariant: a sweep never deletes (a) a file an attempt still in progress reserved (written or
+        # opened, not yet published: ``reserve_attempt_file``), nor (b) a file the live lease's pending restore reaches
+        # (``CommandManager.record`` under a lease: ``lease.undo_record`` would put those commands back)
+        names.update(getattr(self, "_in_flight_temp_names", ()))
+        lease = getattr(getattr(self, "write_gate", None), "lease", None)
+        if lease is not None and getattr(lease, "undo_record", None) is not None:
+            for path in stored_file_paths_of(getattr(lease, "pending_restore", ())):
                 names.add(os.path.normcase(path.name))
         for doc in [session.doc for session in sessions] + [getattr(self, "_legacy_doc", None)]:
             # By the handle's NAME only, no stat or resolve: this runs after every legacy edit, and a tab on an

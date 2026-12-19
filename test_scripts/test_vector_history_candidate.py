@@ -158,18 +158,49 @@ def _spy_executor(monkeypatch) -> list:
     return calls
 
 
-def _tamper(cmd, attr: str) -> None:
-    snap = getattr(cmd, attr)
-    assert SECOND in snap
-    tampered = DocSnapshot.of(
-        bytes(snap).replace(SECOND, SECOND_TAMPERED), snap.book, xref_epoch=snap.xref_epoch, page_state=snap.page_state,
+def stored_content(revision) -> bytes:
+    """The stored bytes of a boundary, through the StoredRevision API (6b step iv): a RAM revision's ``ram_bytes_of``,
+    a FILE revision's file (read whole HERE, a test helper; production never reads a FILE revision as bytes)."""
+    from model.edit_commands import ram_bytes_of
+
+    if revision.is_ram:
+        return bytes(ram_bytes_of(revision))
+    return Path(revision.file_path).read_bytes()
+
+
+def with_content(revision, data: bytes, model: PDFModel):
+    """A revision of the SAME form as ``revision`` (RAM or FILE) holding ``data``, with its metadata."""
+    from model.edit_commands import write_file_revision
+
+    meta = {"book": revision.book, "xref_epoch": revision.xref_epoch, "page_state": revision.page_state}
+    if revision.is_ram:
+        return DocSnapshot.of(data, **meta)
+    return write_file_revision(model.private_temp_file("hist_test"), data, **meta)
+
+
+def as_file(revision, model: PDFModel):
+    """The FILE form of a boundary (same content and metadata), through the step-iv writer."""
+    from model.edit_commands import write_file_revision
+
+    return write_file_revision(
+        model.private_temp_file("hist_test"), stored_content(revision),
+        book=revision.book, xref_epoch=revision.xref_epoch, page_state=revision.page_state,
     )
-    setattr(cmd, attr, tampered)
+
+
+def _tamper(cmd, attr: str) -> None:
+    """Replace one boundary with a consistent revision of the same form whose unrelated object differs (a FILE
+    revision is rewritten through the writer, so its hash matches: the digest pass, not the file check, refuses it)."""
+    snap = getattr(cmd, attr)
+    data = stored_content(snap)
+    assert SECOND in data
+    setattr(cmd, attr, with_content(snap, data.replace(SECOND, SECOND_TAMPERED), cmd._model))
 
 
 # ---- 1. a tampered unrelated object is refused before publication ----------------------------------------------
+@pytest.mark.parametrize("storage", ["ram", "file"])
 @pytest.mark.parametrize("direction", ["undo", "redo"])
-def test_a_tampered_unrelated_object_is_refused_before_publication(tmp_path, direction):
+def test_a_tampered_unrelated_object_is_refused_before_publication(tmp_path, direction, storage):
     from model.edit_commands import HistoryStepRefused
     from model.object_op_refusal import ObjectOpRefusal
 
@@ -178,7 +209,10 @@ def test_a_tampered_unrelated_object_is_refused_before_publication(tmp_path, dir
     cm = model.command_manager
     if direction == "redo":
         assert cm.undo()
-    _tamper(cmd, "_before_bytes" if direction == "undo" else "_after_bytes")
+    attr = "_before_bytes" if direction == "undo" else "_after_bytes"
+    if storage == "file":
+        setattr(cmd, attr, as_file(getattr(cmd, attr), model))
+    _tamper(cmd, attr)
     before = _state(model)
     with pytest.raises(HistoryStepRefused) as info:
         getattr(cm, direction)()
@@ -218,10 +252,7 @@ def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path,
         raise MemoryError
 
     if case == "unreadable_bytes":
-        snap = getattr(cmd, attr)
-        setattr(cmd, attr, DocSnapshot.of(
-            b"not a pdf at all", snap.book, xref_epoch=snap.xref_epoch, page_state=snap.page_state,
-        ))
+        setattr(cmd, attr, with_content(getattr(cmd, attr), b"not a pdf at all", model))
     elif case == "memory_in_pass":
         monkeypatch.setattr(cs, "digest_table", raise_memory)
         expected = ObjectOpRefusal.VECTOR_HISTORY_MEMORY
@@ -268,6 +299,9 @@ def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path,
     assert type(info.value) is HistoryStepRefused and info.value.reason == expected
     assert _state(model) == before
     assert model.vector_editing_blocked is None and not model.write_gate.active
+    # 6b step iv: a MEMORY case restarted on the FILE rung and was refused there too; its live_ copy is gone (the
+    # attempt cleared the failure's MuPDF locals before closing, the step entry swept) while the refusal is still held
+    assert not list(Path(model.temp_dir.name).glob("live_*"))
 
 
 def test_adjacent_vector_deletes_share_their_equal_boundary_digest(tmp_path):
@@ -841,11 +875,15 @@ def test_the_stored_tables_are_packed_and_counted(tmp_path):
         assert isinstance(table, cs.PackedTable) and not hasattr(table, "edges") and not hasattr(table, "edge_keys")
     assert cmd.vector_digest_before.xref_length == cmd.exact_before.xref_length
     assert cmd.vector_digest_after.xref_length == cmd.exact_after.xref_length
+    from model.edit_commands import revision_hash, revision_size
+
     chunks = cmd._snapshot_chunks()
-    assert chunks[:2] == (cmd._before_bytes, cmd._after_bytes)
+    assert chunks[0] is cmd._before_bytes and chunks[1] is cmd._after_bytes  # RAM boundaries are chunks
     assert chunks[2] is cmd.vector_digest_before and chunks[3] is cmd.vector_digest_after and len(chunks) == 5
-    unique = {bytes(c) for c in chunks}
-    assert model.command_manager._unique_byte_total() == sum(len(c) for c in unique)
+    unique = {revision_hash(c): revision_size(c) for c in chunks}  # content-keyed, through the revision API
+    assert model.command_manager._unique_byte_total() == sum(unique.values())
+    cmd._before_bytes = as_file(cmd._before_bytes, model)  # a FILE boundary is no RAM chunk (design 2.1)
+    assert cmd._snapshot_chunks()[0] is cmd._after_bytes and len(cmd._snapshot_chunks()) == 4
 
 
 def test_eviction_counts_the_stored_tables(tmp_path):
@@ -854,8 +892,11 @@ def test_eviction_counts_the_stored_tables(tmp_path):
     first = _delete(model)
     _delete(model, (70.0, 30.0))
     assert cm.undo_count == 2
-    snapshots = {bytes(c._before_bytes) for c in cm._undo_stack} | {bytes(c._after_bytes) for c in cm._undo_stack}
-    cm.MAX_UNDO_STACK_BYTES = sum(len(s) for s in snapshots) + 16  # both deletes' snapshots fit, not their tables
+    from model.edit_commands import revision_hash, revision_size
+
+    boundaries = [b for c in cm._undo_stack for b in c.stored_boundaries()]
+    snapshots = {revision_hash(b): revision_size(b) for b in boundaries}
+    cm.MAX_UNDO_STACK_BYTES = sum(snapshots.values()) + 16  # both deletes' snapshots fit, not their tables
     cm._trim_undo_stack_if_needed()
     assert cm.undo_count == 1 and cm._undo_stack[0] is not first
 
@@ -942,6 +983,9 @@ def test_a_legacy_command_that_refuses_still_bumps_the_revision():
             return False
 
         def _snapshot_chunks(self):
+            return ()
+
+        def stored_boundaries(self):  # what the reachability sweep reads (design 2.2): no boundary at all
             return ()
 
     cm = CommandManager()
@@ -1036,7 +1080,7 @@ def test_prepare_step_moves_private_stacks_only(monkeypatch, case):
         cm._undo_stack, cm._redo_stack = twin._undo_stack, twin._redo_stack
         if case == "redo_dedup_trim":
             top = cm._redo_stack[-1]
-            top._before_bytes = DocSnapshot.of(bytes(cm._undo_stack[-1]._after_bytes), None)  # equal, not the same
+            top._before_bytes = DocSnapshot.of(stored_content(cm._undo_stack[-1]._after_bytes), None)  # equal, not same
             cm.MAX_UNDO_STACK_BYTES = 64 * 3
     _Legacy.calls.clear()
     live = (list(cm._undo_stack), list(cm._redo_stack), cm._saved_marker, cm._rewound_since_saved)
