@@ -56,6 +56,12 @@ class ObjectOpRefusal(str, enum.Enum):
     VECTOR_HISTORY_UNREADABLE = "vector_history_unreadable"
     VECTOR_HISTORY_STALE = "vector_history_stale"
     VECTOR_HISTORY_MEMORY = "vector_history_memory"
+    # B7 drafts 6b (storage ladder, design 2.4 / 2.8): a delete for which the RAM draft ran out of memory and the disk
+    # rung was not allowed or ran out of memory too; a delete, Undo or Redo whose private disk write failed (full or
+    # unwritable temp volume).  The delete codes keep the selection (``vector_paths.commit.KEEPS_SELECTION``).
+    VECTOR_MEMORY = "vector_memory"
+    VECTOR_DISK_FULL = "vector_disk_full"
+    VECTOR_HISTORY_DISK = "vector_history_disk"
 
 
 @dataclass(frozen=True)

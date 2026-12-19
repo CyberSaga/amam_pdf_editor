@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import fitz
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -338,3 +339,32 @@ def test_after_a_non_scalar_refusal_a_clean_document_still_commits(tmp_path):
     model = _model(tmp_path)
     info = _select_row(model, 1)
     assert model.commit_vector_plan(_plan(model, info.token), info.token) is not None
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [("VECTOR_MEMORY", True), ("VECTOR_DISK_FULL", True), ("VECTOR_COMMIT_REJECTED", False)],
+)
+def test_a_memory_or_disk_refusal_inside_the_draft_keeps_the_selection(tmp_path, monkeypatch, name, kept):
+    """B7 drafts 6b (design 2.4 B-4, 2.8): the rungs refuse MEMORY / DISK_FULL from inside the draft (step v); the
+    selection stays so Del retries it.  ``_Refused`` cleared it for every code before; a commit rejection still
+    clears it (the control).  The refusal is injected at the first draft step (``_match_source``)."""
+    from model.vector_paths import commit
+
+    model = _model(tmp_path)
+    info = _select_row(model, 1)
+    plan = _plan(model, info.token)
+    source, before = model.doc, _objects(model)
+    reason = ObjectOpRefusal[name]
+
+    def refuse(_source, _draft):
+        raise commit._Refused(reason)
+
+    monkeypatch.setattr(commit, "_match_source", refuse)
+    assert model.commit_vector_plan(plan, info.token) is None
+    assert model.last_object_op_refusal.reason is reason
+    assert model.doc is source and _objects(model) == before and model.edit_count == 0
+    assert (model.vector_selection_presentation() is not None) is kept
+    if kept:
+        monkeypatch.undo()  # the kept selection is the live one: pressing Del again deletes it
+        assert model.commit_vector_plan(_plan(model, info.token), info.token) is not None

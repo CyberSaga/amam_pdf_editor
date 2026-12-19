@@ -43,6 +43,9 @@ _ONE_REF = re.compile(r"^(\d+)\s+\d+\s+R$")
 _DROPPED = frozenset({"/Filter", "/DecodeParms", "/DL", "/Length"})
 # Trailer keys that describe the file's storage, not the document: the writer owns them.
 _TRAILER_STORAGE = frozenset({"/Size", "/Prev", "/XRefStm", "/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms", "/DL"})
+# Refusals raised inside the draft that keep the selection (B7 drafts 6b, design 2.4 B-4 / 2.8): out of memory or
+# disk says nothing about the selection, so Del retries it; every other draft refusal clears it.
+KEEPS_SELECTION = frozenset({ObjectOpRefusal.VECTOR_MEMORY, ObjectOpRefusal.VECTOR_DISK_FULL})
 
 
 @dataclass(frozen=True)
@@ -524,7 +527,8 @@ def _run(
         model.last_object_op_refusal = None
         return VectorCommitResult(before, t0, t1, command)
     except _Refused as exc:
-        model.clear_vector_selection()
+        if exc.reason not in KEEPS_SELECTION:
+            model.clear_vector_selection()
         _fail(model, exc.reason)
         return None
     finally:

@@ -180,6 +180,40 @@ def test_a_stale_refusal_keeps_the_selection_the_model_kept_on_screen(qapp, monk
         _close(view, model, qapp)
 
 
+@pytest.mark.parametrize("name", ["VECTOR_MEMORY", "VECTOR_DISK_FULL"])
+def test_a_memory_or_disk_refusal_keeps_the_selection_drawn_and_says_why(qapp, monkeypatch, tmp_path, name):
+    """B7 drafts 6b (design 4, controller B-12): a delete refused for memory or disk keeps the model's selection
+    (``commit.KEEPS_SELECTION``), so the view keeps it drawn and Del can retry; the toast is the code's sentence.
+    The refusal itself is produced by the rungs (steps iv/v); here the model's answer is stubbed."""
+    from controller.object_op_refusals import REASON_SENTENCES
+    from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
+
+    reason = ObjectOpRefusal[name]
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    toasts: list[str] = []
+    monkeypatch.setattr(controller, "_vector_toast", toasts.append)
+
+    def refused_in_the_draft(plan, token, **_kw):
+        model.last_object_op_refusal = ObjectOpRefused(reason)
+        return None  # nothing published; the model kept its selection (KEEPS_SELECTION)
+
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, fitz.Point(170, 220))
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        token = _selected_token(view)
+        before = _stream(model)
+        monkeypatch.setattr(model, "record_vector_delete", refused_in_the_draft)
+        controller._on_vector_delete(token)
+        qapp.processEvents()
+        assert toasts == [REASON_SENTENCES[reason]]
+        assert model.vector_selection_presentation() is not None
+        assert _selected_token(view) == token  # still drawn: what the model holds is what the user sees
+        assert _stream(model) == before and model.command_manager.undo_count == 0
+    finally:
+        _close(view, model, qapp)
+
+
 def test_the_context_menu_entry_deletes_the_selection_it_was_opened_on(qapp, monkeypatch, tmp_path):
     controller, view, model = _start(qapp, monkeypatch, tmp_path)
     try:

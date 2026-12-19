@@ -39,6 +39,7 @@ No Qt.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -76,6 +77,28 @@ def is_out_of_memory(exc: BaseException) -> bool:
         return False
     text = str(exc)
     return bool(_NATIVE_OOM.search(text)) or "<class 'MemoryError'>" in text
+
+
+# MuPDF's file-operation failures (fz_write / fz_close_output / fz_tell / fz_seek / remove / open on its native file
+# output; strings in mupdfcpp64.dll 1.27.1).  A failed write removes the partial file, and a failing remove REPLACES
+# the original "cannot fwrite: ..." text (probe P-2, B7 drafts 6b design 2.8), so the remove counts too.
+_NATIVE_FILE_OP = re.compile(r"\bcannot (?:fwrite|fclose|ftell|f?seek|remove file|open file)\b")
+
+
+def is_storage_failure(exc: BaseException) -> bool:
+    """True for a failed write to disk: ``OSError``, or MuPDF's ``FzErrorSystem`` naming a file operation.
+
+    Only meaningful around a write to the caller's OWN private path (:func:`save_private`, the FILE rung's tail
+    patch and copy; B7 drafts 6b design 2.8), never around parsing, where "cannot open file" is the input's.  The
+    real full-disk text needs a size-limited volume and is not measured (P-2 owed); the class and the masking
+    remove message are.  Never true for an allocation failure (:func:`is_out_of_memory`).
+    """
+    if isinstance(exc, OSError):
+        return exc.errno != errno.ENOMEM  # a memory failure is :func:`is_out_of_memory`'s, never the disk sentence
+    system = getattr(getattr(fitz, "mupdf", None), "FzErrorSystem", None)
+    if system is None or not isinstance(exc, system):
+        return False
+    return bool(_NATIVE_FILE_OP.search(str(exc)))
 
 # A whole-document ``encryption=KEEP`` snapshot of a live document.  The model owns
 # the real one (``PDFModel.serialize_document_bytes``: its private temp dir, and
@@ -323,6 +346,38 @@ def serialize_via_file(
             path.unlink(missing_ok=True)
         except OSError:
             logger.warning("could not remove snapshot temp file %s", path)
+
+
+def _save_to_path(doc: fitz.Document, path: str, **options: int) -> None:
+    """The one native whole-document file write of :func:`save_private` (a test double replaces it)."""
+    doc.save(path, **options)
+
+
+def save_private(
+    source: fitz.Document,
+    path: str | Path,
+    *,
+    garbage: int = 0,
+    no_new_id: int = 1,
+    encryption: int = fitz.PDF_ENCRYPT_KEEP,
+) -> None:
+    """Write ``source`` whole to ``path``, a private file of the caller's (B7 drafts 6b design 2.5 step 1).
+
+    The FILE rung's serializer chokepoint (D15): the bytes :func:`serialize_in_memory` returns for the same
+    options, through MuPDF's native file output (``Document.save``), so both rungs hold identical boundaries.  The
+    defaults read a published handle without changing its content: ``garbage=0`` keeps the numbering and
+    ``no_new_id=1`` never rewrites the source's trailer ``/ID`` (P5).
+
+    Refuses (``ValueError``, before anything is written) a source whose file is encrypted on disk, whatever
+    ``encryption`` says: content of an encrypted source never reaches disk (owner 11-28, design 2.4), and the
+    FILE rung never runs for one.  ``ValueError``, not ``PermissionError``: an ``OSError`` would read as a full
+    disk.  Any writer failure propagates unchanged (never wrapped, never re-raised by message: B-1), so the caller
+    classifies it with :func:`is_storage_failure` / :func:`is_out_of_memory`.  ``path`` is the caller's own
+    (``.part`` naming, hashing, renaming and removal are the caller's).
+    """
+    if source_is_encrypted(source):
+        raise ValueError("save_private: an encrypted source never spills to disk")
+    _save_to_path(source, str(path), garbage=garbage, no_new_id=no_new_id, encryption=encryption)
 
 
 def serialize_in_memory(

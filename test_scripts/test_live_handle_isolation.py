@@ -13,7 +13,7 @@ Every full graft from a live handle therefore reads ``doc_bytes.isolated_copy``.
 2. Static guard: every full ``insert_pdf`` (and ``NavigationGraft.copy_pages``,
    which forwards its source to one) reads a ``with isolated_copy(...) as SRC``
    handle or is listed in :data:`EXEMPT_GRAFTS`; no serializer in
-   ``model/tools/``, ``controller/`` or ``model/pdf_model.py`` omits ``no_new_id``
+   ``model/tools/``, ``controller/``, ``model/pdf_model.py`` or ``model/vector_paths/`` omits ``no_new_id``
    and no decrypting one reads a live handle (reviewed exemptions aside).
 
 Pure model tests (no Qt).  ``isolated_copy`` is deliberately not imported at
@@ -689,6 +689,33 @@ def test_cached_copy_is_closed_when_the_handle_is_replaced(tmp_path: Path) -> No
         pdf_model.close()
 
 
+def test_save_private_leaves_the_live_handle_unchanged(model: PDFModel, tmp_path: Path) -> None:
+    """B7 drafts 6b (design 2.5 step 1): the FILE rung's writer reads the published handle; its content (trailer,
+    every object, every stream, ``is_dirty``) never changes, and an encrypted source is refused before anything is
+    written (design 2.4).  Layout, measured 12-19 (1.27.1): unchanged on the classic fixtures; on the objstm
+    fixture it moves (7 of 13 rows), as the RAM rung's ``serialize_in_memory`` of the same handle does, so it is
+    pinned as moving there (a reader of the LAYOUT_MOVERS kind, D40)."""
+    from model import doc_bytes  # noqa: PLC0415
+
+    live = model.doc
+    before, layout = _live_state(live), _live_layout(live)
+    target = tmp_path / "hist_purity.part"
+    encrypted = doc_bytes.source_is_encrypted(live)
+    if encrypted:
+        with pytest.raises(ValueError):
+            doc_bytes.save_private(live, target)
+        assert not target.exists()
+    else:
+        doc_bytes.save_private(live, target)
+        with fitz.open(str(target), filetype="pdf") as written:
+            assert "page one" in written[0].get_text()
+    assert model.doc is live
+    assert _live_state(live) == before
+    objstm = any(entry[1] == "o" for entry in layout)
+    assert (_live_layout(live) != layout) is (objstm and not encrypted)
+    _assert_keep_save_still_reads(live, tmp_path)
+
+
 def test_cached_copy_is_closed_with_the_model(model: PDFModel) -> None:
     model.get_page_pixmap(1, scale=0.5)
     copy = model._reader_copy_cache.copy
@@ -702,7 +729,8 @@ def test_cached_copy_is_closed_with_the_model(model: PDFModel) -> None:
 SCAN_ROOTS = ("model", "controller", "view", "utils")
 SCAN_FILES = ("main.py",)
 # model/pdf_model.py since review r1 S3 of 1b: its snapshot readers serialize the live handle too.
-SERIALIZER_ROOTS = ("model/tools", "controller", "model/pdf_model.py")
+# model/vector_paths since B7 drafts 6b (design 2.5 step 1, B-10): the vector commit serializes the published handle.
+SERIALIZER_ROOTS = ("model/tools", "controller", "model/pdf_model.py", "model/vector_paths")
 
 # Graft sinks: method name -> (positional index, keyword) of the SOURCE document.
 SINKS = {"insert_pdf": (0, "docsrc"), "insert_file": (0, "infile"), "copy_pages": (0, "src")}
@@ -713,15 +741,17 @@ SERIALIZERS = {
     "serialize_doc",
     "serialize_document_bytes",
     "_document_bytes",
+    "save_private",  # doc_bytes, the FILE rung's whole-document write (B7 drafts 6b)
 }
 # Readers whose serializers may decrypt (encryption NONE): an authenticated encrypted
 # live handle serialized with NONE keeps its trailer and objects but loses its crypt
 # state, so its next KEEP save writes undecryptable streams (1b probe, 1.27.1).
-DECRYPT_ROOTS = ("model/pdf_optimizer.py", "model/tools", "controller", "model/pdf_model.py")
+DECRYPT_ROOTS = ("model/pdf_optimizer.py", "model/tools", "controller", "model/pdf_model.py", "model/vector_paths")
 # Serializer name -> positional index of the document argument (None: the receiver).
 DECRYPT_DOC_ARG: dict[str, int | None] = {
     "tobytes": None,
     "save": None,
+    "save_private": 0,
     "serialize_in_memory": 0,
     "serialize_doc": 0,
     "serialize_document_bytes": 0,
@@ -802,6 +832,19 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
     ("model/pdf_model.py", "PDFModel._capture_doc_snapshot", "self.serialize_document_bytes(self.doc)"): (
         "the SnapshotCommand before/after capture around a write (no reader calls it since 1b); "
         "its /ID rewrite of the live handle is a residual, TODOS B7 drafts 1b review r1"
+    ),
+    # model/vector_paths (B7 drafts 6b): numpy array bytes, not document serializations.
+    ("model/vector_paths/edit.py", "selection_digest", "np.ascontiguousarray(mask, dtype=bool).tobytes()"): (
+        "numpy array bytes (the selection mask digest), not a document serialization"
+    ),
+    ("model/vector_paths/transport.py", "save_index", "np.save(handle, np.concatenate(parts), allow_pickle=False)"): (
+        "numpy array file write (the vector index transport), not a document serialization"
+    ),
+    ("model/vector_paths/transport.py", "_validate_paints", "paints.tobytes()"): (
+        "numpy array bytes (paint table check), not a document serialization"
+    ),
+    ("model/vector_paths/transport.py", "_validate_pens", "pens.tobytes()"): (
+        "numpy array bytes (pen table check), not a document serialization"
     ),
 }
 
@@ -949,8 +992,9 @@ def _root_files(root: str) -> list[Path]:
     return [path] if path.is_file() else sorted(path.rglob("*.py"))
 
 
-def _serializer_sites() -> list[tuple[str, str, str, int]]:
-    sites = []
+def _serializer_calls() -> list[tuple[str, str, ast.Call]]:
+    """``(file, qualname, call)`` of every serializer call under :data:`SERIALIZER_ROOTS`, before any filter."""
+    calls = []
     for root in SERIALIZER_ROOTS:
         for path in _root_files(root):
             scan = _scan(path)
@@ -960,11 +1004,32 @@ def _serializer_sites() -> list[tuple[str, str, str, int]]:
                     continue
                 if name not in SERIALIZERS:
                     continue
-                value = _kw(call, "no_new_id")
-                if isinstance(value, ast.Constant) and value.value:
-                    continue
-                sites.append((_rel(path), qualname, ast.unparse(call), call.lineno))
+                calls.append((_rel(path), qualname, call))
+    return calls
+
+
+def _serializer_sites() -> list[tuple[str, str, str, int]]:
+    sites = []
+    for file, qualname, call in _serializer_calls():
+        value = _kw(call, "no_new_id")
+        if isinstance(value, ast.Constant) and value.value:
+            continue
+        sites.append((file, qualname, ast.unparse(call), call.lineno))
     return sites
+
+
+def test_guard_visits_the_vector_commits_serializer_calls() -> None:
+    """B7 drafts 6b test 20 (B-10): not vacuous for ``model/vector_paths``: the commit's own whole-document
+    serialization (the history ``after`` image) is a call the guard visits, so a FILE-rung ``save_private`` added
+    there is checked too.  NOT covered (reviewer finding 1, 12-19, reproduced): a raw ``source.save(path,
+    no_new_id=1)`` passes both guards; a "no document save outside doc_bytes under model/vector_paths" check is owed
+    before step (v) (TODOS)."""
+    visited = {(f, q, _call_name(c)) for f, q, c in _serializer_calls()}
+    assert ("model/vector_paths/commit.py", "_run", "serialize_in_memory") in visited, sorted(
+        v for v in visited if v[0].startswith("model/vector_paths")
+    )
+    assert "save_private" in SERIALIZERS and DECRYPT_DOC_ARG.get("save_private") == 0
+    assert "model/vector_paths" in DECRYPT_ROOTS
 
 
 def test_no_serializer_in_tools_or_controller_rewrites_the_trailer_id() -> None:
