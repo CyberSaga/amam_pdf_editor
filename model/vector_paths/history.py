@@ -25,6 +25,7 @@ from model.vector_paths import commit as commit_module
 from model.vector_paths import commit_state as cs
 
 if TYPE_CHECKING:
+    from model.edit_commands import StoredRevision
     from model.pdf_model import PDFModel
 
 logger = logging.getLogger(__name__)
@@ -51,9 +52,12 @@ class PreparedHistoryStep:
     elapsed_ms: float
 
 
-def candidate_from(model: PDFModel, snapshot: bytes) -> fitz.Document:
-    """The private candidate of a stored boundary (RAM).  6b adds the temp-file rung behind this seam (D19)."""
-    doc = fitz.open("pdf", snapshot)
+def candidate_from(model: PDFModel, revision: StoredRevision | bytes) -> fitz.Document:
+    """The private candidate of a stored boundary (RAM).  6b adds the temp-file rung behind this seam (D19); until
+    then a non-RAM revision raises ``TypeError`` before anything is opened (an unreadable step, design 2.1)."""
+    from model.edit_commands import ram_bytes_of
+
+    doc = fitz.open("pdf", ram_bytes_of(revision))
     try:
         return model._reauthenticate_if_needed(doc)
     except BaseException:  # the handle is private: close it now, not at GC (6a Carbon slice review 6)
@@ -95,7 +99,7 @@ def _verify_and_publish(
     from model.edit_commands import HistoryOwnerMismatch, HistoryStepRefused, HistoryStepStale, MaintenanceBook
 
     undo = direction == "undo"
-    snapshot = cmd._before_bytes if undo else cmd._after_bytes
+    boundary = cmd._before_bytes if undo else cmd._after_bytes  # a StoredRevision: opened only by candidate_from
     stored = cmd.vector_digest_before if undo else cmd.vector_digest_after
     exact = cmd.exact_before if undo else cmd.exact_after
     # the base the step is decided against (2.3 step 2); nothing is assigned on the model before the swap
@@ -106,7 +110,7 @@ def _verify_and_publish(
     published = False
     try:
         try:
-            candidate = candidate_from(model, snapshot)
+            candidate = candidate_from(model, boundary)
         except Exception as exc:  # noqa: BLE001 - an unreadable stored step is a refusal, never a crash
             if is_out_of_memory(exc):  # MemoryError or MuPDF's native allocation failure (probe P-1)
                 raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_MEMORY, "candidate open") from exc
@@ -146,7 +150,7 @@ def _verify_and_publish(
                 raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_MEMORY, "history") from exc
             logger.exception("vector %s refused: the history step could not be prepared", direction)
             raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE, f"history: {exc}") from exc
-        book = getattr(snapshot, "book", None)
+        book = getattr(boundary, "book", None)
         try:
             computed = book.compute(model) if isinstance(book, MaintenanceBook) else None
         except Exception as exc:  # noqa: BLE001
@@ -154,8 +158,8 @@ def _verify_and_publish(
                 raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_MEMORY, "bookkeeping") from exc
             logger.exception("vector %s refused: the bookkeeping could not be prepared", direction)
             raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE, f"bookkeeping: {exc}") from exc
-        epoch = getattr(snapshot, "xref_epoch", None)
-        page_state = getattr(snapshot, "page_state", None)
+        epoch = getattr(boundary, "xref_epoch", None)
+        page_state = getattr(boundary, "page_state", None)
         prepared = PreparedHistoryStep(
             session_id, source, generation, revision, candidate, history,
             epoch if isinstance(epoch, int) and not isinstance(epoch, bool) else None,

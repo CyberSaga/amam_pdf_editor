@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import itertools
 import logging
 from abc import ABC, abstractmethod
@@ -146,8 +147,8 @@ class EditCommand(ABC):
         """回傳此指令持有的快照位元組數（byte-budget 修剪用）。預設 0。"""
         return 0
 
-    def _snapshot_chunks(self) -> tuple[bytes, ...]:
-        """Return all snapshot byte objects held by this command (for unique-byte accounting)."""
+    def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
+        """Return all snapshot byte objects held in RAM by this command (for unique-byte accounting)."""
         return ()
 
 
@@ -1053,7 +1054,77 @@ class MaintenanceBook:
         self.assign(model, self.compute(model))
 
 
-class DocSnapshot(bytes):
+def _blake2b_256(data: bytes) -> bytes:
+    return hashlib.blake2b(data, digest_size=32).digest()
+
+
+class StoredRevision:
+    """One stored document boundary of a history command (B7 drafts 6b, design 2.1).
+
+    The RAM form is :class:`DocSnapshot` (the bytes themselves); step 6b adds a FILE form (a private temp file, its
+    size and hash).  Every site that sizes, compares, budgets or restores a boundary goes through this API or the
+    module helpers (``revision_size`` / ``revision_hash`` / ``ram_bytes_of``), never ``len()`` / ``==`` /
+    ``bytes(...)``, so a FILE revision is never read as bytes.  Equality of two boundaries is ``(size, hash)`` plus
+    the metadata (``_snapshot_metadata``).
+    """
+
+    is_ram: bool = False
+    book: MaintenanceBook | None = None
+    xref_epoch: int | None = None
+    page_state: dict[str, object] | None = None
+
+    @property
+    def size(self) -> int:
+        raise NotImplementedError
+
+    def content_hash(self) -> bytes:
+        """BLAKE2b-256 of the stored document bytes."""
+        raise NotImplementedError
+
+    def ram_snapshot(self) -> bytes:
+        """The bytes a restore opens; a non-RAM revision raises ``TypeError`` (it never reaches a bytes reader)."""
+        raise TypeError(f"{type(self).__name__} is not a RAM revision")
+
+    def with_metadata(
+        self, book: MaintenanceBook | None, xref_epoch: int | None, page_state: dict[str, object] | None,
+    ) -> StoredRevision:
+        """A new revision of the same content carrying this metadata; ``self`` is left unchanged."""
+        raise NotImplementedError
+
+
+def revision_size(snapshot: StoredRevision | bytes) -> int:
+    """The stored size of a boundary (a revision, or the plain bytes a non-vector command may hold)."""
+    if isinstance(snapshot, StoredRevision):
+        return snapshot.size
+    if isinstance(snapshot, (bytes, bytearray)):
+        return len(snapshot)
+    raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
+
+
+def revision_hash(snapshot: StoredRevision | bytes) -> bytes:
+    """BLAKE2b-256 of a boundary: cached on a revision, computed each time for plain bytes."""
+    if isinstance(snapshot, StoredRevision):
+        return snapshot.content_hash()
+    if isinstance(snapshot, (bytes, bytearray)):
+        return _blake2b_256(snapshot)
+    raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
+
+
+def ram_bytes_of(snapshot: StoredRevision | bytes) -> bytes:
+    """The bytes to open for a boundary held in RAM; ``TypeError`` for a non-RAM revision or a non-boundary."""
+    if isinstance(snapshot, StoredRevision):
+        return snapshot.ram_snapshot()
+    if isinstance(snapshot, (bytes, bytearray)):
+        return snapshot
+    raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
+
+
+def _ram_chunks(*boundaries: StoredRevision | bytes) -> tuple[StoredRevision | bytes, ...]:
+    """The boundaries that occupy RAM (the undo budget's chunks); a non-RAM revision contributes nothing."""
+    return tuple(b for b in boundaries if not isinstance(b, StoredRevision) or b.is_ram)
+
+
+class DocSnapshot(bytes, StoredRevision):
     """Whole-document snapshot bytes plus the :class:`MaintenanceBook` taken at
     the same instant.
 
@@ -1061,9 +1132,11 @@ class DocSnapshot(bytes):
     of a :class:`SnapshotCommand` comes from, so carrying the book on the bytes
     puts the bookkeeping capture at that single chokepoint -- no controller call
     site (there are dozens) has to remember it.  It is still plain ``bytes`` to
-    everything else.
+    everything else.  It is also the RAM form of :class:`StoredRevision`.
     """
 
+    is_ram = True
+    _content_hash: bytes | None = None
     book: MaintenanceBook | None = None
     # The live document's xref-numbering epoch at capture (garbage=0 keeps the
     # numbering, so restoring this snapshot reinstates it).
@@ -1088,8 +1161,28 @@ class DocSnapshot(bytes):
         snapshot.page_state = page_state
         return snapshot
 
+    @property
+    def size(self) -> int:
+        return len(self)
 
-def _stamp_live_epoch(model: Any, after_bytes: bytes) -> bytes:
+    def content_hash(self) -> bytes:
+        digest = self._content_hash
+        if digest is None:  # lazily, once: a snapshot is never modified
+            digest = self._content_hash = _blake2b_256(self)
+        return digest
+
+    def ram_snapshot(self) -> bytes:
+        return self
+
+    def with_metadata(
+        self, book: MaintenanceBook | None, xref_epoch: int | None, page_state: dict[str, object] | None,
+    ) -> DocSnapshot:
+        twin = DocSnapshot.of(self, book, xref_epoch=xref_epoch, page_state=page_state)
+        twin._content_hash = self._content_hash  # same content
+        return twin
+
+
+def _stamp_live_epoch(model: Any, after_bytes: StoredRevision | bytes) -> StoredRevision | bytes:
     """Give a bare ``after`` snapshot the live document's xref epoch.
 
     ``after`` is the state the live document is in when the command is
@@ -1109,6 +1202,10 @@ def _stamp_live_epoch(model: Any, after_bytes: bytes) -> bytes:
     page_state = capture() if callable(capture) else None
     if not isinstance(page_state, dict):
         page_state = getattr(after_bytes, "page_state", None)
+    if isinstance(after_bytes, StoredRevision):  # restamped through the revision, never read as bytes (6b, 2.1)
+        return after_bytes.with_metadata(
+            _book_of(after_bytes), epoch, page_state if isinstance(page_state, dict) else None,
+        )
     return DocSnapshot.of(
         after_bytes,
         _book_of(after_bytes),
@@ -1289,8 +1386,8 @@ class SnapshotCommand(EditCommand):
         model: Any,
         command_type: str,
         affected_pages: list,
-        before_bytes: bytes,
-        after_bytes: bytes,
+        before_bytes: StoredRevision | bytes,
+        after_bytes: StoredRevision | bytes,
         description: str,
         *,
         before_placeholder_active: bool | None = None,
@@ -1331,14 +1428,16 @@ class SnapshotCommand(EditCommand):
         return self._affected_pages
 
     def _byte_size(self) -> int:
-        return len(self._before_bytes) + len(self._after_bytes)
+        # the RAM the boundaries hold, sized through the revision (6b, design 2.1)
+        return sum(revision_size(c) for c in self._snapshot_chunks())
 
-    def _snapshot_chunks(self) -> tuple[bytes, ...]:
-        return (self._before_bytes, self._after_bytes)
+    def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
+        return _ram_chunks(self._before_bytes, self._after_bytes)
 
     def execute(self) -> None:
         """redo：從 after_bytes 還原文件，並重建 TextBlock 索引。"""
-        self._model._restore_doc_from_snapshot(self._after_bytes)
+        # ram_bytes_of: a non-RAM revision raises here, before it can reach fitz.open (6b, design 2.1)
+        self._model._restore_doc_from_snapshot(ram_bytes_of(self._after_bytes))
         if self._after_placeholder_active is not None:
             self._model._set_blank_placeholder_active(self._after_placeholder_active)
         # Structural redo avoids the old eager full rebuild and only restores the hot pages.
@@ -1347,7 +1446,7 @@ class SnapshotCommand(EditCommand):
 
     def undo(self) -> None:
         """撤銷：從 before_bytes 還原文件，並重建 TextBlock 索引。"""
-        self._model._restore_doc_from_snapshot(self._before_bytes)
+        self._model._restore_doc_from_snapshot(ram_bytes_of(self._before_bytes))
         if self._before_placeholder_active is not None:
             self._model._set_blank_placeholder_active(self._before_placeholder_active)
         # The remaining pages are rebuilt later through the model/controller lazy path.
@@ -1391,8 +1490,8 @@ class VectorDeleteCommand(SnapshotCommand):
         model: Any,
         command_type: str,
         affected_pages: list,
-        before_bytes: bytes,
-        after_bytes: bytes,
+        before_bytes: StoredRevision | bytes,
+        after_bytes: StoredRevision | bytes,
         description: str,
         *,
         digest_before: bytes,
@@ -1407,12 +1506,13 @@ class VectorDeleteCommand(SnapshotCommand):
         self.exact_after = exact_after
         self._sidecar_blob = exact_before.to_bytes() + b"\x00" + exact_after.to_bytes()
 
-    def _byte_size(self) -> int:
-        return sum(len(c) for c in self._snapshot_chunks())
-
-    def _snapshot_chunks(self) -> tuple[bytes, ...]:
-        # the packed tables and the sidecar are history memory too: eviction counts only chunks (design 2.7, I-15)
-        return (self._before_bytes, self._after_bytes, self.vector_digest_before, self.vector_digest_after, self._sidecar_blob)
+    def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
+        # the packed tables and the sidecar are history memory too: eviction counts only chunks (design 2.7, I-15);
+        # a boundary contributes only while it is held in RAM (6b, design 2.1)
+        return (
+            *_ram_chunks(self._before_bytes, self._after_bytes),
+            self.vector_digest_before, self.vector_digest_after, self._sidecar_blob,
+        )
 
     def execute(self) -> None:
         raise UnverifiedHistoryStep("a vector delete is redone only through the verified history step")
@@ -1874,19 +1974,27 @@ class CommandManager:
                 and prev.vector_digest_after == curr.vector_digest_before
             ):
                 curr.vector_digest_before = prev.vector_digest_after
-        if prev._after_bytes is curr._before_bytes:
+        shared, own = prev._after_bytes, curr._before_bytes
+        if shared is own:
             return
         # Equal bytes are not an equal boundary when the bookkeeping riding on them differs (a book or the
         # tools' page state changed between two captures of the same document, B7 drafts 3): sharing would
-        # make undo of ``curr`` restore ``prev``'s bookkeeping.
-        if prev._after_bytes == curr._before_bytes and _snapshot_metadata(prev._after_bytes) == _snapshot_metadata(
-            curr._before_bytes
-        ):
-            curr._before_bytes = prev._after_bytes
-            logger.debug(
-                "CommandManager: deduplicated adjacent snapshot boundary (%s bytes shared)",
-                len(prev._after_bytes),
-            )
+        # make undo of ``curr`` restore ``prev``'s bookkeeping.  Direction rule (6b design 2.7: dedup never re-points a
+        # FILE boundary at a RAM one, and a non-vector command stays RAM): two RAM sides compare bytes directly (a
+        # memcmp, measured 23x cheaper than two BLAKE2b passes on the GUI thread, 12-19); two non-RAM sides compare
+        # (size, BLAKE2b-256) through the revision API; a mixed pair is never deduplicated.
+        size = revision_size(shared)
+        shared_ram = getattr(shared, "is_ram", isinstance(shared, bytes))
+        own_ram = getattr(own, "is_ram", isinstance(own, bytes))
+        if shared_ram != own_ram:
+            return
+        if shared_ram:
+            same_content = size == revision_size(own) and shared == own
+        else:
+            same_content = size == revision_size(own) and revision_hash(shared) == revision_hash(own)
+        if same_content and _snapshot_metadata(shared) == _snapshot_metadata(own):
+            curr._before_bytes = shared
+            logger.debug("CommandManager: deduplicated adjacent snapshot boundary (%s bytes shared)", size)
 
     def _trim_undo_stack_if_needed(self) -> None:
         """Evict oldest undo entries when count or byte budget is exceeded."""
@@ -1930,13 +2038,15 @@ class CommandManager:
         # and evicts prematurely. bytes are hashable (CPython caches the hash on the
         # object), so a content-keyed set is exact and amortized-cheap across the
         # repeated calls in the trim loop.
-        seen: set[bytes] = set()
+        # Chunks are what a command holds in RAM (a non-RAM revision is never a chunk, 6b design 2.1); a RAM
+        # revision is bytes, so the content-keyed set stays as it was.
+        seen: set[StoredRevision | bytes] = set()
         total = 0
         for cmd in self._undo_stack:
             for chunk in cmd._snapshot_chunks():
                 if chunk not in seen:
                     seen.add(chunk)
-                    total += len(chunk)
+                    total += revision_size(chunk)
         return total
 
     def can_undo(self) -> bool:

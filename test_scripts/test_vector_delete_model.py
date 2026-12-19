@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from controller.object_op_refusals import REASON_SENTENCES  # noqa: E402
+from model.edit_commands import StoredRevision  # noqa: E402
 from model.object_op_refusal import ObjectOpRefusal  # noqa: E402
 from model.object_requests import VectorSelectionQuery  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
@@ -101,7 +102,8 @@ def test_exclusive_stream_is_written_in_place_and_bookkeeping_moves_once(tmp_pat
     assert _decoded(model) == plan.new_streams[0] and b"150 160 40 40 re f" not in _decoded(model)
     assert model.edit_count == edits + 1 and model.content_revision != rev
     assert model.secure_save_required is True
-    assert isinstance(result.before_bytes, bytes) and result.digest_before != result.digest_after
+    assert isinstance(result.before_bytes, StoredRevision) and result.before_bytes.is_ram  # 6b design 2.1
+    assert result.digest_before != result.digest_after
     assert model.vector_index(1) is plan.derived  # installed under the new revision
     assert "FlateDecode" in model.doc.xref_object(xref_before) and "DecodeParms" not in model.doc.xref_object(xref_before)
     assert model.commit_vector_plan(plan, info.token) is None  # the token is consumed
@@ -198,7 +200,7 @@ def test_undo_and_redo_restore_the_digest_tables_and_a_tampered_one_latches(tmp_
     result = model.commit_vector_plan(plan, info.token)
     assert result is not None
     after_bytes = model._capture_doc_snapshot()
-    cmd = SnapshotCommand(model, "vector_delete", [1], result.before_bytes, after_bytes, "delete")
+    cmd = SnapshotCommand(model, "vector_delete", [1], result.before_bytes.ram_snapshot(), after_bytes, "delete")
     cmd.vector_digest_before, cmd.vector_digest_after = result.digest_before, result.digest_after
     assert model.verify_vector_digest(cmd.vector_digest_after)
     cmd.undo()

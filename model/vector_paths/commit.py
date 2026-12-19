@@ -31,6 +31,7 @@ from model.doc_bytes import source_is_encrypted
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
 
 if TYPE_CHECKING:
+    from model.edit_commands import StoredRevision
     from model.pdf_model import PDFModel
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ _TRAILER_STORAGE = frozenset({"/Size", "/Prev", "/XRefStm", "/Type", "/W", "/Ind
 
 @dataclass(frozen=True)
 class VectorCommitResult:
-    before_bytes: bytes
+    before_bytes: StoredRevision  # the before-image, read through the StoredRevision API (6b, design 2.1)
     digest_before: cs.DigestTable
     digest_after: cs.DigestTable
     command: Any = None  # the recorded SnapshotCommand when the commit published a history record

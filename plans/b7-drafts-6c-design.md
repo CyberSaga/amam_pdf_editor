@@ -266,7 +266,10 @@ Flag PDF_EDITOR_VECTOR_EDIT stays OFF. Slice review covers 6c with the rest of t
 - O-4 (residual, TODOS, before the flag with the others of OA-20261130-01): a row under an unadmitted state (non-None
   `/SMask` 5,892 states in 61 files, `/BM` other than Normal, ...) is still probed opaque, so an invisible one over
   other ink is still picked (C-5). Not an owner ask by itself: it is today's behaviour, narrowed from every `gs` to
-  the unadmitted ones.
+  the unadmitted ones. Decided 12-19 (owner, OA-20261219-01 = B, D44): stays as it is and is a known limit; the real
+  effect (how many clicks on the 61 soft-mask files and the CAD files land on an invisible row) is measured before
+  the flag goes on, then re-decided. Answering `unresolved` instead is not "a few clicks": C-5 shows it would hit
+  every click on a page whose table is empty.
 
 ## 8. Carbon design review of rev 1 (12-14) and what changed
 
