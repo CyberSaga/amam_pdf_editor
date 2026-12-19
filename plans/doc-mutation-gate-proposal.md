@@ -213,6 +213,24 @@ Pinned by `test_a_read_that_writes_the_live_handle_is_a_finding_and_flips_is_dir
 `fz_run_page_contents` without unrotating the page, which is text-fidelity code (index geometry must not
 drift), so it is NOT done here. `interpret_page` has the same pattern (production callers not measured).
 
+### 9.2 plan-code-reviewer on 8d5750f4 (2026-12-19), judged against the code
+
+Verdict ship-with-fixes. Production half (write_epoch, touch at every write path, both cache keys) confirmed:
+undo/redo audit tests and the 3 bare-lease render tests red on 089f5b5b, green on 8d5750f4 [reproduced by the reviewer].
+
+| # | Finding | Evidence | State |
+|---|---|---|---|
+| F1 | guard installed from a function-scoped fixture, so a module/session-scoped PDFModel in a file's first test is never tracked (e.g. test_ocr_e2e.py `eng_model`) | reproduced (reviewer probe); install order confirmed by code read | FIXED, uncommitted: `pytest_configure` calls `install()`. Not re-recorded: sites the 18-entry record run missed may now surface on a full run. `_findings.clear()` at fixture setup still drops findings made during module-fixture setup. |
+| F2 | `_installed = True` set before imports/wrapping, so a failed install leaves the guard silently off | code read | FIXED, uncommitted: flag set after the last wrap; failure now aborts at configure |
+| F3 | `xref_set_key_exact` (`pdf_dict_puts`), `exact_set_key` instance patch and `insert_pdf` source argument are invisible to the runtime guard | reproduced (fake production frame) | OPEN, plan 4.2(2) scope not built; in TODOS |
+| F4 | allowlist keyed by site only, count-only ceiling: an entry can be swapped, a new ungated path to an allowlisted site passes | code read + grep | OPEN; key on (site, entry) is the fix; in TODOS |
+| F5 | docs not updated: PITFALLS.md 2077-2078 old cache key, ARCHITECTURE.md 437 lacks the plugin, stale comments (write_gate.py 61-62, plugin "Empty until...", plan header "uncommitted") | code read | OPEN |
+| - | 4.2(3) `self.doc` delegation scan not built; "11 cases" in 9.1 is 9 collected; nits (thread-local steps not per gate, tautology in `test_reads_leave_it_alone`, execute case green without the setter) | code read / reproduced | OPEN, minor |
+
+Dropped by the reviewer after checking: `edit_count` setter on `__new__` models, `Shape.commit`/`TextWriter`, lazy
+`CommandManager.write_gate` binding. After the F1/F2 fix: 227 passed (guard, epoch, audit, vector write gate, isolation), ruff clean.
+Reviewer did not run the whole suite or a Windows `--full` record run.
+
 ## 8. Review log
 
 - Carbon review 1 (2026-12-17), raw output kept outside the repo. Verified by Claude against the code:

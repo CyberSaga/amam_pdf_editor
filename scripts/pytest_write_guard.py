@@ -210,7 +210,6 @@ def install() -> None:
     global _installed
     if _installed:
         return
-    _installed = True
     import fitz
 
     for cls_name, names in MUTATORS.items():
@@ -235,6 +234,12 @@ def install() -> None:
         original_init(self, *args, **kwargs)
 
     PDFModel.__init__ = tracked_init  # type: ignore[method-assign]
+    _installed = True  # only after every wrap succeeded: a half-installed guard must fail loudly, not run off
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Before any fixture builds a model: a module- or session-scoped PDFModel must be tracked too.
+    install()
 
 
 def take_findings() -> list[tuple[str, str, str, str]]:
