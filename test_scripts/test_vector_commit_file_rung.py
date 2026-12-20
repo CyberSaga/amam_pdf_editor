@@ -226,13 +226,17 @@ def _fixture_bytes(build, storage: str) -> bytes:
         doc.close()
 
 
-@pytest.mark.parametrize(
-    "build", [*vse.SHARING_BUILDERS, "raw_custom_trailer"], ids=[*vse.SHARING_IDS, "raw-custom-trailer"],
-)
-@pytest.mark.parametrize("storage", ["plain", "objstm"])
+# the raw custom-trailer fixture is a classic table only, so it has no object-stream cell
+_BUILD_STORAGE_CELLS = [
+    pytest.param(b, st, id=f"{i}-{st}")
+    for b, i in zip([*vse.SHARING_BUILDERS, "raw_custom_trailer"], [*vse.SHARING_IDS, "raw-custom-trailer"])
+    for st in ("plain", "objstm")
+    if not (b == "raw_custom_trailer" and st == "objstm")
+]
+
+
+@pytest.mark.parametrize(("build", "storage"), _BUILD_STORAGE_CELLS)
 def test_both_rungs_hold_byte_identical_boundaries(tmp_path, build, storage):
-    if build == "raw_custom_trailer" and storage == "objstm":
-        pytest.skip("the raw fixture is a classic table only")
     from model.edit_commands import FileRevision
 
     data = _fixture_bytes(build, storage)
@@ -259,22 +263,16 @@ def test_both_rungs_hold_byte_identical_boundaries(tmp_path, build, storage):
         finally:
             model.close()
     assert outcomes[0][1] == outcomes[1][1], outcomes
-    if build == "raw_custom_trailer":
-        assert isinstance(outcomes[0][1], tuple), outcomes  # the trailer fixture must reach the boundaries
+    assert isinstance(outcomes[0][1], tuple), outcomes  # U1: the delete must publish; equal refusals are not a pass
 
 
-@pytest.mark.parametrize(
-    "build", [*vse.SHARING_BUILDERS, "raw_custom_trailer"], ids=[*vse.SHARING_IDS, "raw-custom-trailer"],
-)
-@pytest.mark.parametrize("storage", ["plain", "objstm"])
+@pytest.mark.parametrize(("build", "storage"), _BUILD_STORAGE_CELLS)
 def test_a_restart_after_the_ram_attempt_serialized_the_handle_keeps_the_ram_rungs_boundaries(
     tmp_path, monkeypatch, build, storage,
 ):
     """Design test 1 on a REAL restart: the RAM attempt already serialized the published handle once (on object
     streams a save moves the layout of the handle it reads), then the FILE attempt writes it again.  The boundaries
     must still equal a plain RAM run's on the same bytes."""
-    if build == "raw_custom_trailer" and storage == "objstm":
-        pytest.skip("the raw fixture is a classic table only")
     data = _fixture_bytes(build, storage)
     outcomes = []
     for rung in ("ram", "restart"):

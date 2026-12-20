@@ -332,6 +332,8 @@ def test_a_session_where_file_is_refused_gets_memory_and_keeps_trying_ram(tmp_pa
             cm.undo()
         assert type(info.value) is HistoryStepRefused and info.value.reason == MEMORY
         assert opens == [None] and writes == [] and _temp_names(model, "live_") == []  # no spill
+        for path in Path(model.temp_dir.name).iterdir():  # plaintext canary (design test 3): the page content never spilled
+            assert not path.is_file() or SQUARE not in path.read_bytes(), path.name
         assert _state(model) == before and not model.file_rung_latched(sid)
         opens.clear()
         assert cm.undo()  # the fault was transient: RAM is tried again, and succeeds
