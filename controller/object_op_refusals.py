@@ -39,8 +39,7 @@ REASON_SENTENCES: dict[ObjectOpRefusal, str] = {
     ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE: "無法復原這一步：保存的復原資料無法開啟，文件沒有變更。",
     ObjectOpRefusal.VECTOR_HISTORY_STALE: "文件剛有變動，這一步沒有執行，請再按一次。",
     ObjectOpRefusal.VECTOR_HISTORY_MEMORY: "記憶體不足，這一步沒有執行，文件沒有變更。",
-    # B7 drafts 6b, U-6b-1: DRAFT sentences (Claude's), the owner decides the wording with the acceptance contract
-    # before the flag goes on.  The two delete codes keep the selection, so they say a retry is possible.
+    # B7 drafts 6b, U-6b-1: wording FINAL (owner, OA-20261220-01 = A, 12-20; D52).  The two delete codes keep the selection, so they say a retry is possible.
     ObjectOpRefusal.VECTOR_MEMORY: "記憶體不足，選取的線條沒有刪除，選取仍保留，可以稍後再試一次。",
     ObjectOpRefusal.VECTOR_DISK_FULL: "暫存空間不足或無法寫入，選取的線條沒有刪除；選取仍保留，釋出磁碟空間後可以再試一次。",
     ObjectOpRefusal.VECTOR_HISTORY_DISK: "無法復原這一步：暫存空間不足或無法寫入，文件沒有變更。",
