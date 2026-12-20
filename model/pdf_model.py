@@ -672,6 +672,9 @@ class DocumentSession:
     # never replaced: the identity check compares it by identity); and the handle generation the session produced by
     # serializing (a publish swap or a snapshot restore): that handle runs no file proof, the map decides.
     vector_captures: dict[int, tuple[int, tuple[int, int], Any, bool]] = field(default_factory=dict)
+    # D60: {page_num: weak reference to the stored ExtGStateCapture whose layout re-capture was refused}; weak, so it
+    # dies with the capture wherever ``vector_captures`` drops it (evict, trim, publish swap, session close)
+    vector_layout_refused: dict[int, Any] = field(default_factory=dict)
     vector_resources_memo: Any = None  # (stamp, ResourcesMemo) of the live handle: pages sharing a /Resources resolve it once
     vector_attestations: Any = None
     vector_serialized_generation: int = 0
@@ -4676,7 +4679,8 @@ class PDFModel:
     def vector_plan_inputs(self, token: int) -> tuple[Any, Any, tuple[bytes, ...]] | None:
         """(index, mask, decoded streams) for planning a delete of the selection ``token``; ``None`` when stale: also
         when the page's ExtGState capture no longer holds or is not the table the index was scanned with (B7 drafts 6c,
-        design 9.1: the identity check, never a resolve; the selection is kept, the next click evicts)."""
+        design 9.1: the identity check, never a resolve, except D60's one re-capture after an object-stream layout move;
+        the selection is kept, the next click evicts)."""
         state = self._live_vector_selection()
         if state is None or state.token != token:
             return None
@@ -5225,7 +5229,8 @@ class PDFModel:
 
     def vector_index_current(self, page_num: int) -> Any | None:
         """The click's index (design 9.1, C-4 (1)): ``vector_index`` (the revision stamp) and then the identity check of
-        the page's ExtGState capture, never a resolve.  A miss, or a capture whose table is not the one the index was
+        the page's ExtGState capture, never a resolve (except D60's one re-capture after an object-stream layout move,
+        ``vector_page_capture``).  A miss, or a capture whose table is not the one the index was
         scanned with, evicts the page's index, ink and selection and returns None: the controller's pending-click +
         ``ensure_index`` branch then scans again, and the scan request captures again."""
         index = self.vector_index(page_num)
@@ -5241,9 +5246,10 @@ class PDFModel:
 
     def vector_page_capture(self, page_num: int) -> Any | None:
         """The page's ``ExtGStateCapture`` while it still holds (``identity_holds``: one print per dependency, no
-        resolve); None on a miss.  A page with no capture for the current published revision is captured now (its
-        first capture of the revision, e.g. an index installed without a scan request).  Plan, commit and the ink
-        build call this; only ``vector_index_current`` evicts."""
+        resolve); None on a miss, except a miss whose only cause is an object-stream layout move (D60: one re-capture,
+        kept only when ``layout_only_drift`` holds, ``_recapture_after_layout_move``).  A page with no capture for the
+        current published revision is captured now (its first capture of the revision, e.g. an index installed without
+        a scan request).  Plan, commit and the ink build call this; only ``vector_index_current`` evicts."""
         if not self.doc or not 1 <= page_num <= len(self.doc):
             return None
         entry = self._vector_capture_cache().get(page_num)
@@ -5255,8 +5261,59 @@ class PDFModel:
                 return None
         if self._vector_capture_holds(entry):
             return entry[2]
+        moved = self._recapture_after_layout_move(page_num, entry)
+        if moved is not None:
+            return moved
         logger.info("ExtGState identity of page %s no longer holds: plan and commit are stale", page_num)
         return None
+
+    def _recapture_after_layout_move(self, page_num: int, entry: tuple[int, tuple[int, int], Any, bool]) -> Any | None:
+        """D60 fix (b'): a MuPDF write of the live handle (a snapshot, an isolated copy, a before-image) moves its
+        object-stream entries o -> n without a new published revision, so a stored capture that recorded them misses
+        identity although nothing it read changed.  Capture the page once more and keep it ONLY when it verifies, its
+        digest is the stored one and ``layout_only_drift`` holds; otherwise None (stale, as before).  Only when an
+        ``o`` record moved (``layout_moved``), and once per stored capture: a refused attempt is not retried (the
+        session's ``vector_layout_refused`` marks it weakly, so the mark dies with the capture)."""
+        import weakref
+
+        from model.vector_paths.extgstate import layout_moved, layout_only_drift
+
+        refused = self._vector_layout_refused()
+        mark = refused.get(page_num)
+        if mark is not None and mark() is entry[2]:
+            return None
+        assert self.doc is not None
+        if not layout_moved(self.doc, entry[2].deps):
+            return None
+        refused[page_num] = weakref.ref(entry[2])  # this stored capture gets one attempt
+        stamp = (self.handle_generation, self.content_revision)
+        try:
+            capture, verifiable = self._capture_vector_page_on(
+                self.doc, page_num, serialized=self._vector_handle_serialized(), memo=self._vector_resources_memo(stamp),
+            )
+        except Exception:  # noqa: BLE001 - as a miss: plan and commit stay stale
+            logger.warning("ExtGState re-capture of page %s after a layout move failed", page_num, exc_info=True)
+            return None
+        if not verifiable:
+            logger.debug("page %s: the layout re-capture does not verify on the live handle; stale", page_num)
+            return None
+        if bytes(capture.digest) != bytes(entry[2].digest):
+            logger.debug("page %s: the layout re-capture reads another ExtGState table; stale", page_num)
+            return None
+        if not layout_only_drift(entry[2].deps, capture.deps):
+            logger.debug("page %s: the layout re-capture differs by more than an o -> n move; stale", page_num)
+            return None
+        logger.info("page %s: only the object-stream layout moved; the ExtGState capture is kept", page_num)
+        self._vector_capture_cache()[page_num] = (*stamp, capture, True)
+        refused.pop(page_num, None)
+        return capture
+
+    def _vector_layout_refused(self) -> dict[int, Any]:
+        """The active session's D60 marks (the model's own without a session)."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_layout_refused
+        return self.__dict__.setdefault("_legacy_vector_layout_refused", {})
 
     def _vector_capture(self, page_num: int, *, recapture: bool) -> Any:
         """The page's capture for the current published revision, captured (and stored) when there is none.  With

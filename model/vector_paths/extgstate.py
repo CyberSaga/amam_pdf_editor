@@ -458,6 +458,60 @@ def identity_holds(
     return True
 
 
+def layout_moved(doc: fitz.Document, deps: ExtGStateDeps) -> bool:
+    """True when an object ``deps`` recorded in an object stream (entry type ``o``) now has an ``n`` entry: a MuPDF
+    write of the live handle moves every such entry (D60).  Reads xref entries only; any failure: False."""
+    from fitz import mupdf
+
+    try:
+        pdf = _pdf_of(mupdf, doc)
+        length = mupdf.pdf_xref_len(pdf)
+        for record in deps.objects:
+            if record[2] == "o" and 0 < record[0] < length:
+                entry = mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, record[0])
+                if entry is not None and str(entry.type) == "n":
+                    return True
+    except (mupdf.FzErrorBase, RuntimeError, ValueError, AttributeError, TypeError) as exc:
+        logger.debug("ExtGState layout check could not read the xref (no move assumed): %s: %s", type(exc).__name__, exc)
+        return False
+    return False
+
+
+def layout_only_drift(stored: ExtGStateDeps, fresh: ExtGStateDeps) -> bool:
+    """True when ``fresh`` (a capture taken now) differs from ``stored`` ONLY by object-stream entries that became
+    plain ones (D60, fix b'): every record that differs is a strict ``o`` -> ``n`` move of the same object (same
+    number and generation, same entry offset and stream-buffer flag, the same reals and print digest; the entry
+    gen may change, it is the ObjStm index of an ``o`` entry); a stored record missing from ``fresh`` must be the
+    object stream that held a moved object (nothing is read from it any more); ``fresh`` reads nothing ``stored`` did
+    not.  Same provenance, map and refusal count; at least one move.  Pure: compares the two record sets only."""
+    if fresh.serialized != stored.serialized or fresh.attestations is not stored.attestations:
+        return False
+    if fresh.refusals != stored.refusals:
+        return False
+    old = {record[0]: record for record in stored.objects}
+    new = {record[0]: record for record in fresh.objects}
+    if len(old) != len(stored.objects) or len(new) != len(fresh.objects) or not new.keys() <= old.keys():
+        return False
+    moved: set[int] = set()
+    for num, record in new.items():
+        before = old[num]
+        if record[-1] is None or before[-1] is None:
+            return False
+        if record == before:
+            continue
+        if before[2] != "o" or record[2] != "n":
+            return False
+        if (record[0], record[1], record[4], record[5], record[6], record[7]) != (
+            before[0], before[1], before[4], before[5], before[6], before[7]
+        ):
+            return False
+        moved.add(num)
+    if not moved:
+        return False
+    containers = {old[num][4] for num in moved}
+    return all(num in containers for num in old.keys() - new.keys())
+
+
 def resolve_extgstate(doc: fitz.Document, page_xref: int) -> ExtGStateTable:
     """The table alone, as before 6c: the file proof runs and nothing is recorded (no map)."""
     return capture_extgstate(doc, page_xref, attestations=None, serialized=False).table

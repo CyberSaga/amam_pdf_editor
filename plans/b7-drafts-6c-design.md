@@ -375,6 +375,14 @@ Claude and Codex Astra (read-only, 12-15) both recommend A first and B only for 
   - `commit._run` before the draft opens: a miss, or `capture.digest != plan.extgstate_digest`, is
     `VECTOR_SELECTION_STALE`, zero writes.
   - the ink build: uses `capture.table` (no resolve) after an identity check; a miss = no ink (bytes-only).
+  - D60 exception (12-20), at the one chokepoint `PDFModel.vector_page_capture`: a MuPDF write of the live handle
+    that publishes nothing (snapshots, isolated copies, the delete's before-image) moves its object-stream entries
+    o -> n without a new revision, and the records include the entry type, so every stored capture would miss. When a
+    stored `o` record now reads `n` (`extgstate.layout_moved`), the page is captured once more and the result kept
+    only if it verifies, its digest equals the stored one and `extgstate.layout_only_drift` holds (every differing
+    record a strict o -> n move with the same number, generation, offset, reals and print; only the emptied object
+    stream may drop out). Otherwise the consumer sees the miss as above. One attempt per stored capture (a weak
+    per-session mark); the fingerprint keeps the entry type.
 - Publish rebinds (delete, Undo, Redo): every publish serializes, so the new handle has other offsets and the
   serialized provenance, and the old deps would miss on the first click after every delete (a whole-page rescan,
   seconds on before.pdf). So at each publish the model captures again on the new handle (one resolve, decided by the

@@ -264,4 +264,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 2192 | Undo/Redo keys deferred during a pumped step replay after it, and a 0 ms timer does not stop them (B7 drafts 6a, D34) |  |
 | 2199 | Tests wrote the user's real QSettings store (recent files) on Windows | Test isolation, `utils/preferences.py` store factories, `test_scripts/conftest.py` |
 | 2209 | Serializing the open document rewrites its object-stream xref entries, so a file proof read afterwards reads the wrong bytes (B7 drafts 6c, D40) |  |
-| 2216 | A MuPDF write retypes integral reals, so an untouched /LC or /LJ renders differently after Save, delete or undo (B7 drafts 6c, D41) |  |
+| 2217 | A MuPDF write retypes integral reals, so an untouched /LC or /LJ renders differently after Save, delete or undo (B7 drafts 6c, D41) |  |

@@ -13,6 +13,7 @@ else nothing.  Pages are written byte by byte (``_raw_pdf``) so a repeated key s
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -1219,4 +1220,265 @@ def test_the_trim_drops_an_index_of_a_gone_handle_even_when_it_is_the_only_one(q
     monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)
     model._trim_vector_cache()
     assert model._vector_index_cache() == {}
+
+
+# ------------------------------------------------------------------------------------------------ D60: layout-only drift
+
+
+LIVE_READERS = (
+    "capture_worker_snapshot_bytes",
+    "_capture_doc_snapshot",
+    "cached_isolated_copy",
+    "save_private",
+    "open_isolated_copy_with_bytes",
+)
+
+
+def _read_live(model: PDFModel, reader: str, tmp_path: Path) -> None:
+    """One MuPDF write of the LIVE handle that publishes nothing (D60: each moves the object-stream entries o -> n)."""
+    if reader == "capture_worker_snapshot_bytes":
+        model.capture_worker_snapshot_bytes()
+    elif reader == "_capture_doc_snapshot":
+        model._capture_doc_snapshot()
+    elif reader == "cached_isolated_copy":
+        with model.cached_isolated_copy():
+            pass
+    elif reader == "save_private":
+        doc_bytes.save_private(model.doc, tmp_path / "private.pdf")
+    else:
+        copy, _data = doc_bytes.open_isolated_copy_with_bytes(model.doc, None)
+        copy.close()
+
+
+def _move_layout(model: PDFModel) -> None:
+    doc_bytes.serialize_in_memory(model.doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    assert _entry(model.doc, 3)[0] == "n"  # the state's entry moved out of its object stream
+
+
+def _select_gs_line(qapp, model: PDFModel) -> int:
+    """Scan page 1 of ``_objstm_gs_line`` and pick the /GS1 line (the oracle's pick, as in the D40 test)."""
+    _scan(qapp, model)
+    info = _click(model, OFF_LINE, 1.0)
+    assert info is not None and _picked(model) == 0
+    assert _entry(model.doc, 3)[0] == "o"  # the selection's capture was taken before any move
+    return info.token
+
+
+@pytest.mark.parametrize("reader", LIVE_READERS)
+def test_a_selection_made_before_a_live_write_moves_the_object_stream_layout_still_plans_and_deletes(
+    qapp, tmp_path, monkeypatch, reader,
+):
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    token = _select_gs_line(qapp, model)
+    _read_live(model, reader, tmp_path)
+    assert _entry(model.doc, 3)[0] == "n"  # the layout moved: without the fix the capture misses identity here
+    inputs = model.vector_plan_inputs(token)
+    assert inputs is not None
+    assert model.vector_plan_inputs(token) is not None  # the kept re-capture holds on the next read
+    command = model.record_vector_delete(plan_delete(*inputs), token)
+    assert command is not None, model.last_object_op_refusal
+    body = model.doc[0].read_contents()
+    assert b"180 100 l S" not in body and b"150 150 30 30 re f" in body  # the line went, the square stayed
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(lambda doc: xref_set_key_exact(doc, 3, "LW", "8.0"), id="reals_only"),
+        pytest.param(lambda doc: doc.update_object(3, SHARED_STATE), id="offset_only"),
+    ],
+)
+def test_a_raw_write_after_the_layout_move_that_keeps_the_table_is_still_stale(qapp, tmp_path, monkeypatch, write):
+    """The re-capture's table digest is the stored one, so only the record comparison can refuse it: a raw write is
+    never a layout-only drift (``/LW 8.0`` changes the reals; the same text written again moves the entry offset)."""
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    token = _select_gs_line(qapp, model)
+    stored = bytes(model.vector_index(1).extgstate_digest)
+    _move_layout(model)
+    write(model.doc)
+    again, verifiable = model._capture_vector_page_on(model.doc, 1, serialized=False)
+    assert verifiable and bytes(again.digest) == stored  # the premise: the digest alone cannot tell
+    for _ in range(2):  # twice: a refused re-capture is never stored, so the second read is stale too
+        assert model.vector_plan_inputs(token) is None
+        assert model.vector_page_capture(1) is None
+    assert model.live_vector_selection_token() == token  # the selection is kept; the next click evicts
+    assert model.vector_index_current(1) is None
+
+
+def test_a_page_first_captured_after_the_layout_move_stays_bytes_only(qapp, tmp_path, monkeypatch):
+    monkeypatch.delenv("PDF_EDITOR_VECTOR_EDIT", raising=False)
+    model = PDFModel()
+    _KEEP.append(model)
+    model.open_pdf(str(_objstm_gs_line(tmp_path)))
+    assert model._vector_capture_cache() == {}  # flag off at open: no verdict recorded before the move
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
+    _move_layout(model)
+    for _ in range(2):  # the file cannot prove the moved state and no verdict was recorded: no table (bytes-only)
+        capture = model.vector_page_capture(1)
+        assert capture is not None and bytes(capture.digest) == EMPTY_DIGEST and capture.table == EMPTY_EXTGSTATE
+
+
+def _spy_captures(model: PDFModel, monkeypatch) -> list[int]:
+    calls: list[int] = []
+    real = model._capture_vector_page_on
+
+    def spy(doc, page_num, **kwargs):
+        calls.append(page_num)
+        return real(doc, page_num, **kwargs)
+
+    monkeypatch.setattr(model, "_capture_vector_page_on", spy)
+    return calls
+
+
+def test_a_layout_move_costs_at_most_one_recapture_per_page(qapp, tmp_path, monkeypatch):
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    token = _select_gs_line(qapp, model)
+    calls = _spy_captures(model, monkeypatch)
+    _move_layout(model)
+    for _ in range(3):
+        assert model.vector_plan_inputs(token) is not None
+    assert model.vector_index_current(1) is not None and model.vector_page_capture(1) is not None
+    assert calls == [1]
+    _move_layout(model)  # a second write of the live handle: nothing is left to move
+    assert model.vector_plan_inputs(token) is not None and calls == [1]
+
+
+def test_a_refused_layout_recapture_is_not_retried_for_the_same_capture(qapp, tmp_path, monkeypatch):
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    token = _select_gs_line(qapp, model)
+    calls = _spy_captures(model, monkeypatch)
+    _move_layout(model)
+    xref_set_key_exact(model.doc, 3, "LW", "8.0")
+    for _ in range(3):
+        assert model.vector_plan_inputs(token) is None
+    assert model.vector_page_capture(1) is None
+    assert calls == [1]
+
+
+def _refused_after_a_move(qapp, model: PDFModel) -> int:
+    token = _select_gs_line(qapp, model)
+    _move_layout(model)
+    xref_set_key_exact(model.doc, 3, "LW", "8.0")
+    assert model.vector_plan_inputs(token) is None  # the one attempt, refused: the capture is marked
+    return token
+
+
+def test_a_refused_mark_dies_with_its_capture_after_evict_and_close(qapp, tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    _refused_after_a_move(qapp, model)
+    mark = model._vector_layout_refused()[1]
+    capture = weakref.ref(model._vector_capture_cache()[1][2])
+    assert mark() is capture() is not None
+    model._evict_vector_page(1)
+    model.close_all_sessions()
+    gc.collect()
+    assert capture() is None and mark() is None  # the mark pins nothing: no capture outside the D26 budget
+
+
+def test_two_tabs_on_the_same_page_number_keep_their_own_refused_marks(qapp, tmp_path, monkeypatch):
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    first = model.get_active_session_id()
+    _refused_after_a_move(qapp, model)
+    (tmp_path / "second").mkdir()
+    second = model.open_pdf(str(_objstm_gs_line(tmp_path / "second")), append=True)  # the open file is share-locked
+    assert second != first and model.get_active_session_id() == second
+    assert 1 not in model._vector_layout_refused()  # the other tab's mark is not this tab's
+    _move_layout(model)
+    assert model.vector_page_capture(1) is not None  # this tab's own layout move is re-captured and kept
+    assert model.activate_session(first)
+    assert 1 in model._vector_layout_refused() and model.vector_page_capture(1) is None  # still refused, not retried
+
+
+def _forged_recapture(model: PDFModel, monkeypatch, forge) -> None:
+    """The re-capture returns ``forge(real capture, verifiable)``: a seam for the guards the real flow cannot isolate
+    (an unverifiable capture is EMPTY there, so its digest alone would already refuse it)."""
+    real = model._capture_vector_page_on
+
+    def forged(doc, page_num, **kwargs):
+        return forge(*real(doc, page_num, **kwargs))
+
+    monkeypatch.setattr(model, "_capture_vector_page_on", forged)
+
+
+@pytest.mark.parametrize(
+    "forge",
+    [
+        pytest.param(lambda capture, verifiable: (capture, False), id="unverifiable"),
+        pytest.param(
+            lambda capture, verifiable: (dataclasses.replace(capture, digest=b"\x01" * 32), verifiable),
+            id="other_digest",
+        ),
+    ],
+)
+def test_a_layout_recapture_is_kept_only_when_it_verifies_and_reads_the_same_table(qapp, tmp_path, monkeypatch, forge):
+    from model.vector_paths.extgstate import layout_only_drift
+
+    model = _open_flagged(monkeypatch, _objstm_gs_line(tmp_path))
+    token = _select_gs_line(qapp, model)
+    stored = model._vector_capture_cache()[1][2]
+    _move_layout(model)
+    fresh, verifiable = model._capture_vector_page_on(model.doc, 1, serialized=False)
+    assert verifiable and layout_only_drift(stored.deps, fresh.deps)  # the drift helper alone would keep it
+    _forged_recapture(model, monkeypatch, forge)
+    assert model.vector_plan_inputs(token) is None
+    assert model._vector_capture_cache()[1][2] is stored  # nothing was stored
+
+
+def test_an_identity_miss_without_a_layout_move_never_recaptures(qapp, tmp_path, monkeypatch):
+    path = tmp_path / "r5.pdf"
+    path.write_bytes(_r5_pdf())
+    model = _open_flagged(monkeypatch, path)
+    _scan(qapp, model)
+    info = _click(model, SQUARE, 1.0)
+    assert info is not None and _picked(model) == 2
+    calls = _spy_captures(model, monkeypatch)
+    model.doc.xref_set_key(3, "LW", "2")  # an R5 raw write: no object stream, nothing moved
+    assert model.vector_plan_inputs(info.token) is None and model.vector_page_capture(1) is None
+    assert calls == []
+
+
+def _deps(*records: tuple, serialized: bool = False, refusals: int = 0, attestations=None):
+    from model.vector_paths.extgstate import ExtGStateDeps
+
+    return ExtGStateDeps(tuple(records), serialized, refusals, attestations)
+
+
+def test_layout_only_drift_accepts_only_a_strict_o_to_n_move():
+    from model.vector_paths.extgstate import layout_only_drift
+
+    d3, d5, d6 = (bytes([k]) * 32 for k in (3, 5, 6))
+    page_o, page_n = (5, 0, "o", 2, 6, False, (), d5), (5, 0, "n", 0, 6, False, (), d5)
+    state_o, state_n = (3, 0, "o", 1, 6, False, ((1, 8.0),), d3), (3, 0, "n", 0, 6, False, ((1, 8.0),), d3)
+    container = (6, 0, "n", 0, 206, False, (), d6)  # the object stream both sat in: read only while they were "o"
+    other = (7, 0, "n", 0, 300, False, (), d6)
+    attest = ExtGStateAttestations()
+    stored = _deps(page_o, container, state_o, other, attestations=attest)
+    assert layout_only_drift(stored, _deps(page_n, state_n, other, attestations=attest))
+    assert layout_only_drift(stored, _deps(page_n, container, state_n, other, attestations=attest))
+
+    def refused(*fresh: tuple, **kwargs) -> None:
+        kwargs.setdefault("attestations", attest)
+        assert not layout_only_drift(stored, _deps(*fresh, **kwargs)), fresh
+
+    refused(page_n, state_n, (7, 0, "n", 1, 300, False, (), d6))  # n -> n with another entry gen: a replacement
+    refused(page_n, state_n, (7, 0, "n", 0, 301, False, (), d6))  # n -> n at another offset
+    refused(page_n, (3, 0, "n", 0, 0, False, ((1, 8.0),), d3), other)  # moved AND rewritten (offset 6 -> 0)
+    refused(page_n, (3, 0, "n", 0, 6, False, (), d3), other)  # the reals changed
+    refused(page_n, (3, 0, "n", 0, 6, False, ((1, 8.0),), d6), other)  # the print changed
+    refused(page_n, (3, 0, "n", 0, 6, True, ((1, 8.0),), d3), other)  # now an in-memory stream buffer
+    refused(page_n, (3, 1, "n", 0, 6, False, ((1, 8.0),), d3), other)  # another object generation
+    refused(page_n, (3, 0, "f", 0, 6, False, ((1, 8.0),), d3), other)  # o -> free
+    refused(page_n, state_n)  # a record that is no container went missing
+    refused(page_n, state_n, other, (8, 0, "n", 0, 400, False, (), d6))  # the fresh capture read one more object
+    refused(page_n, state_n, other, (3, 0, "n", 0, 6, False, ((1, 8.0),), d3))  # a duplicate record
+    refused(page_o, container, state_o, other)  # nothing moved: not a drift (identity would hold)
+    refused(page_n, state_n, other, serialized=True)
+    refused(page_n, state_n, other, refusals=1)
+    refused(page_n, state_n, other, attestations=ExtGStateAttestations())
+    refused(page_n, (3, 0, "n", 0, 6, False, None, None), other)  # unreadable
+    back = _deps(page_n, container, state_n, other, attestations=attest)
+    assert not layout_only_drift(back, stored)  # n -> o is no drift either
 

@@ -52,12 +52,14 @@ def _full() -> OSError:
     return OSError(errno.ENOSPC, "No space left on device")
 
 
-def _make_pdf(path: Path) -> str:
+def _make_pdf(path: Path, *, objstm: bool = False) -> str:
+    """``objstm``: the page dictionary and its resources sit in an object stream (D60: a MuPDF write of the live handle
+    moves their xref entries o -> n)."""
     doc = fitz.open()
     page = doc.new_page(width=300, height=400)
     page.insert_text((5, 5), " ")
     doc.update_stream(page.get_contents()[0], BODY)
-    doc.save(path)
+    doc.save(path, use_objstms=1 if objstm else 0)
     doc.close()
     return str(path)
 
@@ -77,10 +79,13 @@ def _wait(qapp, predicate, seconds: float = 6.0) -> bool:
     return predicate()
 
 
-def _start(qapp, monkeypatch, tmp_path):
-    monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "thread")
+def _start(qapp, monkeypatch, tmp_path, *, objstm: bool = False):
+    """``objstm``: the shipping render mode (``process``): its child renders an unedited saved file from the file, so
+    nothing serializes the live handle before the click.  ``thread`` mode renders from a snapshot of the live handle at
+    the first paint, which moves the object-stream entries before any selection exists (D60)."""
+    monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "process" if objstm else "thread")
     monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
-    startup = main.run(argv=[_make_pdf(tmp_path / "a.pdf")], start_event_loop=False)
+    startup = main.run(argv=[_make_pdf(tmp_path / "a.pdf", objstm=objstm)], start_event_loop=False)
     controller, view, model = startup["controller"], startup["view"], startup["model"]
     view.show()
     _pump(qapp)
@@ -92,17 +97,23 @@ def _start(qapp, monkeypatch, tmp_path):
     return controller, view, model, errors, toasts
 
 
-def _close(view, model, qapp) -> None:
+def _close(view, model, qapp, controller=None) -> None:
     model.command_manager.mark_saved()
     model.edit_count = 0
     model.secure_save_required = False
     view.close()
     # past the refresh's 180 ms viewport-anchor timer (pdf_controller), or it fires in the next test on a deleted scene
     _pump(qapp, 0.3)
-    qapp.setStyleSheet("")
-    from test_scripts.qt_teardown import destroy_closed_view
+    pool = getattr(controller, "_render_client", None)
+    try:
+        qapp.setStyleSheet("")
+        from test_scripts.qt_teardown import destroy_closed_view
 
-    destroy_closed_view(view)  # close() only hides it (12-09 suite audit)
+        destroy_closed_view(view)  # close() only hides it (12-09 suite audit)
+    finally:
+        if pool is not None:  # process render mode: stop the child, so its ledger lease is free for the next window
+            pool.shutdown()
+            assert _wait(qapp, lambda: not pool.has_live_processes, 30.0)
 
 
 def _mgr(view):
@@ -154,7 +165,19 @@ def _fail(monkeypatch, owner, name: str, exc_factory, times: int | None = None) 
 _REAL = {
     (cs, "digest_table"): cs.digest_table,
     (doc_bytes, "_save_to_path"): doc_bytes._save_to_path,
+    (doc_bytes, "copy_private_file"): doc_bytes.copy_private_file,
 }
+
+
+def _objstm_deps(model, page: int = 1) -> list[tuple[str, str]]:
+    """(stored entry type, live entry type) of every object-stream dependency of the page's stored ExtGState capture."""
+    pdf = fitz.mupdf.pdf_document_from_fz_document(model.doc.this)
+    out = []
+    for record in model._vector_capture_cache()[page][2].deps.objects:
+        if record[2] == "o":
+            entry = fitz.mupdf.ll_pdf_get_xref_entry_no_change(pdf.m_internal, record[0])
+            out.append(("o", str(entry.type)))
+    return out
 
 
 def _restore(monkeypatch, owner, name: str) -> None:
@@ -193,16 +216,23 @@ def _assert_nothing_drawn_and_actions(view, model, *, can_undo: bool, can_redo: 
 
 
 # ---- (1) a delete refused for memory or disk keeps the selection drawn; an unclassified failure clears it --------------
+@pytest.mark.parametrize("objstm", [False, True], ids=["plain", "objstm"])
 @pytest.mark.parametrize("case", ["memory_file_refused", "memory_on_file", "disk_full"])
 def test_a_storage_refused_delete_keeps_the_selection_drawn_says_why_and_del_retries_it(
-    qapp, monkeypatch, tmp_path, case,
+    qapp, monkeypatch, tmp_path, case, objstm,
 ):
     """Two MEMORY paths: FILE refused (tainted) ends in ``_run`` after the RAM rung; an allocation failure ON the FILE
-    rung (latched) is a draft refusal that goes through ``commit._refuse`` / ``KEEPS_SELECTION``."""
-    controller, view, model, errors, toasts = _start(qapp, monkeypatch, tmp_path)
+    rung (latched) is a draft refusal that goes through ``commit._refuse`` / ``KEEPS_SELECTION``.
+
+    ``objstm`` (D60): every fault lands AFTER the before-image serialized the live handle, which moves the page's
+    object-stream entries o -> n; the retry must still plan (the layout-only drift is not a stale selection).  The
+    disk-full cell therefore faults at the draft's copy (``copy_private_file``), after ``save_private`` wrote."""
+    controller, view, model, errors, toasts = _start(qapp, monkeypatch, tmp_path, objstm=objstm)
     try:
         sid = model.get_active_session_id()
         token = _select(qapp, view, SQUARE)  # the fault goes in after the click: the click path is not under test
+        if objstm:  # the stored capture was taken before any move: it still reads object-stream entries
+            assert _objstm_deps(model) and all(live == "o" for _, live in _objstm_deps(model))
         if case.startswith("memory"):
             if case == "memory_file_refused":
                 model.note_encrypted_content()  # FILE refused (tainted): the RAM rung's allocation failure is final
@@ -213,7 +243,7 @@ def test_a_storage_refused_delete_keeps_the_selection_drawn_says_why_and_del_ret
             reason = ObjectOpRefusal.VECTOR_MEMORY
         else:
             model.set_file_rung_latch(sid, True)  # straight to FILE, where the before-image write meets a full disk
-            owner, name = doc_bytes, "_save_to_path"
+            owner, name = (doc_bytes, "copy_private_file") if objstm else (doc_bytes, "_save_to_path")
             calls = _fail(monkeypatch, owner, name, _full)
             reason = ObjectOpRefusal.VECTOR_DISK_FULL
         before = _stream(model)
@@ -221,6 +251,8 @@ def test_a_storage_refused_delete_keeps_the_selection_drawn_says_why_and_del_ret
         assert _press_delete(view).isAccepted()
         assert _wait(qapp, lambda: toasts)
         assert calls  # the fault was reached on the real path
+        if objstm:  # the fault came after a MuPDF write of the live handle: the layout moved
+            assert _objstm_deps(model) and all(live == "n" for _, live in _objstm_deps(model))
         assert model.last_object_op_refusal is not None and model.last_object_op_refusal.reason == reason
         assert toasts == [REASON_SENTENCES[reason]]
         assert model.live_vector_selection_token() == token  # KEEPS_SELECTION: the model kept it...
@@ -233,12 +265,12 @@ def test_a_storage_refused_delete_keeps_the_selection_drawn_says_why_and_del_ret
         _restore(monkeypatch, owner, name)
         toasts.clear()
         assert _press_delete(view).isAccepted()  # retry = press Del again on the drawn selection
-        assert _wait(qapp, lambda: SQUARE_OP not in _stream(model))
+        assert _wait(qapp, lambda: SQUARE_OP not in _stream(model)), (model.last_object_op_refusal, toasts)
         assert LINE_OP in _stream(model) and model.command_manager.undo_count == 1
         assert toasts == [] and errors == []
         _assert_nothing_drawn_and_actions(view, model, can_undo=True, can_redo=False)
     finally:
-        _close(view, model, qapp)
+        _close(view, model, qapp, controller)
 
 
 def test_an_unclassified_delete_failure_clears_the_selection_and_says_the_generic_sentence(qapp, monkeypatch, tmp_path):
