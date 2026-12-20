@@ -1025,9 +1025,12 @@ def test_guard_visits_the_vector_commits_serializer_calls() -> None:
     no_new_id=1)`` passes both guards; the "no document save outside doc_bytes under model/vector_paths" check is
     test_vector_paths_raw_save_guard.py (6b step iii, D46 (a))."""
     visited = {(f, q, _call_name(c)) for f, q, c in _serializer_calls()}
-    assert ("model/vector_paths/commit.py", "_run", "serialize_in_memory") in visited, sorted(
-        v for v in visited if v[0].startswith("model/vector_paths")
-    )
+    vector = sorted(v for v in visited if v[0].startswith("model/vector_paths"))
+    # 6b step (v): the attempt body moved from ``_run`` to ``_attempt`` (RAM rung); the FILE rung's two whole-document
+    # writes are ``save_private`` calls the guard visits (their ``no_new_id=1`` and ``encryption`` are checked)
+    assert ("model/vector_paths/commit.py", "_attempt", "serialize_in_memory") in visited, vector
+    assert ("model/vector_paths/commit.py", "_write_before_image", "save_private") in visited, vector
+    assert ("model/vector_paths/commit.py", "_write_after_image", "save_private") in visited, vector
     assert "save_private" in SERIALIZERS and DECRYPT_DOC_ARG.get("save_private") == 0
     assert "model/vector_paths" in DECRYPT_ROOTS
 

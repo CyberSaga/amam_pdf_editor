@@ -72,6 +72,8 @@ def is_out_of_memory(exc: BaseException) -> bool:
     """
     if isinstance(exc, MemoryError):
         return True
+    if isinstance(exc, OSError) and exc.errno == errno.ENOMEM:  # the C library's own allocation failure (5v review 2)
+        return True
     base = getattr(getattr(fitz, "mupdf", None), "FzErrorBase", None)
     # MuPdfObjectError: MuPDF's error re-raised message-only by xref_object_exact (LS-3; 6b Carbon design review B-1)
     if not isinstance(exc, MuPdfObjectError) and (base is None or not isinstance(exc, base)):
@@ -438,6 +440,32 @@ def hash_private_file(path: str | Path) -> tuple[int, bytes]:
 def rename_private_file(source: str | Path, target: str | Path) -> None:
     """Move a finished ``.part`` to its final name (``os.replace``: one rename on the same volume)."""
     os.replace(source, target)
+
+
+# B7 drafts 6b step (v) (design 2.5 step 2, B-9): the delete's FILE rung puts the trailer's document entries back by
+# patching the TAIL of its own freshly written ``.part`` (the bytes from ``trailer`` to EOF), never the rest of the file.
+def read_private_tail(path: str | Path, start: int) -> tuple[int, bytes]:
+    """``(offset, bytes)``: the bytes of the file at ``path`` from ``offset`` to EOF.  ``start`` >= 0 is the offset; a
+    negative ``start`` counts from EOF (the last ``-start`` bytes, or the whole file when shorter).  Any failure
+    propagates unchanged (a READ: the caller never asks :func:`is_storage_failure` about it, D46 c)."""
+    with open(path, "rb") as handle:
+        if start < 0:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size + start)
+        handle.seek(start)
+        return start, handle.read()
+
+
+def write_private_tail(path: str | Path, at: int, data: bytes | bytearray | memoryview) -> None:
+    """Overwrite the existing private file at ``path`` from offset ``at`` with ``data`` and cut it there: the file
+    ends with ``data`` (a shorter tail leaves no old bytes after it).  ``TypeError`` for anything but bytes, before the
+    file is opened.  Any failure propagates unchanged (a write of the caller's own path: :func:`is_storage_failure`)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"write_private_tail: not bytes: {type(data).__name__}")
+    with open(path, "r+b") as handle:
+        handle.seek(at)
+        handle.write(data)
+        handle.truncate()
 
 
 def serialize_in_memory(

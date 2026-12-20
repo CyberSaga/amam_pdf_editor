@@ -273,6 +273,9 @@ EXPECTED_READERS = {
     "model/vector_paths/history.py": 2,  # the candidate seam (the rung choice picks the boundary once)
     "test_scripts/test_stored_revision.py": 14,
     "test_scripts/test_undo_memory_budget.py": 6,  # identity asserts on dedup (form-neutral: ``is`` / ``is not``)
+    # 6b step (v): ``_boundaries`` (both, read through revision_size / revision_hash / is_ram) and the history-free
+    # result's ``before_bytes.is_ram``
+    "test_scripts/test_vector_commit_file_rung.py": 3,
     "test_scripts/test_vector_delete_model.py": 3,
     # tamper / unreadable / FILE-form swaps through the API helpers, metadata, chunk identities
     "test_scripts/test_vector_history_candidate.py": 17,

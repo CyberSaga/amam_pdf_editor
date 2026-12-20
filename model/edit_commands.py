@@ -1259,17 +1259,55 @@ def write_file_revision(
     re-read to hash (``doc_bytes.hash_private_file``: the hash is the FILE's, not the input's), checked for its size,
     then renamed to ``path``.  ``TypeError`` for anything but bytes, before anything is written.  Any failure propagates
     unchanged for the caller to classify (``doc_bytes.is_storage_failure`` / ``is_out_of_memory``); the ``.part`` is
-    removed when it can be, else left to the sweep (which matches ``.part`` too).  Step iv writes bytes only; the
-    document form (``save_private`` + the trailer tail patch) is step v's."""
+    removed when it can be, else left to the sweep (which matches ``.part`` too).  The document form (``save_private``
+    + the trailer tail patch, step v) is :func:`write_document_revision`."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"write_file_revision: not bytes: {type(data).__name__}")
+    expected = data.nbytes if isinstance(data, memoryview) else len(data)
+    return _sealed_file_revision(
+        path, lambda part: doc_bytes.write_private_bytes(data, part), expected, book, xref_epoch, page_state,
+    )
+
+
+def write_document_revision(
+    path: str | Path,
+    write: Callable[[Path], None],
+    *,
+    book: MaintenanceBook | None = None,
+    xref_epoch: int | None = None,
+    page_state: dict[str, object] | None = None,
+) -> FileRevision:
+    """The document form of :func:`write_file_revision` (B7 drafts 6b step v, design 2.5): ``write(part)`` writes the
+    whole ``<path stem>.part`` (the delete's ``doc_bytes.save_private`` plus its trailer tail patch, checked by
+    reopening; the caller classifies its own write failures inside ``write``), then the same discipline: closed,
+    re-read to hash, renamed to ``path``, never modified afterwards.  Any failure propagates for the caller to
+    classify; the ``.part`` is removed when it can be, else left to the sweep."""
+    return _sealed_file_revision(path, write, None, book, xref_epoch, page_state)
+
+
+def _sealed_file_revision(
+    path: str | Path,
+    write: Callable[[Path], None],
+    expected: int | None,
+    book: MaintenanceBook | None,
+    xref_epoch: int | None,
+    page_state: dict[str, object] | None,
+) -> FileRevision:
+    """``write`` the ``.part``, hash the FILE (not the input), check ``expected`` (when known), rename.  A failure to
+    re-read the ``.part`` is ``doc_bytes.PrivateSourceReadError``: a READ of our own file never asks the storage
+    classifier (design 2.8, D46 c: a ``.part`` someone removed is an ``OSError`` too); a failed rename is a write and
+    propagates unchanged."""
     final = Path(path)
     part = final.with_suffix(".part")
     try:
-        doc_bytes.write_private_bytes(data, part)
-        size, digest = doc_bytes.hash_private_file(part)
-        expected = data.nbytes if isinstance(data, memoryview) else len(data)
-        if size != expected:  # the file read back is not what was written: the disk lost bytes
+        write(part)
+        try:
+            size, digest = doc_bytes.hash_private_file(part)
+        except OSError as exc:
+            if exc.errno == errno.ENOMEM:  # an allocation failure stays one (the caller maps it to MEMORY)
+                raise
+            raise doc_bytes.PrivateSourceReadError(f"cannot re-read {part.name}: {exc}") from exc
+        if expected is not None and size != expected:  # the file read back is not what was written: the disk lost bytes
             raise OSError(errno.EIO, f"wrote {expected} bytes, read back {size}", str(part))
         doc_bytes.rename_private_file(part, final)
     except BaseException:

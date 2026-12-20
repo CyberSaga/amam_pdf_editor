@@ -10,15 +10,31 @@ outcome check against the published handle (``_source_mismatches``: every object
 written ``/Length`` exact, trailer identical).  The history record and the index are prepared privately; one swap
 (``PDFModel._publish_candidate``, shared with Undo/Redo since B7 drafts 6a) publishes handle, history and index together.  Any failure before the swap
 discards the draft: the published document, history and index were never touched, so there is nothing to restore.
+
+B7 drafts 6b step (v) (plans/b7-drafts-6b-design.md rev 3, 2.3-2.5, 2.8): the storage ladder's two rungs for the
+delete.  The gate runs once; the RAM attempt (the draft above) comes first unless the session is latched to FILE; an
+allocation failure ANYWHERE in it (the before-image, the draft open, the bookkeeping captures, the trailer check, the
+digest passes, the ``after`` image, ``prepare_record``) discards it whole and restarts the delete ONCE on the FILE rung,
+after the baseline (session, handle, generation, content and history revisions) captured before the RAM attempt is
+checked again.  The FILE rung writes the before-image with ``doc_bytes.save_private`` into a reserved ``hist_`` file,
+copies the writer's bytes to the draft's own reserved ``live_`` copy (opened by path), puts the trailer back by patching
+the file's tail (:func:`_with_trailer_file`, checked by reopening by path), hashes and renames
+(``edit_commands.write_document_revision``); ``after`` the same way.  Refusals: FILE not allowed (tainted, fallback temp
+dir) or an allocation failure on FILE = ``VECTOR_MEMORY``; a failed write of our own file = ``VECTOR_DISK_FULL`` (both
+keep the selection); a failed read of our own file = OPERATION_FAILED.  The sticky latch is the session's one flag,
+shared with Undo/Redo; a DISK refusal clears it.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import fitz
@@ -27,7 +43,7 @@ from model import doc_bytes
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
 from model.vector_paths import commit_state as cs
 from model.vector_paths.edit import VectorPlan
-from model.doc_bytes import source_is_encrypted
+from model.doc_bytes import is_out_of_memory, source_is_encrypted
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
 
 if TYPE_CHECKING:
@@ -229,6 +245,38 @@ def exactness_mismatches(
     return bad
 
 
+_STARTXREF = b"\nstartxref\n"
+_TRAILER = b"\ntrailer\n"
+# The FILE form reads the ``startxref`` line from the file's last bytes (MuPDF ends a write with ``startxref``, the
+# offset and ``%%EOF``); the trailer itself is then read from the xref table's offset on, however long the table (B-9).
+_STARTXREF_WINDOW = 4096
+
+
+def _trailer_splice(data: bytes, wanted: dict[str, str], start: int = 0) -> tuple[int, bytes] | None:
+    """Where and what ``_with_trailer`` changes, for both rungs (design 2.5 step 2, so their boundaries are identical by
+    construction): ``(trailer_at, tail)``, the bytes of ``data`` from ``trailer_at`` (relative to ``data``) to EOF
+    replaced by ``tail`` (the trailer dictionary with ``wanted`` set, then ``startxref`` to EOF unchanged), or ``None``
+    when ``data`` already holds ``wanted`` or its trailer is no dictionary we read.  ``data`` is the file from offset
+    ``start`` on (``0``: the whole file); ``startxref`` names a file offset.  Raises ``ValueError`` / ``IndexError`` /
+    ``UnicodeError`` for a layout it does not recognise."""
+    tail_at = data.rindex(_STARTXREF)
+    xref_at = int(data[tail_at + len(_STARTXREF):].split()[0]) - start
+    trailer_at = data.index(_TRAILER, xref_at, tail_at) + len(_TRAILER)
+    written = cs.exact_dict_items(data[trailer_at:tail_at].decode("latin-1").strip())
+    if written is None:
+        return None
+    storage = [(k, v) for k, v in written if k in _TRAILER_STORAGE]
+    if {k: v for k, v in written if k not in _TRAILER_STORAGE} == wanted:
+        return None
+    body = " ".join(f"{k} {v}" for k, v in [*storage, *wanted.items()])
+    return trailer_at, b"".join((f"<< {body} >>".encode("latin-1"), data[tail_at:]))
+
+
+def _trailer_reads_back(check: fitz.Document, wanted: dict[str, str]) -> bool:
+    """The check both rungs make after putting the trailer back (reopened: from bytes on RAM, by path on FILE)."""
+    return not check.is_repaired and trailer_entries(check) == wanted
+
+
 def _with_trailer(data: bytes, wanted: dict[str, str]) -> bytes:
     """``data`` (a ``garbage=0`` full write: one classic xref table and trailer) with the trailer's document entries
     set to ``wanted``, so undo/redo of the snapshot restore them too (salvaged from lane/b7-step3 ``_restore_classic_
@@ -236,29 +284,98 @@ def _with_trailer(data: bytes, wanted: dict[str, str]) -> bytes:
     Checked by reopening.  A layout it does not recognise, or a reopened trailer that differs, returns ``data``
     unchanged (the writer's trailer, as before this step); a MuPDF error while checking propagates (a refusal)."""
     try:
-        tail_at = data.rindex(b"\nstartxref\n")
-        xref_at = int(data[tail_at + len(b"\nstartxref\n"):].split()[0])
-        marker = b"\ntrailer\n"
-        trailer_at = data.index(marker, xref_at, tail_at) + len(marker)
-        written = cs.exact_dict_items(data[trailer_at:tail_at].decode("latin-1").strip())
-        if written is None:
-            return data
-        storage = [(k, v) for k, v in written if k in _TRAILER_STORAGE]
-        if {k: v for k, v in written if k not in _TRAILER_STORAGE} == wanted:
-            return data
-        body = " ".join(f"{k} {v}" for k, v in [*storage, *wanted.items()])
-        patched = b"".join((data[:trailer_at], f"<< {body} >>".encode("latin-1"), data[tail_at:]))
+        splice = _trailer_splice(data, wanted)
     except (ValueError, IndexError, UnicodeError):
         logger.warning("vector snapshot keeps the writer's trailer (unexpected layout)", exc_info=True)
         return data
+    if splice is None:
+        return data
+    trailer_at, tail = splice
+    patched = b"".join((data[:trailer_at], tail))
     check = fitz.open("pdf", patched)
     try:
-        ok = not check.is_repaired and trailer_entries(check) == wanted
+        ok = _trailer_reads_back(check, wanted)
     finally:
         check.close()
     if not ok:
         logger.warning("vector snapshot keeps the writer's trailer (the restored one did not read back)")
     return patched if ok else data
+
+
+def _open_by_path(path: Path) -> fitz.Document:
+    """The delete's FILE-rung open (D19): by path, the type named (the name may end ``.part``, B-9)."""
+    return fitz.open(str(path), filetype="pdf")
+
+
+@contextmanager
+def _writing(what: str) -> Iterator[None]:
+    """Around a write of the attempt's OWN private file, the only place the storage classifier is asked (design 2.8):
+    an allocation failure is ``VECTOR_MEMORY``, a storage failure ``VECTOR_DISK_FULL`` (both keep the selection);
+    anything else propagates unchanged."""
+    try:
+        yield
+    except Exception as exc:
+        if is_out_of_memory(exc):
+            raise _Refused(ObjectOpRefusal.VECTOR_MEMORY) from exc
+        if doc_bytes.is_storage_failure(exc):
+            logger.warning("vector delete refused: writing %s failed: %s", what, exc)
+            raise _Refused(ObjectOpRefusal.VECTOR_DISK_FULL) from exc
+        raise
+
+
+@contextmanager
+def _reading(what: str) -> Iterator[None]:
+    """Around a READ of the attempt's own file inside a write (the tail, the check's reopen): a failure that the
+    storage classifier would read as a full disk (``OSError``, MuPDF's "cannot open file") becomes
+    ``doc_bytes.PrivateSourceReadError`` (D46 c: a removed or locked file is no full disk); an allocation failure and
+    any other error propagate unchanged."""
+    try:
+        yield
+    except Exception as exc:
+        if is_out_of_memory(exc) or not doc_bytes.is_storage_failure(exc):
+            raise
+        raise doc_bytes.PrivateSourceReadError(f"reading {what}: {exc}") from exc
+
+
+def _with_trailer_file(path: Path, wanted: dict[str, str]) -> None:
+    """:func:`_with_trailer` on a private file the attempt just wrote (design 2.5 step 2, B-9): the tail is located as
+    on RAM (``startxref``'s offset, then ``trailer`` after it, read from that offset, not from a fixed window), the
+    original bytes from ``trailer`` to EOF are kept, the replacement written and the file cut after it, then checked by
+    reopening BY PATH; a check that does not read back restores the kept bytes (the file is the writer's again).  The
+    same layout rules as RAM, so both rungs end with the same bytes.  A failed write is ``_Refused`` (``_writing``);
+    a failed read is ``PrivateSourceReadError`` (``_reading``), never the disk refusal; a MuPDF error while checking
+    propagates."""
+    try:
+        with _reading("the snapshot's tail"):
+            _start, window = doc_bytes.read_private_tail(path, -_STARTXREF_WINDOW)
+        line_at = window.rindex(_STARTXREF)
+        xref_at = int(window[line_at + len(_STARTXREF):].split()[0])
+        if xref_at < 0:
+            raise ValueError(f"startxref {xref_at}")
+        del window
+        with _reading("the snapshot's trailer"):
+            start, region = doc_bytes.read_private_tail(path, xref_at)
+        splice = _trailer_splice(region, wanted, start)
+    except (ValueError, IndexError, UnicodeError):
+        logger.warning("vector snapshot file keeps the writer's trailer (unexpected layout)", exc_info=True)
+        return
+    if splice is None:
+        return
+    trailer_at, tail = splice
+    kept = region[trailer_at:]  # a few KB: the trailer, startxref and %%EOF
+    del region
+    with _writing("the snapshot's trailer"):
+        doc_bytes.write_private_tail(path, start + trailer_at, tail)
+    with _reading("the patched snapshot"):
+        check = _open_by_path(path)
+    try:
+        ok = _trailer_reads_back(check, wanted)
+    finally:
+        check.close()
+    if not ok:
+        logger.warning("vector snapshot file keeps the writer's trailer (the restored one did not read back)")
+        with _writing("the snapshot's original trailer"):
+            doc_bytes.write_private_tail(path, start + trailer_at, kept)
 
 
 def _source_mismatches(
@@ -296,11 +413,30 @@ def _source_mismatches(
     return bad
 
 
+_RAM = "ram"
+_FILE = "file"
+
+
+@dataclass(frozen=True, eq=False)
+class _Gate:
+    """What the gate read on the published handle, once, before the first attempt: every attempt starts from the
+    published handle and these (design 2.3: a restart is never resumed from a half-done draft)."""
+
+    state: Any  # the live VectorSelectionState the plan was made for
+    page_num: int
+    xrefs: tuple[int, ...]
+    edited: tuple[int, ...]
+    slow: bool  # read once: each attempt's passes overwrite ``vector_last_pass_ms``, a restart pumps as the first did
+    repaired_at_start: bool
+
+
 def commit_delete(
     model: PDFModel, plan: VectorPlan, token: int, on_yield: Callable[[int, int], None] | None = None,
     lease: Any = None, *, record: bool = False,
 ) -> VectorCommitResult | None:
-    """Public entry: any exception is a recorded refusal, never a raise, and leaves the published state untouched."""
+    """Public entry: any exception is a recorded refusal, never a raise, and leaves the published state untouched.
+    The outermost entry of the delete's storage ladder: once every attempt's frame has returned, the files a refused
+    FILE attempt queued are swept with a collection (design 2.2: Windows deletes no file a handle still holds)."""
     try:
         return _run(model, plan, token, on_yield, lease, record)
     except VectorDraftStale as exc:
@@ -309,16 +445,92 @@ def commit_delete(
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
     except Exception:
-        logger.exception("vector commit failed outside the draft (gate or capture)")
+        logger.exception("vector commit failed (gate, capture or an unclassified error in the attempt)")
         model.clear_vector_selection()
         _fail(model, ObjectOpRefusal.OPERATION_FAILED)
         return None
+    finally:
+        from model.vector_paths.history import _sweep_refused_copies
+
+        _sweep_refused_copies(model)
+
+
+def _refuse(model: PDFModel, reason: ObjectOpRefusal) -> None:
+    """Record a draft refusal; out of memory or disk says nothing about the selection (``KEEPS_SELECTION``)."""
+    if reason not in KEEPS_SELECTION:
+        model.clear_vector_selection()
+    _fail(model, reason)
 
 
 def _run(
     model: PDFModel, plan: VectorPlan, token: int, on_yield: Callable[[int, int], None] | None, lease: Any,
     record: bool,
 ) -> VectorCommitResult | None:
+    """The gate, then the rung choice (B7 drafts 6b, design 2.3): RAM first unless the session is latched to FILE (and
+    FILE is allowed); an allocation failure anywhere in the RAM attempt restarts the delete ONCE on FILE, after the
+    baseline the RAM attempt was decided against is checked again (STALE on any change: ``on_yield`` pumps).  FILE
+    refused (tainted, fallback temp dir) is ``VECTOR_MEMORY`` with no latch (B-7); an allocation failure on FILE is
+    ``VECTOR_MEMORY`` (no third attempt); a storage failure on FILE is ``VECTOR_DISK_FULL`` and clears the latch.  The
+    latch is the session's one flag, shared with Undo/Redo (``model.vector_paths.history``)."""
+    from model.vector_paths.history import _RESTART, _Baseline
+
+    gate = _gate(model, plan, token)
+    if gate is None:
+        return None
+    manager = model.command_manager
+    baseline = _Baseline.capture(model, manager)  # ONCE, before the first attempt (B-5)
+    session_id = baseline.session_id
+    if not (model.file_rung_latched(session_id) and model.file_rung_allowed(session_id)):
+        outcome = _ram_rung(model, plan, token, on_yield, lease, record, gate, baseline)
+        if outcome is not _RESTART:
+            return outcome if isinstance(outcome, VectorCommitResult) else None
+        if not model.file_rung_allowed(session_id):
+            # the session may not spill (tainted, fallback temp dir): MEMORY, and no latch (B-7), so the next delete
+            # tries RAM again; an encrypted source never got here (the gate refused it)
+            logger.warning("vector delete refused: out of memory, and the FILE rung is not allowed here")
+            _fail(model, ObjectOpRefusal.VECTOR_MEMORY)
+            return None
+        model.set_file_rung_latch(session_id, True)  # sticky until the session closes (design 2.3)
+        if not baseline.holds(model, manager) or model._live_vector_selection() is not gate.state:
+            logger.info("vector delete refused: the document, history or selection changed during the RAM attempt")
+            _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
+            return None
+        logger.info("vector delete: out of memory on the RAM rung; restarting on the FILE rung")
+    try:
+        return _attempt(model, plan, token, on_yield, lease, record, gate, baseline, _FILE)
+    except _Refused as exc:
+        if exc.reason == ObjectOpRefusal.VECTOR_MEMORY:  # HEAD logged this with its traceback; the cause's frames are cleared
+            logger.warning("vector delete refused: out of memory on the FILE rung: %s", exc.__cause__)
+        if exc.reason == ObjectOpRefusal.VECTOR_DISK_FULL:
+            model.set_file_rung_latch(session_id, False)  # the disk failed: RAM first again (design 2.3)
+        _refuse(model, exc.reason)
+        return None
+
+
+def _ram_rung(
+    model: PDFModel, plan: VectorPlan, token: int, on_yield: Callable[[int, int], None] | None, lease: Any,
+    record: bool, gate: _Gate, baseline: Any,
+) -> object:
+    """The RAM attempt: its result, ``None`` after a recorded refusal, or ``history._RESTART`` when it ran out of
+    memory (returned, never raised, so the FILE attempt starts after this ``except`` clause ended; the exhausted
+    attempt's frames are cleared, so nothing of it is alive while FILE runs).  Other exceptions propagate."""
+    from model.vector_paths.history import _RESTART, _drop_frames
+
+    outer = sys.exc_info()[1]  # what the caller was handling on entry: never the attempt's to clear (D48 F1)
+    try:
+        return _attempt(model, plan, token, on_yield, lease, record, gate, baseline, _RAM)
+    except _Refused as exc:
+        if exc.reason != ObjectOpRefusal.VECTOR_MEMORY:
+            _refuse(model, exc.reason)
+            return None
+        logger.info("vector delete: the RAM rung ran out of memory (%s)", str(exc.__cause__))
+        _drop_frames(exc, outer)
+    return _RESTART
+
+
+def _gate(model: PDFModel, plan: VectorPlan, token: int) -> _Gate | None:
+    """Bind (token, session, index) and gate (decoded digests, frame, page object, ExtGState capture, encryption) on
+    the published handle, which is only read; ``None`` after a recorded refusal."""
     from model.pdf_content_ops import page_user_space_matrix
 
     state = model._stored_vector_selection()
@@ -363,7 +575,7 @@ def _run(
         _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
         return None
     if source_is_encrypted(source):  # not is_encrypted/needs_pass: both go False/clobber the key once authenticated
-        _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
+        _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)  # before any rung: an encrypted source never spills
         return None
     edited = [i for i, c in enumerate(plan.new_compressed) if c is not None]
     if not edited or any((plan.new_streams[i] is None) or (plan.planned_digests[i] is None) for i in edited):
@@ -371,166 +583,260 @@ def _run(
         return None
     slow = model.vector_last_pass_ms > _SLOW_PASS_MS
     repaired_at_start = _repaired(source)  # a repair from the copy to the outcome check makes every read suspect (U1)
-    session_id, generation, revision = model.get_active_session_id(), model.handle_generation, model.content_revision
-    from model.edit_commands import DocSnapshot, MaintenanceBook
+    return _Gate(state, page_num, tuple(xrefs), tuple(edited), slow, repaired_at_start)
 
-    book = MaintenanceBook.capture(model)
-    page_state = model.capture_page_state()
-    epoch = model.xref_epoch
-    draft, base = doc_bytes.open_isolated_copy_with_bytes(source, model.password_for_handle(source))
+
+def _write_before_image(source: fitz.Document, part: Path, live: Path, wanted: dict[str, str]) -> None:
+    """The FILE rung's before-image (design 2.5 steps 1-3): the published handle written whole into the reserved
+    ``part`` through the D15 chokepoint, copied to the draft's own ``live`` copy (the writer's bytes, the bytes the RAM
+    rung's draft opens), then the trailer put back on the file (:func:`_with_trailer_file`)."""
+    with _writing("the before-image"):
+        doc_bytes.save_private(source, part, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    with _writing("the draft's copy"):
+        doc_bytes.copy_private_file(part, live)
+    _with_trailer_file(part, wanted)
+
+
+def _write_after_image(draft: fitz.Document, part: Path, wanted: dict[str, str]) -> None:
+    """The FILE rung's ``after`` (design 2.5 step 5): the verified draft written whole into the reserved ``part``, then
+    the same trailer patch."""
+    with _writing("the after-image"):
+        doc_bytes.save_private(draft, part, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    _with_trailer_file(part, wanted)
+
+
+def _attempt(
+    model: PDFModel, plan: VectorPlan, token: int, on_yield: Callable[[int, int], None] | None, lease: Any,
+    record: bool, gate: _Gate, baseline: Any, rung: str,
+) -> VectorCommitResult:
+    """One attempt on one rung, from the published handle (``baseline``) to the publish swap.  Returns the result after
+    the publication.  Raises ``_Refused`` (nothing published; an allocation failure ANYWHERE before the swap is
+    ``VECTOR_MEMORY``, the RAM rung's restart signal), ``VectorDraftStale`` (admission) or, on the RAM rung, any other
+    failure unchanged (the entry's OPERATION_FAILED, as before step v; on FILE it is ``_Refused(OPERATION_FAILED)``, so
+    its frames are cleared before the draft's file is closed).  FILE rung (design 2.5): every file is reserved before
+    anything is written and released in ``finally``, queued for the retire queue when the attempt did not publish."""
+    from model.edit_commands import DocSnapshot, MaintenanceBook, write_document_revision
+    from model.vector_paths.history import _drop_cause_frames
+
+    outer = sys.exc_info()[1]  # what the caller was handling on entry: never the attempt's to clear (D48 F1)
+    source = baseline.source
+    page_num, xrefs, edited, slow = gate.page_num, list(gate.xrefs), list(gate.edited), gate.slow
+    # every local that may hold a MuPDF object of the draft is cleared in ``finally`` before the draft is closed
+    draft: Any = None
+    doc: Any = None
+    page: Any = None
+    prepared: Any = None
+    reserved: list[Path] = []
     published = False
     try:
-        exact = _match_source(source, draft)
-        wanted_trailer = trailer_entries(source)
-        before = DocSnapshot.of(_with_trailer(base, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
-        doc = draft
-        page = doc[page_num - 1]
-        if [int(x) for x in page.get_contents()] != xrefs:
-            raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
-        prior = cs.vector_page_prestate(doc, page)
-        t0 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
-        model.vector_last_pass_ms = t0.elapsed_ms
-        if t0.repaired:  # MuPDF rebuilt the xref table during the read: nothing read before it is authoritative
-            raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
-
-        # ---- declare (D16: in place only for a stream the page owns alone on the parsed object graph)
-        array_xref = None
-        if prior.contents is not None:
-            m = _ONE_REF.match(prior.contents)
-            if m and xref_object_exact(doc, int(m.group(1))).strip().startswith("["):
-                array_xref = int(m.group(1))
-        exclusive = cs.sole_page_streams(t0, page.xref, [xrefs[i] for i in edited], array_xref)
-        reach0 = cs.other_pages_reach(doc, t0, page.xref)
-        in_place: dict[int, bool] = {}
-        retained: dict[int, list[tuple[str, str]]] = {}
-        for i in edited:
-            x = xrefs[i]
-            items = _items(doc, x)
-            has_ref = any(_REF.search(v) for k, v in items if k != "/Length") or any(
-                k == "/Length" and _REF.search(v) for k, v in items
-            )
-            in_place[i] = x in exclusive and not has_ref
-            keep = []
-            for k, v in items:
-                if k in _DROPPED:
-                    continue
-                if not in_place[i] and _REF.search(v):
-                    resolved = cs._resolve_scalar(doc, v)
-                    if _REF.search(resolved):
-                        raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
-                    v = resolved
-                keep.append((k, v))
-            retained[i] = keep
-        copies = [i for i in edited if not in_place[i]]
-        predicted = {i: t0.xref_length + n for n, i in enumerate(copies)}
-        targets = {t for _s, t in t0.dangling}
-        if any(x in targets for x in predicted.values()):
-            raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
-        write_set = cs.WriteSet(
-            page.xref, frozenset(xrefs[i] for i in edited if in_place[i]), frozenset(predicted.values())
-        )
-
-        # ---- write (the private draft only)
-        final: list[int] = list(xrefs)
-        for i in edited:
-            data = plan.new_compressed[i]
-            assert data is not None
-            if in_place[i]:
-                target = xrefs[i]
+        try:
+            book = MaintenanceBook.capture(model)
+            page_state = model.capture_page_state()
+            epoch = model.xref_epoch
+            wanted_trailer = trailer_entries(source)
+            before: StoredRevision
+            if rung == _FILE:
+                hist = model.reserve_attempt_file("hist")  # registered BEFORE anything is written (D48 U2)
+                reserved.append(hist)
+                live = model.reserve_attempt_file("live")
+                reserved.append(live)
+                with _writing("the before-image"):  # the rename (a write); its hash is a read (PrivateSourceReadError)
+                    before = write_document_revision(
+                        hist, lambda part: _write_before_image(source, part, live, wanted_trailer),
+                        book=book, xref_epoch=epoch, page_state=page_state,
+                    )
+                # its own copy, never the history file (design 2.5 step 3); the source is not encrypted (the gate and
+                # file_rung_allowed), so the copy needs no password
+                draft = _open_by_path(live)
+                exact = _match_source(source, draft)
             else:
-                target = doc.get_new_xref()
-                if target != predicted[i]:
-                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-                doc.update_object(target, "<< /Filter /FlateDecode >>")
-                final[i] = target
-            doc.update_stream(target, data, compress=False)
-            length = doc.xref_get_key(target, "Length")[1]
-            body = " ".join(f"{k} {v}" for k, v in retained[i])
-            doc.update_object(target, f"<< /Filter /FlateDecode /Length {length} {body} >>")
-        if copies:
-            gens = {int(a): int(b) for a, b in re.findall(r"(\d+)\s+(\d+)\s+R", prior.contents or "")}
-            fresh = set(predicted.values())
-            refs = " ".join(f"{x} {0 if x in fresh else gens.get(x, 0)} R" for x in final)
-            xref_set_key_exact(doc, page.xref, "Contents", f"[ {refs} ]")
+                draft, base = doc_bytes.open_isolated_copy_with_bytes(source, model.password_for_handle(source))
+                exact = _match_source(source, draft)
+                before = DocSnapshot.of(_with_trailer(base, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
+                del base
+            doc = draft
+            page = doc[page_num - 1]
+            if [int(x) for x in page.get_contents()] != xrefs:
+                raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
+            prior = cs.vector_page_prestate(doc, page)
+            t0 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
+            model.vector_last_pass_ms = t0.elapsed_ms
+            if t0.repaired:  # MuPDF rebuilt the xref table during the read: nothing read before it is authoritative
+                raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
 
-        # ---- verify
-        page = doc[page_num - 1]
-        now = cs.vector_page_prestate(doc, page)
-        if [s.xref for s in now.streams] != final or len(now.streams) != len(prior.streams):
-            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        for i, (old, new) in enumerate(zip(prior.streams, now.streams, strict=True)):
-            if i in edited:
-                if new.decoded_sha256 != plan.planned_digests[i]:
-                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-                if doc.xref_get_key(new.xref, "Filter") != ("name", "/FlateDecode"):
-                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-                if any(doc.xref_get_key(new.xref, k)[0] != "null" for k in ("DecodeParms", "DL")):
-                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-                keep_old = tuple((k, v) for k, v in old.dictionary if k not in _DROPPED)
-                keep_new = tuple((k, v) for k, v in new.dictionary if k not in _DROPPED)
-                if keep_old != keep_new:
-                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-            elif new != old:
-                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True, reuse=t0)  # D33
-        model.vector_last_pass_ms = t1.elapsed_ms
-        if t1.repaired or t1.load_errors != t0.load_errors:
-            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        if copies:  # each copy is referenced by the edited page alone (the inline /Contents array written above)
-            index = cs.referrers(t1)
-            if any(index.get(x) != [page.xref] for x in predicted.values()):
-                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        bad = cs.undeclared(t0, t1, write_set)
-        if bad:
-            logger.warning("vector commit rejected: undeclared change in xrefs %s", bad[:20])
-            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        # D16 outcome check: what every other page reaches is the same set, holds no written xref, and is unchanged
-        reach1 = cs.other_pages_reach(doc, t1, page.xref)
-        written = write_set.stream_xrefs | write_set.new_xrefs
-        if reach1 != reach0 or reach1 & written or any(t0.entries.get(x) != t1.entries.get(x) for x in reach1):
-            logger.warning("vector commit rejected: another page's content or resources changed")
-            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-        # The outcome against the PUBLISHED handle (the digest ignores /Length and /ID, D23)
-        mismatches = _source_mismatches(source, doc, page.xref, write_set.stream_xrefs, write_set.new_xrefs)
-        if mismatches or _repaired(source) != repaired_at_start:
-            logger.warning("vector commit rejected: the draft differs from the published document: %s", mismatches[:20])
-            raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-
-        # ---- prepare history and index privately, then the one swap
-        command = None
-        history = None
-        if record:
-            from dataclasses import replace
-
-            from model.edit_commands import VectorDeleteCommand
-
-            after_data = doc_bytes.serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
-            after = DocSnapshot.of(_with_trailer(after_data, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
-            # B7 drafts 6a: the stored tables are packed (no edges) and the sidecar names what was put back; the
-            # history step verifies a candidate against them before it publishes (``model.vector_paths.history``)
-            command = VectorDeleteCommand(
-                model, "vector_delete", [page_num], before, after, "刪除向量物件",
-                digest_before=cs.pack_table(t0), digest_after=cs.pack_table(t1),
-                exact_before=replace(exact, xref_length=t0.xref_length),
-                exact_after=replace(exact, xref_length=t1.xref_length),
+            # ---- declare (D16: in place only for a stream the page owns alone on the parsed object graph)
+            array_xref = None
+            if prior.contents is not None:
+                m = _ONE_REF.match(prior.contents)
+                if m and xref_object_exact(doc, int(m.group(1))).strip().startswith("["):
+                    array_xref = int(m.group(1))
+            exclusive = cs.sole_page_streams(t0, page.xref, [xrefs[i] for i in edited], array_xref)
+            reach0 = cs.other_pages_reach(doc, t0, page.xref)
+            in_place: dict[int, bool] = {}
+            retained: dict[int, list[tuple[str, str]]] = {}
+            for i in edited:
+                x = xrefs[i]
+                items = _items(doc, x)
+                has_ref = any(_REF.search(v) for k, v in items if k != "/Length") or any(
+                    k == "/Length" and _REF.search(v) for k, v in items
+                )
+                in_place[i] = x in exclusive and not has_ref
+                keep = []
+                for k, v in items:
+                    if k in _DROPPED:
+                        continue
+                    if not in_place[i] and _REF.search(v):
+                        resolved = cs._resolve_scalar(doc, v)
+                        if _REF.search(resolved):
+                            raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
+                        v = resolved
+                    keep.append((k, v))
+                retained[i] = keep
+            copies = [i for i in edited if not in_place[i]]
+            predicted = {i: t0.xref_length + n for n, i in enumerate(copies)}
+            targets = {t for _s, t in t0.dangling}
+            if any(x in targets for x in predicted.values()):
+                raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
+            write_set = cs.WriteSet(
+                page.xref, frozenset(xrefs[i] for i in edited if in_place[i]), frozenset(predicted.values())
             )
-            history = model.command_manager.prepare_record(command, lease)
-        from model.vector_paths import index as vector_queries
 
-        if hasattr(plan.derived, "paths"):
-            vector_queries.warm(plan.derived)  # the first click after the delete pays no array build
-        prepared = PreparedDraft(
-            session_id, source, generation, revision, token, page_num, draft, plan.derived, history,
-        )
-        model._publish_candidate(prepared, lease)
-        published = True
-        model.last_object_op_refusal = None
-        return VectorCommitResult(before, t0, t1, command)
-    except _Refused as exc:
-        if exc.reason not in KEEPS_SELECTION:
-            model.clear_vector_selection()
-        _fail(model, exc.reason)
-        return None
+            # ---- write (the private draft only)
+            final: list[int] = list(xrefs)
+            for i in edited:
+                data = plan.new_compressed[i]
+                assert data is not None
+                if in_place[i]:
+                    target = xrefs[i]
+                else:
+                    target = doc.get_new_xref()
+                    if target != predicted[i]:
+                        raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+                    doc.update_object(target, "<< /Filter /FlateDecode >>")
+                    final[i] = target
+                doc.update_stream(target, data, compress=False)
+                length = doc.xref_get_key(target, "Length")[1]
+                body = " ".join(f"{k} {v}" for k, v in retained[i])
+                doc.update_object(target, f"<< /Filter /FlateDecode /Length {length} {body} >>")
+            if copies:
+                gens = {int(a): int(b) for a, b in re.findall(r"(\d+)\s+(\d+)\s+R", prior.contents or "")}
+                fresh = set(predicted.values())
+                refs = " ".join(f"{x} {0 if x in fresh else gens.get(x, 0)} R" for x in final)
+                xref_set_key_exact(doc, page.xref, "Contents", f"[ {refs} ]")
+
+            # ---- verify
+            page = doc[page_num - 1]
+            now = cs.vector_page_prestate(doc, page)
+            if [s.xref for s in now.streams] != final or len(now.streams) != len(prior.streams):
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            for i, (old, new) in enumerate(zip(prior.streams, now.streams, strict=True)):
+                if i in edited:
+                    if new.decoded_sha256 != plan.planned_digests[i]:
+                        raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+                    if doc.xref_get_key(new.xref, "Filter") != ("name", "/FlateDecode"):
+                        raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+                    if any(doc.xref_get_key(new.xref, k)[0] != "null" for k in ("DecodeParms", "DL")):
+                        raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+                    keep_old = tuple((k, v) for k, v in old.dictionary if k not in _DROPPED)
+                    keep_new = tuple((k, v) for k, v in new.dictionary if k not in _DROPPED)
+                    if keep_old != keep_new:
+                        raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+                elif new != old:
+                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True, reuse=t0)  # D33
+            model.vector_last_pass_ms = t1.elapsed_ms
+            if t1.repaired or t1.load_errors != t0.load_errors:
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            if copies:  # each copy is referenced by the edited page alone (the inline /Contents array written above)
+                index = cs.referrers(t1)
+                if any(index.get(x) != [page.xref] for x in predicted.values()):
+                    raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            bad = cs.undeclared(t0, t1, write_set)
+            if bad:
+                logger.warning("vector commit rejected: undeclared change in xrefs %s", bad[:20])
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            # D16 outcome check: what every other page reaches is the same set, holds no written xref, and is unchanged
+            reach1 = cs.other_pages_reach(doc, t1, page.xref)
+            written = write_set.stream_xrefs | write_set.new_xrefs
+            if reach1 != reach0 or reach1 & written or any(t0.entries.get(x) != t1.entries.get(x) for x in reach1):
+                logger.warning("vector commit rejected: another page's content or resources changed")
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            # The outcome against the PUBLISHED handle (the digest ignores /Length and /ID, D23)
+            mismatches = _source_mismatches(source, doc, page.xref, write_set.stream_xrefs, write_set.new_xrefs)
+            if mismatches or _repaired(source) != gate.repaired_at_start:
+                logger.warning("vector commit rejected: the draft differs from the published document: %s", mismatches[:20])
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+
+            # ---- prepare history and index privately, then the one swap
+            command = None
+            history = None
+            if record:
+                from dataclasses import replace
+
+                from model.edit_commands import VectorDeleteCommand
+
+                after: StoredRevision
+                if rung == _FILE:
+                    hist_after = model.reserve_attempt_file("hist")  # registered BEFORE anything is written
+                    reserved.append(hist_after)
+                    verified = doc
+                    with _writing("the after-image"):
+                        after = write_document_revision(
+                            hist_after, lambda part: _write_after_image(verified, part, wanted_trailer),
+                            book=book, xref_epoch=epoch, page_state=page_state,
+                        )
+                    del verified
+                else:
+                    after_data = doc_bytes.serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+                    after = DocSnapshot.of(_with_trailer(after_data, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
+                    del after_data
+                # B7 drafts 6a: the stored tables are packed (no edges) and the sidecar names what was put back; the
+                # history step verifies a candidate against them before it publishes (``model.vector_paths.history``)
+                command = VectorDeleteCommand(
+                    model, "vector_delete", [page_num], before, after, "刪除向量物件",
+                    digest_before=cs.pack_table(t0), digest_after=cs.pack_table(t1),
+                    exact_before=replace(exact, xref_length=t0.xref_length),
+                    exact_after=replace(exact, xref_length=t1.xref_length),
+                )
+                history = model.command_manager.prepare_record(command, lease)
+            from model.vector_paths import index as vector_queries
+
+            if hasattr(plan.derived, "paths"):
+                vector_queries.warm(plan.derived)  # the first click after the delete pays no array build
+            prepared = PreparedDraft(
+                baseline.session_id, source, baseline.generation, baseline.revision, token, page_num, draft,
+                plan.derived, history,
+            )
+            model._publish_candidate(prepared, lease)
+            published = True
+            model.last_object_op_refusal = None
+            return VectorCommitResult(before, t0, t1, command)
+        except (_Refused, VectorDraftStale):
+            raise
+        except Exception as exc:
+            if published or (draft is not None and model.doc is draft):
+                raise  # after the swap: published and complete, never a refusal (D25)
+            if is_out_of_memory(exc):  # MemoryError or MuPDF's native allocation failure (probe P-1), anywhere
+                raise _Refused(ObjectOpRefusal.VECTOR_MEMORY) from exc
+            if rung == _FILE:
+                logger.exception("vector delete refused on the FILE rung")
+                raise _Refused(ObjectOpRefusal.OPERATION_FAILED) from exc
+            raise
     finally:
-        if not published and model.doc is not draft:
-            draft.close()
+        if not published:
+            # the refusal's causes keep the finished frames of the passes that failed, and their locals hold MuPDF
+            # objects of the draft (a page, the pdf_document wrapper): cleared BEFORE the close, so the close releases
+            # the draft's ``live_`` file (design 2.2; Windows will not delete an open file)
+            _drop_cause_frames(sys.exc_info()[1], outer)
+            doomed = draft if draft is not None and model.doc is not draft else None
+            draft = doc = page = prepared = None
+            if doomed is not None:
+                try:
+                    doomed.close()
+                except Exception:  # noqa: BLE001 - a private handle nobody else holds
+                    logger.debug("closing a refused vector draft failed", exc_info=True)
+                del doomed
+        for path in reserved:
+            # published: the handle keeps its copy by name and the record its files; refused: queued for the entry's
+            # sweep (design 2.5 step 6)
+            model.release_attempt_file(path, retire=not published)
