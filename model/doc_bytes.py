@@ -63,18 +63,22 @@ _NATIVE_OOM = re.compile(r"\b(?:malloc|calloc|realloc) \([^)]*bytes\) failed|\bo
 
 
 def is_out_of_memory(exc: BaseException) -> bool:
-    """:func:`_is_out_of_memory_one` on ``exc`` or anything it was raised from or while handling.
+    """:func:`_is_out_of_memory_one` on ``exc``, looking through ``fitz.open``'s own wrapper only.
 
     ``fitz.open`` re-raises a native allocation failure as ``FileDataError('Failed to open stream')`` and the real
     ``FzErrorSystem`` sits only on ``__context__`` (6b acceptance D-A, D59, reproduced under a real memory cap); a
-    top-level check read it as unreadable data and skipped the restart on FILE.  Bounded walk, cycle-safe.
+    top-level check read it as unreadable data and skipped the restart on FILE.  Only that wrapper is looked through:
+    any other exception that merely happened WHILE an allocation failure was handled (a disk error on the restart) is
+    its own failure, so the walk stops at the first link that is not a ``FileDataError``.
     """
-    seen: set[int] = set()
     cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen and len(seen) < 8:
+    for _ in range(4):
+        if cur is None:
+            return False
         if _is_out_of_memory_one(cur):
             return True
-        seen.add(id(cur))
+        if not isinstance(cur, fitz.FileDataError):
+            return False
         cur = cur.__cause__ or cur.__context__
     return False
 

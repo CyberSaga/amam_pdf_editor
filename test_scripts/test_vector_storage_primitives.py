@@ -286,3 +286,17 @@ def test_an_allocation_failure_wrapped_by_the_open_is_still_an_allocation_failur
     plain = _wrapped_open_failure(fitz.mupdf.FzErrorFormat("syntax error: unexpected token"))
     assert not is_out_of_memory(plain)
     assert not is_out_of_memory(fitz.FileDataError("Failed to open stream"))  # no cause: a real bad file
+
+
+def test_a_disk_error_raised_while_an_allocation_failure_is_handled_stays_a_storage_failure() -> None:
+    """The chain walk looks through ``fitz.open``'s wrapper only: a restart's ENOSPC whose __context__ is the RAM
+    rung's allocation failure is the disk's, not memory's."""
+    from model.doc_bytes import is_out_of_memory, is_storage_failure
+
+    try:
+        try:
+            raise fitz.mupdf.FzErrorSystem("code=2: realloc (5 bytes) failed")
+        except Exception:
+            raise OSError(28, "No space left on device")
+    except OSError as disk:
+        assert is_storage_failure(disk) and not is_out_of_memory(disk)
