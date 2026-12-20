@@ -216,6 +216,11 @@ acceptance contract). Nothing published; the command stays on its stack.
 
 Native serialize, `save_private` and the file copy are single unpumped calls. 6b measures the longest one per rung
 (heartbeat row) against the one-second limit; a remedy beyond that is its own item (S).
+Step (vi) adds to the row (D50 (8)): the spill before eviction runs inside `prepare_record` / `prepare_step`, and a
+spill of both boundaries is two full-document writes (`write_file_revision` -> `doc_bytes.write_private_bytes`) and
+two full re-reads to hash (`doc_bytes.hash_private_file`), all unpumped. Consecutive spills also write a before-image
+that dedup then discards (review F3): about 220 MB of extra unpumped write and hash on the 334k-xref sample (D50 (8));
+hashing first instead would cost a GUI-thread hash (D45).
 
 ## 3. Alternatives
 

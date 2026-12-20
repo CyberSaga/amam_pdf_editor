@@ -1,4 +1,4 @@
-"""B7 drafts 6b step (v) (plans/b7-drafts-6b-design.md rev 3, 2.3, 2.4, 2.5, 2.8; tests 1, 3, 4, 12, 15, 17, 19): the
+"""B7 drafts 6b step (v) (plans/b7-drafts-6b-design.md rev 3, 2.3, 2.4, 2.5, 2.8; tests 1, 3, 4, 9, 12, 15, 17, 19): the
 storage ladder's FILE rung for the vector DELETE draft (``model.vector_paths.commit``).
 
 A delete tries the RAM rung first; an allocation failure anywhere in that attempt discards it whole and restarts it once
@@ -789,3 +789,60 @@ def test_a_file_rung_delete_then_undo_redo_and_two_save_reopen_cycles(tmp_path, 
     for (file_digest, file_stream), (ram_digest, ram_stream) in zip(file_cycles, ram_cycles, strict=True):
         assert cs.equivalent(file_digest, ram_digest) and file_stream == ram_stream
     assert file_cycles[0][1] == file_cycles[1][1]  # the page's content survives both cycles
+
+
+# ---- design test 9 on the delete rung: a page cycle holds a refused draft's live_ copy (Windows) -----------------------------
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows only: elsewhere an open file can be unlinked, so the held-handle precondition cannot be set up",
+)
+def test_a_page_cycle_holding_a_refused_file_drafts_copy_is_collected_and_the_copy_deleted(tmp_path, monkeypatch):
+    """Design test 9 (2.2) for the delete: a refused FILE-rung draft whose page is kept alive by a reference cycle.
+    ``fitz.Document.close`` erases every ``fitz.Page`` it tracks (``_reset_page_refs``), so a cycle holding the
+    ``fitz.Page`` itself releases the file at the close (probed 12-20, PyMuPDF 1.27.1); the MuPDF page under it
+    (``page.this``) keeps the document, and its file, open until the collector frees the cycle.  The entry's
+    ``collect=True`` sweep (``commit_delete``'s ``finally``) must delete the copy anyway; nothing is left at close."""
+    import gc
+    import os
+
+    model, _ = _open(tmp_path, _raw_pdf())
+    temp_root = Path(model.temp_dir.name)
+    try:
+        _latch(model)  # FILE: the draft opens from its own live_ copy (RAM opens from bytes and has no file)
+        token, plan = _select(model)
+        before = _state(model)
+        real_prestate = cs.vector_page_prestate
+
+        def prestate_then_refuse(doc, page):
+            real_prestate(doc, page)
+            holder: dict = {"page": page.this}
+            holder["self"] = holder  # only the collector frees it, and the MuPDF page keeps the draft's file open
+            del holder
+            raise commit_module._Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+
+        monkeypatch.setattr(cs, "vector_page_prestate", prestate_then_refuse)
+        held: list[str] = []
+        real_sweep = model._sweep_retired_live_copies
+
+        def spy(*, collect=False):
+            if collect:
+                for path in [p for p in model._retired_live_copies if p.name.startswith("live_") and p.exists()]:
+                    try:
+                        os.unlink(path)
+                    except PermissionError:
+                        held.append(path.name)  # the precondition: Windows refuses while the cycle holds the handle
+            real_sweep(collect=collect)
+
+        monkeypatch.setattr(model, "_sweep_retired_live_copies", spy)
+        gc.disable()
+        try:
+            assert model.record_vector_delete(plan, token) is None
+        finally:
+            gc.enable()
+        assert _refusal(model) == ObjectOpRefusal.VECTOR_COMMIT_REJECTED
+        assert _ladder_files(model) == [] and model._retired_live_copies == []
+        assert len(held) == 1, held  # the draft's copy was still held when the entry's sweep ran
+        assert _state(model) == before and _published_copy(model) is None
+    finally:
+        model.close()
+    assert not temp_root.exists() or not [p for p in temp_root.iterdir() if p.name.startswith(("hist_", "live_"))]

@@ -5,6 +5,48 @@
 
 > Note: Entries already guarded by named regression tests were pruned on 2026-12-05 (preserved in git history); only untested/irreducible pitfalls remain here.
 
+## Deduplicating history boundaries: RAM compares bytes, FILE compares hash, a mixed pair never dedups
+- Area: B7 drafts 6b storage ladder (D45); `CommandManager._dedup_top_snapshot_pair`
+- Symptom: dedup re-pointed a command's before-image at a FILE revision held by its neighbour, and the plain (non-vector) command's undo then raised `TypeError` (reviewer reproduced, D45); the other direction would point a spilled boundary back at a RAM one and undo the spill (design 2.7).
+- Cause: dedup makes `curr._before_bytes` the same object as `prev._after_bytes` when they are equal. A non-vector `SnapshotCommand` restores through `fitz.open("pdf", bytes)` and cannot open a FILE revision; a FILE boundary aliased to a RAM neighbour keeps that RAM alive.
+- Fix: the direction rule. Two RAM sides compare the bytes directly (a memcmp: 1.8 ms vs 46.5 ms for two BLAKE2b passes at 25 MiB, measured 12-19, D45); two non-RAM sides compare `(revision_size, revision_hash)`; a RAM/FILE pair is never deduplicated. In every case `_snapshot_metadata` must be equal too. Pinned by `test_stored_revision.py::test_dedup_direction_rule_ram_bytes_file_hash_mixed_never`.
+- File: `model/edit_commands.py`
+
+## MuPDF disk errors are `FzErrorSystem`, not `OSError`, and a failed remove replaces the fwrite text
+- Area: writes of private files (`doc_bytes.save_private`, the FILE rung, design 2.8, probe P-2)
+- Symptom: `except OSError` around `Document.save` does not catch a failed write; matching "No space left on device" or "cannot fwrite" in the message misses it too.
+- Cause: MuPDF raises `fitz.mupdf.FzErrorSystem` (neither `OSError` nor `RuntimeError`). After a failed write it removes the partial file, and when that remove fails its message ("code=2: cannot remove file '<path>': Invalid argument", P-2 12-09) REPLACES the original "cannot fwrite: ..." / "cannot fclose: ..." text. `FzErrorSystem` is also MuPDF's native allocation failure ("realloc (N bytes) failed", P-1), so the class alone decides nothing.
+- Fix: ask `doc_bytes.is_out_of_memory` first, then `doc_bytes.is_storage_failure` (`OSError` except ENOMEM, or `FzErrorSystem` whose text names a file operation, including "cannot remove file"), and only around a write of the caller's own private path (`commit._writing`). A read of our own file is `doc_bytes.PrivateSourceReadError` (not an `OSError`), never the disk refusal. Open: the real full-disk text is not measured (P-2 owed), and `f?seek` also matches MuPDF's input-side "cannot seek" (D46 d). Pinned in `test_vector_storage_primitives.py`.
+- File: `model/doc_bytes.py`, `model/vector_paths/commit.py`
+
+## Wrapping `fitz.Document.save` breaks the /PageMode prelude install
+- Area: test harnesses and guards that replace PyMuPDF methods (`scripts/pytest_write_guard.py`)
+- Symptom: wrapping `Document.save` broke `doc_bytes.install_page_mode_preserving_prelude` (doc-mutation-gate plan, item 3; the failure text was not kept).
+- Cause: the install (and `test_catalog_page_mode.py`) reach the prelude through `fitz.Document.save.__globals__` (`save` looks `JM_embedded_clean` up as a module global at call time). A wrapper's `__globals__` is the wrapper module's namespace, not PyMuPDF's: the install finds no `JM_embedded_clean` there, logs "not found", returns `False` and leaves the stock prelude (and its `/PageMode /UseAttachments` write) live; `test_catalog_page_mode.py` indexes the same namespace.
+- Fix: never wrap `Document.save`. `save` / `saveIncr` / `ez_save` are deliberately not in the write guard's `MUTATORS` (a serialization is a read; the purity matrix in `test_live_handle_isolation.py` owns it); a test double of the FILE rung's write replaces `doc_bytes._save_to_path`.
+- File: `model/doc_bytes.py`, `scripts/pytest_write_guard.py`
+
+## Under the write guard, a PyMuPDF method's `__code__` is the guard's: use `inspect.unwrap`
+- Area: tests that read PyMuPDF's own source through a method (`test_exact_object_text.py::test_the_guarded_methods_are_every_pymupdf_caller_of_xref_set_key`)
+- Symptom: `fitz.Document.xref_set_key.__code__.co_filename` names `scripts/pytest_write_guard.py`, not PyMuPDF's module, so a test that parses that file parses the guard.
+- Cause: the guard replaces every listed mutator for the whole test process with a `functools.wraps` wrapper (installed at `pytest_configure`).
+- Fix: `inspect.unwrap(fitz.Document.xref_set_key)` first (`functools.wraps` sets `__wrapped__`), as the test does since 8d5750f4.
+- File: `test_scripts/test_exact_object_text.py`, `scripts/pytest_write_guard.py`
+
+## `content_textpage` dirties the live handle on a rotated page
+- Area: text reads (`model/page_content_text.py` `content_textpage`, reached by `ensure_page_index_built`, `get_text_selection_lines`, `get_char_context_at_point` and the view's prewarm; `text_commit/interpretation.py` `interpret_page` has the same pattern)
+- Symptom: after a pure read of a page whose `/Rotate` is not 0, `doc.is_dirty` flips False -> True; the page object's text is identical (doc-mutation-gate plan 9.1, reproduced).
+- Cause: it calls `page.set_rotation(0)` and back on the LIVE page to run the contents unrotated.
+- Fix: not fixed (text-fidelity scope; TODOS). The write guard lists both sites in `_KNOWN_UNGATED_SITES`; pinned by `test_write_guard.py::test_a_read_that_writes_the_live_handle_is_a_finding_and_flips_is_dirty`. Do not read `doc.is_dirty` as "unsaved changes"; the purity matrix's fixtures have no rotated page, so it does not see this.
+- File: `model/page_content_text.py`, `scripts/pytest_write_guard.py`
+
+## A spilled redo replaces the stack command with a clone
+- Area: B7 drafts 6b spill before eviction (D50); `CommandManager.prepare_step(spill=)`, `_spill_top_if_over_budget(clone=True)`
+- Symptom: after a redo that spilled (its history went over the byte budget and the FILE write succeeded), `manager._undo_stack[-1] is cmd` is False: the stack holds a `copy.copy` clone with FILE revisions (and the saved marker moved to the clone when it was that command), while `on_published(cmd)` and `PreparedHistoryStep.command` carry the live (original) command.
+- Cause: `prepare_step` may never change a command a live stack holds (B-2): writing FILE revisions into the popped command in place would change the live `_redo_stack[-1]`, and a refused step's `finally` would then retire the files that live command names.
+- Fix: by design. Code after a redo must not assume the command passed to `on_published` is the object on the undo stack (D50 (7): no identity reader in `model/` or `controller/` today). Pinned by `test_vector_spill_before_eviction.py::test_a_spilled_redo_refused_at_admission_leaves_the_live_command_and_then_works` and `test_a_spilled_redo_back_to_the_saved_state_reads_clean`.
+- File: `model/edit_commands.py`, `model/vector_paths/history.py`
+
 ## close() only hides a PDFView; an application event filter makes every hidden one cost per event
 - Area: test harnesses that launch `main.run` / build a `PDFView`; A6.5 interaction epoch
 - Symptom: each test of a Qt file slower than the one before (12-09: `test_text_commit_finalize_policy.py` 2 s -> 50 s per test, 282 s -> 2,170 s per file) with no failure anywhere.
