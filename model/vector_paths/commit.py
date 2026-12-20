@@ -616,7 +616,7 @@ def _attempt(
     its frames are cleared before the draft's file is closed).  FILE rung (design 2.5): every file is reserved before
     anything is written and released in ``finally``, queued for the retire queue when the attempt did not publish."""
     from model.edit_commands import DocSnapshot, MaintenanceBook, write_document_revision
-    from model.vector_paths.history import _drop_cause_frames
+    from model.vector_paths.history import _drop_cause_frames, _release_spilled, _spill_writer
 
     outer = sys.exc_info()[1]  # what the caller was handling on entry: never the attempt's to clear (D48 F1)
     source = baseline.source
@@ -627,6 +627,8 @@ def _attempt(
     page: Any = None
     prepared: Any = None
     reserved: list[Path] = []
+    history: Any = None
+    spilled: list[Path] = []  # the spill-before-eviction files (design 2.7), released in ``finally`` by reachability
     published = False
     try:
         try:
@@ -798,7 +800,9 @@ def _attempt(
                     exact_before=replace(exact, xref_length=t0.xref_length),
                     exact_after=replace(exact, xref_length=t1.xref_length),
                 )
-                history = model.command_manager.prepare_record(command, lease)
+                history = model.command_manager.prepare_record(
+                    command, lease, spill=_spill_writer(model, baseline.session_id, spilled),
+                )
             from model.vector_paths import index as vector_queries
 
             if hasattr(plan.derived, "paths"):
@@ -840,3 +844,4 @@ def _attempt(
             # published: the handle keeps its copy by name and the record its files; refused: queued for the entry's
             # sweep (design 2.5 step 6)
             model.release_attempt_file(path, retire=not published)
+        _release_spilled(model, spilled, history, published)

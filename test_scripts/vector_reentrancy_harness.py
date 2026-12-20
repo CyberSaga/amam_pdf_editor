@@ -290,8 +290,8 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
         if fault == "record":
             real_prepare = model.command_manager.prepare_record
 
-            def record_then_fail(cmd, lease=None):
-                real_prepare(cmd, lease)  # the record is prepared, then the step after it fails
+            def record_then_fail(cmd, lease=None, **kwargs):
+                real_prepare(cmd, lease, **kwargs)  # the record is prepared, then the step after it fails
                 raise Injected("failed after the record")
 
             monkeypatch.setattr(model.command_manager, "prepare_record", record_then_fail)

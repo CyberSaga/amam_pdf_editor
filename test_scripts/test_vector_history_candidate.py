@@ -262,7 +262,7 @@ def test_each_pre_swap_failure_is_a_typed_refusal_with_nothing_changed(tmp_path,
 
         monkeypatch.setattr(commit_module, "_apply_exactness", broken_fixup)
     elif case == "raise_in_prepare":
-        def broken_prepare(self, direction):
+        def broken_prepare(self, direction, **_kwargs):
             raise KeyError(direction)
 
         monkeypatch.setattr(CommandManager, "prepare_step", broken_prepare)

@@ -42,7 +42,7 @@ from model.vector_paths import commit as commit_module
 from model.vector_paths import commit_state as cs
 
 if TYPE_CHECKING:
-    from model.edit_commands import HistoryStepRefused, StoredRevision
+    from model.edit_commands import HistoryStepRefused, SpillWriter, StoredRevision
     from model.pdf_model import PDFModel
 
 logger = logging.getLogger(__name__)
@@ -231,6 +231,44 @@ def step_verified_history(
         _sweep_refused_copies(model)
 
 
+def _spill_writer(model: PDFModel, session_id: Any, spilled: list[Path]) -> SpillWriter | None:
+    """The writer an attempt hands to ``prepare_record`` / ``prepare_step`` for the spill before eviction (design 2.7),
+    or None when the session may not spill (``PDFModel.file_rung_allowed``: tainted, encrypted, fallback temp dir; the
+    command stays in RAM and today's eviction rule applies).  Each call reserves a fresh ``hist_`` file BEFORE anything
+    is written (D48 U2: the sweep keeps it until the attempt releases it) and records it in ``spilled`` first, so the
+    attempt's ``finally`` releases it whatever is raised afterwards (:func:`_release_spilled`); the revision keeps the
+    RAM boundary's content and metadata.  Failures propagate for the manager to classify."""
+    if not model.file_rung_allowed(session_id):
+        return None
+
+    def spill(revision: StoredRevision | bytes) -> StoredRevision:
+        from model.edit_commands import ram_bytes_of, write_file_revision
+
+        path = model.reserve_attempt_file("hist")
+        spilled.append(path)
+        return write_file_revision(
+            path, ram_bytes_of(revision), book=getattr(revision, "book", None),
+            xref_epoch=getattr(revision, "xref_epoch", None), page_state=getattr(revision, "page_state", None),
+        )
+
+    return spill
+
+
+def _release_spilled(model: PDFModel, spilled: list[Path], history: Any, published: bool) -> None:
+    """End the attempt's hold on its spill files: a file the published history reaches stays (reachability decides
+    from now on); every other one (the attempt was refused, a spill failed half-way, or dedup shared an equal FILE
+    neighbour instead) is queued to the retire queue now, for the entry's sweep."""
+    from model.edit_commands import EditCommand, stored_file_paths_of
+
+    keep: set[str] = set()
+    if published and history is not None:
+        marker = history.saved_marker
+        commands = [*history.undo, *history.redo, *([marker] if isinstance(marker, EditCommand) else [])]
+        keep = {os.path.normcase(path.name) for path in stored_file_paths_of(commands)}
+    for path in spilled:
+        model.release_attempt_file(path, retire=os.path.normcase(path.name) not in keep)
+
+
 def _sweep_refused_copies(model: PDFModel) -> None:
     if not getattr(model, "_retired_live_copies", None):
         return
@@ -339,6 +377,8 @@ def _attempt(
     candidate: fitz.Document | None = None
     prepared: PreparedHistoryStep | None = None
     live_path: Path | None = None
+    history: Any = None
+    spilled: list[Path] = []  # the spill-before-eviction files of a redo (design 2.7), released in ``finally``
     published = False
     try:
         try:
@@ -376,7 +416,7 @@ def _attempt(
             raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_MISMATCH, "; ".join(bad[:20]))
         model._reserve_xref_numbers(candidate, model.reserved_xref_length)  # still private (the doc setter's padding)
         try:
-            history = manager.prepare_step(direction)
+            history = manager.prepare_step(direction, spill=_spill_writer(model, baseline.session_id, spilled))
         except HistoryOwnerMismatch:
             raise
         except RuntimeError as exc:  # "nothing to undo/redo": the stack moved since the pre-check
@@ -421,3 +461,4 @@ def _attempt(
         if live_path is not None:
             # published: the handle keeps its copy by name from now on; refused: queued for the entry's sweep
             model.release_attempt_file(live_path, retire=not published)
+        _release_spilled(model, spilled, history, published)

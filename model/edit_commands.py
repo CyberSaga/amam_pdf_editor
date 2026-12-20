@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import dataclasses
 import errno
 import hashlib
@@ -1130,6 +1131,11 @@ def ram_bytes_of(snapshot: StoredRevision | bytes) -> bytes:
     raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
 
 
+def _holds_ram(boundary: object) -> bool:
+    """A boundary held in RAM: a RAM revision or plain bytes (the dedup direction rule's notion of RAM)."""
+    return bool(getattr(boundary, "is_ram", isinstance(boundary, (bytes, bytearray))))
+
+
 def _ram_chunks(*boundaries: StoredRevision | bytes) -> tuple[StoredRevision | bytes, ...]:
     """The boundaries that occupy RAM (the undo budget's chunks); a non-RAM revision contributes nothing."""
     return tuple(b for b in boundaries if not isinstance(b, StoredRevision) or b.is_ram)
@@ -1689,6 +1695,12 @@ class HistoryOwnerMismatch(RuntimeError):
     session's history recorded.  Raised before anything is read or written (B7 drafts 3)."""
 
 
+SpillWriter = Callable[[StoredRevision | bytes], StoredRevision]
+"""Writes one RAM boundary to a new FILE revision (same content and metadata) for the spill before eviction (B7 drafts
+6b, design 2.7); built by the vector attempts (``model.vector_paths.history._spill_writer``), which reserve every file
+before it is written and release it themselves."""
+
+
 @dataclasses.dataclass(frozen=True)
 class PreparedHistory:
     """A record applied to private copies of a manager's stacks (``CommandManager.prepare_record``); installed
@@ -1793,6 +1805,9 @@ class CommandManager:
     # manager, by PDFModel.command_manager (the reachability sweep); a class attribute None, so the scratch manager of
     # prepare_record / prepare_step never sweeps.  A verified step sweeps in its own publication instead.
     on_mutated: Callable[[], Any] | None = None
+    # B7 drafts 6b (design 2.7): the spill writer of a scratch manager, set only by prepare_record / prepare_step for
+    # the duration of that preparation; None on every real manager, so a legacy record / execute / redo never spills.
+    _spill_writer: SpillWriter | None = None
 
     def _notify_mutated(self) -> None:
         hook = self.on_mutated
@@ -1893,6 +1908,9 @@ class CommandManager:
             self.revision = next_revision()
             self._undo_stack.append(cmd)
             self._dedup_top_snapshot_pair()
+            # 6b design 2.7: dedup, then the budget decision (a no-op unless prepare_record gave this scratch manager a
+            # spill writer), then trim
+            self._spill_top_if_over_budget(clone=False)
             self._trim_undo_stack_if_needed()
             if self._redo_stack:
                 logger.debug(
@@ -1933,13 +1951,30 @@ class CommandManager:
         if self.owner_id is not None and getattr(cmd, "history_owner", None) is None:
             cmd.history_owner = self.owner_id
 
-    def prepare_record(self, cmd: EditCommand, lease: Any = None) -> PreparedHistory:
+    def prepare_record(
+        self, cmd: EditCommand, lease: Any = None, *, spill: SpillWriter | None = None,
+    ) -> PreparedHistory:
         """``record(cmd)`` applied to private copies of the stacks (dedup, trim and the redo discard included):
         the live history is not touched until :meth:`install_prepared` (B7 drafts 3).  The commands themselves
         are shared, so nothing here may change an existing command: dedup only re-points ``cmd``'s own
-        before-image."""
+        before-image.  ``spill`` (B7 drafts 6b, design 2.7): the caller's writer of a RAM boundary to a FILE revision;
+        when the deduped history would exceed the byte budget, ``cmd`` (a vector delete, which no live stack holds yet)
+        has its RAM boundaries written to FILE before the trim (:meth:`_spill_top_if_over_budget`)."""
         self._check_gate(lease)
         self._check_owner(cmd)
+        draft = self._scratch_copy()
+        draft._spill_writer = spill
+        draft.record(cmd)
+        return PreparedHistory(self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, draft.revision)
+
+    # the methods a scratch manager takes over from this one when a test or a subclass replaced them on the instance
+    _SCRATCH_OVERRIDABLE = (
+        "_dedup_top_snapshot_pair", "_spill_top_if_over_budget", "_trim_undo_stack_if_needed", "_discard_redo_stack",
+    )
+
+    def _scratch_copy(self) -> CommandManager:
+        """A scratch manager over private copies of this one's stacks (``prepare_record`` / ``prepare_step``): no
+        write gate, no sweep hook, no history executor (class defaults)."""
         draft = CommandManager()
         draft._undo_stack = list(self._undo_stack)
         draft._redo_stack = list(self._redo_stack)
@@ -1949,11 +1984,10 @@ class CommandManager:
         draft.MAX_UNDO_STACK_SIZE = self.MAX_UNDO_STACK_SIZE
         draft.MAX_UNDO_STACK_BYTES = self.MAX_UNDO_STACK_BYTES
         # the class's methods, so a test or a subclass that replaces one on this manager is honoured
-        for name in ("_dedup_top_snapshot_pair", "_trim_undo_stack_if_needed", "_discard_redo_stack"):
+        for name in self._SCRATCH_OVERRIDABLE:
             if name in self.__dict__:
                 setattr(draft, name, self.__dict__[name])
-        draft.record(cmd)
-        return PreparedHistory(self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, draft.revision)
+        return draft
 
     def check_prepared(self, prepared: PreparedHistory) -> None:
         """Raise before anything is assigned when :meth:`install_prepared` may not run: another session is active
@@ -1976,24 +2010,16 @@ class CommandManager:
     # this class (pinned by test_vector_history_candidate.py).  A class attribute: a scratch manager never inherits it.
     history_executor: Callable[..., Any] | None = None
 
-    def prepare_step(self, direction: str) -> PreparedHistory:
+    def prepare_step(self, direction: str, *, spill: SpillWriter | None = None) -> PreparedHistory:
         """The undo (``"undo"``) or redo (``"redo"``) stack move applied to private copies of the stacks, for a
         verified step that installs it in its publish swap (B7 drafts 6a, I-3).  Hand-written: it never calls the
         command (a scratch manager's undo/redo would, and a vector command's undo/execute raise).  Redo runs the same
         dedup and trim the live ``redo()`` runs, on the copies; dedup may re-point the command's own before-image to
-        an equal neighbour (same precedent as :meth:`prepare_record`)."""
+        an equal neighbour (same precedent as :meth:`prepare_record`).  ``spill`` (B7 drafts 6b, design 2.7): between
+        that dedup and the trim, a redo whose deduped history exceeds the byte budget puts a CLONE of the command with
+        FILE revisions on the draft's undo stack; the live command is never changed (B-2)."""
         self._check_owner()
-        draft = CommandManager()
-        draft._undo_stack = list(self._undo_stack)
-        draft._redo_stack = list(self._redo_stack)
-        draft._saved_marker = self._saved_marker
-        draft._rewound_since_saved = self._rewound_since_saved
-        draft.owner_id = self.owner_id
-        draft.MAX_UNDO_STACK_SIZE = self.MAX_UNDO_STACK_SIZE
-        draft.MAX_UNDO_STACK_BYTES = self.MAX_UNDO_STACK_BYTES
-        for name in ("_dedup_top_snapshot_pair", "_trim_undo_stack_if_needed", "_discard_redo_stack"):
-            if name in self.__dict__:
-                setattr(draft, name, self.__dict__[name])
+        draft = self._scratch_copy()
         if direction == "undo":
             if not draft._undo_stack:
                 raise RuntimeError("nothing to undo")
@@ -2003,6 +2029,8 @@ class CommandManager:
                 raise RuntimeError("nothing to redo")
             draft._undo_stack.append(draft._redo_stack.pop())
             draft._dedup_top_snapshot_pair()
+            draft._spill_writer = spill
+            draft._spill_top_if_over_budget(clone=True)
             draft._trim_undo_stack_if_needed()
         else:
             raise ValueError(direction)
@@ -2187,6 +2215,58 @@ class CommandManager:
             curr._before_bytes = shared
             logger.debug("CommandManager: deduplicated adjacent snapshot boundary (%s bytes shared)", size)
 
+    def _spill_top_if_over_budget(self, *, clone: bool) -> None:
+        """The spill before eviction (B7 drafts 6b, design 2.7), after dedup and before the trim; a no-op without a
+        spill writer (every real manager).  When the top command is a vector delete with a RAM boundary and the
+        DEDUPED RAM total (``_unique_byte_total``) exceeds the byte budget, its RAM boundaries are written to FILE
+        revisions, the before-image too even when dedup aliased it to the neighbour's RAM ``after`` (un-aliased: the
+        neighbour may be evicted next); then dedup runs again, so a FILE boundary shares an equal FILE neighbour (by
+        size, hash and metadata; never a RAM one, D45).  ``clone``: a redo, whose command a live stack still holds, puts
+        a CLONE with the FILE revisions on this draft's undo stack (and moves the saved marker to it) instead of
+        changing the command (B-2).  A spill that cannot be written (a storage failure, or the file that cannot be read
+        back) leaves the command in RAM and today's eviction rule applies; an allocation failure propagates (the
+        attempt's: a restart on FILE, or MEMORY there); any other error propagates."""
+        spill = self._spill_writer
+        if spill is None or not self._undo_stack:
+            return
+        cmd = self._undo_stack[-1]
+        if not isinstance(cmd, VectorDeleteCommand):
+            return
+        before, after = cmd._before_bytes, cmd._after_bytes
+        if not (_holds_ram(before) or _holds_ram(after)):
+            return
+        # what the budget decision sees is what survives count eviction (5vi review F2: spilling a command whose
+        # older neighbours the count trim drops anyway is a needless full-document write)
+        total = self._unique_byte_total(skip=max(0, len(self._undo_stack) - self.MAX_UNDO_STACK_SIZE))
+        if total <= self.MAX_UNDO_STACK_BYTES:
+            return
+        try:
+            if _holds_ram(before):
+                before = spill(before)
+            if _holds_ram(after):
+                after = spill(after)
+        except Exception as exc:
+            if doc_bytes.is_out_of_memory(exc):
+                raise
+            if not (doc_bytes.is_storage_failure(exc) or isinstance(exc, doc_bytes.PrivateSourceReadError)):
+                raise
+            logger.warning(
+                "CommandManager: the vector delete's boundaries stay in RAM (the spill could not be written: %s)", exc,
+            )
+            return
+        target = copy.copy(cmd) if clone else cmd
+        target._before_bytes = before
+        target._after_bytes = after
+        if target is not cmd:
+            self._undo_stack[-1] = target
+            if self._saved_marker is cmd:
+                self._saved_marker = target
+        logger.info(
+            "CommandManager: history RAM %s bytes over the budget %s; the newest vector delete's boundaries went to FILE",
+            total, self.MAX_UNDO_STACK_BYTES,
+        )
+        self._dedup_top_snapshot_pair()
+
     def _trim_undo_stack_if_needed(self) -> None:
         """Evict oldest undo entries when count or byte budget is exceeded."""
         overflow = len(self._undo_stack) - self.MAX_UNDO_STACK_SIZE
@@ -2221,7 +2301,8 @@ class CommandManager:
                 self.MAX_UNDO_STACK_BYTES,
             )
 
-    def _unique_byte_total(self) -> int:
+    def _unique_byte_total(self, skip: int = 0) -> int:
+        """RAM bytes of the stack; ``skip`` leaves out that many oldest commands (the ones count eviction drops)."""
         # Dedup by CONTENT, not id(): adjacent boundary pairs are aliased to one
         # object by _dedup_top_snapshot_pair, but byte-identical snapshots that are
         # *non-adjacent* (e.g. a fresh capture matching an earlier doc state) remain
@@ -2233,7 +2314,7 @@ class CommandManager:
         # revision is bytes, so the content-keyed set stays as it was.
         seen: set[StoredRevision | bytes] = set()
         total = 0
-        for cmd in self._undo_stack:
+        for cmd in self._undo_stack[skip:]:
             for chunk in cmd._snapshot_chunks():
                 if chunk not in seen:
                     seen.add(chunk)
