@@ -63,6 +63,23 @@ _NATIVE_OOM = re.compile(r"\b(?:malloc|calloc|realloc) \([^)]*bytes\) failed|\bo
 
 
 def is_out_of_memory(exc: BaseException) -> bool:
+    """:func:`_is_out_of_memory_one` on ``exc`` or anything it was raised from or while handling.
+
+    ``fitz.open`` re-raises a native allocation failure as ``FileDataError('Failed to open stream')`` and the real
+    ``FzErrorSystem`` sits only on ``__context__`` (6b acceptance D-A, D59, reproduced under a real memory cap); a
+    top-level check read it as unreadable data and skipped the restart on FILE.  Bounded walk, cycle-safe.
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(seen) < 8:
+        if _is_out_of_memory_one(cur):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _is_out_of_memory_one(exc: BaseException) -> bool:
     """True for a Python ``MemoryError`` AND for MuPDF's own allocation failure.
 
     Probe P-1 (B7 drafts 6b, 12-09, PyMuPDF 1.27.1, Windows job-object memory cap): a native allocation failure in

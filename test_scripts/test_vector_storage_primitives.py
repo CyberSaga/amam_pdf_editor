@@ -263,3 +263,26 @@ def test_only_the_memory_and_disk_delete_refusals_keep_the_selection() -> None:
     from model.vector_paths.commit import KEEPS_SELECTION
 
     assert KEEPS_SELECTION == frozenset({ObjectOpRefusal.VECTOR_MEMORY, ObjectOpRefusal.VECTOR_DISK_FULL})
+
+
+def _wrapped_open_failure(cause: BaseException) -> BaseException:
+    """What ``fitz.open`` raises on a native allocation failure: ``FileDataError`` with the real cause on __context__."""
+    try:
+        try:
+            raise cause
+        except Exception:
+            raise fitz.FileDataError("Failed to open stream")
+    except fitz.FileDataError as wrapped:
+        return wrapped
+
+
+def test_an_allocation_failure_wrapped_by_the_open_is_still_an_allocation_failure() -> None:
+    """6b acceptance D-A (D59): ``fitz.open`` re-raises a native calloc failure as ``FileDataError`` and the real cause
+    sits only on ``__context__``; the classifier must see it, or a stored step reads as 'unreadable' and skips the restart."""
+    from model.doc_bytes import is_out_of_memory, is_storage_failure
+
+    oom = _wrapped_open_failure(fitz.mupdf.FzErrorSystem("code=2: calloc (334093 x 40 bytes) failed"))
+    assert is_out_of_memory(oom) and not is_storage_failure(oom)
+    plain = _wrapped_open_failure(fitz.mupdf.FzErrorFormat("syntax error: unexpected token"))
+    assert not is_out_of_memory(plain)
+    assert not is_out_of_memory(fitz.FileDataError("Failed to open stream"))  # no cause: a real bad file
