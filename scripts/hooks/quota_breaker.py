@@ -82,12 +82,21 @@ def decide(state: dict | None, now: float, th: dict) -> str | None:
         pct = window.get("used_percentage")
         if isinstance(pct, (int, float)) and pct >= th[label]:
             age = (now - ts) / 60
+            if isinstance(resets_at, (int, float)) and resets_at > now:
+                delay_s = max(60, int(resets_at - now) + 90)
+                resume_at = time.strftime("%H:%M", time.localtime(resets_at + 90))
+                wakeup_hint = (
+                    f"Before ending your turn, schedule a one-shot wakeup past the reset "
+                    f"(ScheduleWakeup with delaySeconds={delay_s}, or CronCreate after {resume_at}) "
+                    "so gated work resumes automatically, or shrink to non-Agent foreground work that fits; "
+                )
+            else:
+                wakeup_hint = "Wait for the reset or shrink the work to what fits, or "
             return (
                 f"QUOTA BREAKER ({HOOK}): the {label} window is at {pct:.0f}% (limit {th[label]:.0f}%"
                 f"{_resets(window)}; statusline data {age:.0f} min old). A fan-out now ends in 429s, "
-                "and switching model afterwards invalidates the workflow cache. Wait for the reset, "
-                "shrink the work to what fits, or tell the owner; raise CLAUDE_QUOTA_BREAKER_"
-                f"{env_name} only with their say-so."
+                f"and switching model afterwards invalidates the workflow cache. {wakeup_hint}"
+                f"tell the owner; raise CLAUDE_QUOTA_BREAKER_{env_name} only with their say-so."
             )
     return None
 

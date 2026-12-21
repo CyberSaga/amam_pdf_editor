@@ -272,6 +272,16 @@ def test_guard_allows_readonly_git_stash(command: str) -> None:
         "暫停",
         "可以停了",
         "不要再跑下一輪",
+        # 2026-12-08: missed before 12-19 (the stop closes a clause, not the message start).
+        "延後 OCR 的套用。\nCLIPPED 放寬。\n進入 B7 前先 commit 並停下。",
+        "這輪做完就停下來。",
+        "停！為什麼又開了新一輪？",
+        "<!-- attach -->\n> 我先把第 3 步做完。\n\n先停",
+        # a request phrased as a question, or an angry "why" after the stop, is still a stop
+        "Stop when this round finishes, ok?",
+        "這輪做完就停，好嗎？",
+        "停下來，為什麼又開了新的一輪",
+        "但我 agy 額度用完了\n就只能停在這裡吧",
     ],
 )
 def test_latch_recognises_stop_phrases(text: str) -> None:
@@ -293,10 +303,42 @@ def test_latch_recognises_stop_phrases(text: str) -> None:
         "<!-- attach -->\n> The refuter had already started and I can’t stop it from here, so I’ll ignore it",
         "<pasted_content id=\"a1\">\n# Handoff\nStop means stop: gate, report, idle.\n</pasted_content>\nhere is the handoff, continue from step 3",
         "> stop when this round finishes\nwhat did you take this to mean?",
+        # 2026-12-19: a complaint that the work stopped armed the latch and blocked /explainer.
+        "不懂你為什麼不做完，要停在第 0 步",
+        "為什麼在凌晨 1 點多就停下來了？",
+        "你不該停",
+        "不可以停，繼續做完",
+        "不要停，繼續做",
+        "停在第 0 步了",
+        "why did you stop here?",
+        "don't stop now, finish step 5",
+        "你怎麼就停下。",
+        "為什麼停在這裡？",
+        "到晨報之前都不要先停下來",
+        "別在中途停下來",
+        (
+            "<!-- attach -->\n> 那句不是停止指令，不如說還反過來⋯⋯要怎麼思考才能把它當成停止指令\n>\n"
+            "> - 沒有改走別的方式： 鎖定生效後，我只是回報被擋，沒有想辦法讓它解除。\n\n"
+            "請你改善 harness，例如說對 hook 的判讀方式，總之我不要再被卡住第二次。也許之前確實有過不該開工時你就擅自開工，"
+            "被我指摘後你設了這個 hook，但你不該在我叫你做事的時候自己解讀成停下來，這只會讓我想要解除訂閱"
+        ),
     ],
 )
 def test_latch_ignores_non_stop_text(text: str) -> None:
     assert not latch.is_stop_phrase(text), text
+
+
+def test_latch_reads_the_owner_words_after_an_attached_quote() -> None:
+    quoted = "<!-- attach -->\n> 我只是照做，一路到被擋下才說。\n\n"
+    assert latch.instruction_text(quoted + "請你改善 harness").endswith("請你改善 harness")
+    assert not latch.is_stop_phrase(quoted + "請你改善 harness，我不要再被卡住第二次")
+
+
+def test_repl_eval_events_are_not_owner_messages() -> None:
+    t0 = 1_800_000_000.0
+    records = [_user(t0, "stop"), _queued(t0 + 5, '<event kind="repl-eval" eval="7"> <result>x</result>')]
+    assert kit.owner_messages(records) == [(t0, "stop")]
+    assert latch.armed_by(records) == "stop"
 
 
 def test_latch_arms_on_the_last_owner_message_and_lifts_on_the_next(tmp_path: Path) -> None:
@@ -321,6 +363,30 @@ def test_latch_ignores_scheduled_prompt_replays_and_slash_lines() -> None:
     assert latch.armed_by(records) == "stop"
 
 
+def _skill(ts: float, name: str, args: str = "") -> dict:
+    text = f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>"
+    if args:
+        text += f"\n<command-args>{args}</command-args>"
+    return _user(ts, text)
+
+
+def test_a_skill_command_the_owner_types_lifts_the_latch() -> None:
+    t0 = 1_800_000_000.0
+    records = [_user(t0, "stop"), _skill(t0 + 60, "explainer")]
+    assert latch.armed_by(records) is None
+
+
+def test_a_skill_command_before_the_stop_or_replayed_by_a_schedule_does_not_lift() -> None:
+    t0 = 1_800_000_000.0
+    assert latch.armed_by([_skill(t0, "explainer"), _user(t0 + 60, "stop")]) == "stop"
+    records = [
+        _assistant(t0, "claude-opus-5-5", 50_000, tool={"name": "ScheduleWakeup", "input": {"delaySeconds": 600, "prompt": "/loop check the gate"}}),
+        _user(t0 + 60, "stop"),
+        _skill(t0 + 600, "loop", "check the gate"),
+    ]
+    assert latch.armed_by(records) == "stop"
+
+
 def test_latch_end_to_end_denies_agent_but_allows_a_stopping_wakeup(tmp_path: Path) -> None:
     t0 = time.time() - 100
     transcript = _write_transcript(tmp_path / "t.jsonl", [_user(t0, "Stop when this round finishes")])
@@ -332,7 +398,14 @@ def test_latch_end_to_end_denies_agent_but_allows_a_stopping_wakeup(tmp_path: Pa
     sub = _run_hook("stop_latch.py", {**base, "agent_id": "a1", "tool_name": "Agent", "tool_input": {}}, "--event", "tool")
     assert sub.stdout.strip() == b""
     armed = _run_hook("stop_latch.py", {**base, "prompt": "stop"}, "--event", "prompt")
-    assert "STOP LATCH" in json.loads(armed.stdout)["hookSpecificOutput"]["additionalContext"]
+    answer = json.loads(armed.stdout)
+    assert "STOP LATCH" in answer["hookSpecificOutput"]["additionalContext"]
+    assert "misread" in answer["hookSpecificOutput"]["additionalContext"]
+    # the owner sees the arming and the words that armed it at once
+    assert "「stop」" in answer["systemMessage"]
+    assert "misread" in json.loads(denied.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+    complaint = _run_hook("stop_latch.py", {**base, "prompt": "不懂你為什麼不做完，要停在第 0 步"}, "--event", "prompt")
+    assert complaint.stdout.strip() == b""
 
 
 # --------------------------------------------------------------------------- cold_cache_gate
@@ -399,6 +472,35 @@ def test_cold_gate_end_to_end_blocks_with_decision_json(tmp_path: Path) -> None:
     result = subprocess.run([sys.executable, str(HOOKS / "cold_cache_gate.py")], input=json.dumps(payload).encode(), capture_output=True, timeout=60, env=env)
     out = json.loads(result.stdout)
     assert out["decision"] == "block" and "/compact" in out["reason"]
+
+
+def test_cold_gate_warns_on_low_juice_even_when_cold_block_is_off(tmp_path: Path) -> None:
+    def _req(model: str, effort: str, query_source: str = "repl_main_thread") -> dict:
+        return {
+            "type": "api-request",
+            "querySource": query_source,
+            "params": {"model": model, "output_config": {"effort": effort}},
+        }
+
+    env_off = {"CLAUDE_COLD_GATE_MODE": "off"}
+    assert "claude-sonnet-5-5" in (cold.low_juice_warning("continue", {}, [_req("claude-sonnet-5-5", "medium")], env_off) or "")
+    assert "effort=medium" in (cold.low_juice_warning("continue", {}, [_req("claude-opus-5-5", "medium")], env_off) or "")
+    assert cold.low_juice_warning("continue", {}, [_req("claude-opus-5-5", "high")], env_off) is None
+    assert cold.low_juice_warning("continue", {}, [_req("claude-sonnet-5-5", "medium")], {**env_off, "CLAUDE_LOW_JUICE_WARN": "off"}) is None
+    assert cold.low_juice_warning("/compact", {}, [_req("claude-sonnet-5-5", "medium")], env_off) is None
+
+    transcript = _write_transcript(tmp_path / "juice.jsonl", [_req("claude-sonnet-5-5", "medium", "repl_main_thread:outputStyle:Proactive")])
+    payload = {"session_id": "s", "transcript_path": str(transcript), "cwd": str(REPO_ROOT), "prompt": "continue"}
+    result = subprocess.run(
+        [sys.executable, str(HOOKS / "cold_cache_gate.py")],
+        input=json.dumps(payload).encode("utf-8"),
+        capture_output=True,
+        timeout=60,
+        env={**os.environ, **env_off},
+    )
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert "claude-sonnet-5-5" in out["systemMessage"] and "effort=medium" in out["systemMessage"]
 
 
 # --------------------------------------------------------------------------- pre_paste_gate
@@ -478,6 +580,7 @@ def test_quota_breaker_denies_above_thresholds_and_fails_open_when_stale() -> No
     fresh = {"ts": now - 60, "rate_limits": {"five_hour": {"used_percentage": 93, "resets_at": now + 3600}, "seven_day": {"used_percentage": 40}}}
     reason = quota.decide(fresh, now, {"5h": 90, "7d": 95, "spend": 95, "stale_minutes": 30})
     assert reason is not None and "5h" in reason and "93" in reason
+    assert "ScheduleWakeup" in reason and "delaySeconds=" in reason
     calm = {"ts": now - 60, "rate_limits": {"five_hour": {"used_percentage": 50}, "seven_day": {"used_percentage": 96}}}
     assert "7d" in (quota.decide(calm, now, {"5h": 90, "7d": 95, "spend": 95, "stale_minutes": 30}) or "")
     stale = {"ts": now - 3600, "rate_limits": {"five_hour": {"used_percentage": 99}}}
@@ -633,3 +736,13 @@ def test_model_route_guard_subprocess_contract(route_project: Path) -> None:
     assert bad.returncode == 1 and bad.stdout.strip() == b""
     no_input = _run_hook("model_route_guard.py", {"tool_name": "Agent", "tool_input": "x"})
     assert no_input.returncode == 1 and no_input.stdout.strip() == b""
+
+
+def test_model_route_guard_allows_user_level_pinned_agent(route_project: Path, tmp_path: Path) -> None:
+    user_agents = tmp_path / "user_agents"
+    user_agents.mkdir()
+    (user_agents / "explainer-page.md").write_text("---\nname: explainer-page\nmodel: sonnet\n---\nbody\n", encoding="utf-8")
+    (user_agents / "user-inherit.md").write_text("---\nname: user-inherit\nmodel: inherit\n---\nbody\n", encoding="utf-8")
+    assert route.decide("Agent", {"subagent_type": "explainer-page"}, route_project, user_agents_dir=user_agents) is None
+    assert route.decide("Agent", {"subagent_type": "user-inherit"}, route_project, user_agents_dir=user_agents) is not None
+    assert route.decide("Agent", {"subagent_type": "Explainer-page"}, route_project, user_agents_dir=user_agents) is not None
