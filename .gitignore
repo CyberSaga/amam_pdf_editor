@@ -24,6 +24,7 @@ output/
 .cursor/
 .agents/*
 !.agents/skills/
+!.agents/hooks.json
 .worktrees/
 # scripts/run_suite.py output (logs, heartbeats, junit, evidence)
 .run_suite/

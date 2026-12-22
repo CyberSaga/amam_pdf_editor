@@ -60,6 +60,7 @@ NOT_CLAUDE_HOOKS = frozenset({
     "_layer_guard.py",  # shared AST layer-boundary helper called by ruff_on_edit & codex_hook
     "_codexkit.py",  # Codex adapter
     "codex_hook.py",  # registered in .codex/hooks.json
+    "agy_hook.py",  # registered in .agents/hooks.json
     "shell_read_guard.py",  # library called by shell_edit_guard.py
     "install_git_hooks.py",  # installer
     "pre_commit_device_guard.py",  # git pre-commit
