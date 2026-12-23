@@ -580,7 +580,13 @@ def test_quota_breaker_denies_above_thresholds_and_fails_open_when_stale() -> No
     fresh = {"ts": now - 60, "rate_limits": {"five_hour": {"used_percentage": 93, "resets_at": now + 3600}, "seven_day": {"used_percentage": 40}}}
     reason = quota.decide(fresh, now, {"5h": 90, "7d": 95, "spend": 95, "stale_minutes": 30})
     assert reason is not None and "5h" in reason and "93" in reason
-    assert "ScheduleWakeup" in reason and "delaySeconds=" in reason
+    assert "CronCreate" in reason and "recurring: false" in reason and "ScheduleWakeup" not in reason
+    # (reset, wakeup) offsets: a 7d reset keeps its date; a wakeup landing on :00 moves one minute later
+    for label, field, reset, wake in (("5h", "five_hour", 3600, 3720), ("7d", "seven_day", 3 * 86400, 3 * 86400 + 120), ("5h", "five_hour", 3480, 3660)):
+        state = {"ts": now - 60, "rate_limits": {field: {"used_percentage": 97, "resets_at": now + reset}}}
+        hint = quota.decide(state, now, {"5h": 90, "7d": 95, "spend": 95, "stale_minutes": 30}) or ""
+        at = time.localtime(now + wake)
+        assert label in hint and f'cron "{at.tm_min} {at.tm_hour} {at.tm_mday} {at.tm_mon} *"' in hint
     calm = {"ts": now - 60, "rate_limits": {"five_hour": {"used_percentage": 50}, "seven_day": {"used_percentage": 96}}}
     assert "7d" in (quota.decide(calm, now, {"5h": 90, "7d": 95, "spend": 95, "stale_minutes": 30}) or "")
     stale = {"ts": now - 3600, "rate_limits": {"five_hour": {"used_percentage": 99}}}

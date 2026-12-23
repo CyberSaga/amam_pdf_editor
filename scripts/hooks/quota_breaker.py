@@ -83,11 +83,14 @@ def decide(state: dict | None, now: float, th: dict) -> str | None:
         if isinstance(pct, (int, float)) and pct >= th[label]:
             age = (now - ts) / 60
             if isinstance(resets_at, (int, float)) and resets_at > now:
-                delay_s = max(60, int(resets_at - now) + 90)
-                resume_at = time.strftime("%H:%M", time.localtime(resets_at + 90))
+                # CronCreate, not ScheduleWakeup: that one clamps to 3600 s and the 7d reset is days away.
+                at = time.localtime(resets_at + 120)
+                if at.tm_min in (0, 30):  # a one-shot job on :00 or :30 can fire up to 90 s early
+                    at = time.localtime(resets_at + 180)
+                cron = f"{at.tm_min} {at.tm_hour} {at.tm_mday} {at.tm_mon} *"
                 wakeup_hint = (
-                    f"Before ending your turn, schedule a one-shot wakeup past the reset "
-                    f"(ScheduleWakeup with delaySeconds={delay_s}, or CronCreate after {resume_at}) "
+                    f'Before ending your turn, schedule the resume with CronCreate (cron "{cron}", '
+                    "recurring: false; it fires only while this session stays open) "
                     "so gated work resumes automatically, or shrink to non-Agent foreground work that fits; "
                 )
             else:

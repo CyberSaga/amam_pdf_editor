@@ -21,12 +21,12 @@ Desktop PDF editor (Python, PySide6, PyMuPDF `fitz`), MVC + ToolManager (`main.p
 - No idle promises: ending a turn with no live background command, subagent, or `ScheduleWakeup`/`CronCreate` freezes execution; never state "接下來我做…" and stop without dispatching that tool call in the same turn.
 - Owner asks go strictly through `scripts/owner_ask.py` (U/R/S only; decide I/P yourself and log in `plans/<feature>-decisions.md`; record answers via `owner_ask.py answer`). While an `OA-*` item awaits reply, keep executing all non-dependent work.
 - Worktree & suite stamp hygiene: before `scripts/run_suite.py` in a worktree, verify `.venv` and `test_files/` are present/linked; never edit or commit tracked files in that worktree while `run_suite.py` is running (invalidates `suite_stamp`).
-- Rate-limit / quota recovery: compare `resets_at` (from the error or `~/.claude/statusline_state/`) against current local time; if already past reset, resume the stopped subagent via `SendMessage` immediately; if before reset, arm `ScheduleWakeup`/`CronCreate` for `resets_at + 2 min` before idling.
+- Rate-limit / quota recovery: compare `resets_at` (from the error or `~/.claude/statusline_state/`) against current local time; if already past reset, resume the stopped subagent via `SendMessage` immediately; if before reset, arm a one-shot `CronCreate` (`recurring: false`, date included) for `resets_at + 2 min` before idling, not `ScheduleWakeup` (it is for `/loop` and clamps to one hour).
 
 ## Delegation & Context
 
 - Consult `advisor` (`opus`) before filing architectural or U/R/S recommendations.
-- Delegate decided-design slices to `implementer` (`opus`, `high`), diffs >3 files to `plan-code-reviewer` (`opus`, `high`), and >5-file sweeps or >200-line logs to `Explore`/`log-reader` (`haiku`).
+- Delegate a piece when it is separable and big enough to repay a sub-agent's start-up reading: a decided-design slice spanning several files to `implementer` (`opus`, `high`), >5-file sweeps or >200-line logs to `Explore`/`log-reader` (`haiku`). Do a few reads, a handful of edits or a small fix round yourself. Diffs >3 files go to `plan-code-reviewer` (`opus`, `high`).
 - Grep first; read files >1,500 lines and `TODOS.md`/`docs/PITFALLS.md`/`docs/ARCHITECTURE.md` via `Read` with `offset`/`limit` (<=300 lines), never plain shell reads or in-place shell edits on tracked files.
 
 ## Compact Instructions

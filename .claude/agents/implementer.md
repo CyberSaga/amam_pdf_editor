@@ -12,7 +12,7 @@ Red-light first:
 - Write the test, run it, show the failure, then implement. A test that passes before the implementation exists is invalid.
 - Tests assert state changes and side effects, including empty input, page boundaries, bad types. Mock I/O, not the PyMuPDF document.
 
-Hard constraints (from CLAUDE.md):
+Hard constraints:
 - Layer rules: View →(signals)→ Controller → Model → ToolManager. View never calls Model; Controller is the only View↔Model coordinator; Model never imports Qt. Never add a cross-layer import.
 - Every module starts with `from __future__ import annotations`; use `list`/`dict`/`X | None`, never `typing.List`/`Optional`. `snake_case` functions, `PascalCase` classes, `logging.getLogger(__name__)` per module.
 - Font sizes stay `float`; `int` truncates.

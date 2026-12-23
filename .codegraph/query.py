@@ -23,7 +23,7 @@ DB_PATH = ROOT / ".codegraph" / "graph.db"
 
 def _connect() -> sqlite3.Connection:
     if not DB_PATH.exists():
-        print(json.dumps({"error": "graph.db not found — run: python .codegraph/indexer.py"}))
+        print(json.dumps({"error": "graph.db not found in this checkout (untracked, so a git worktree starts without it). Use Grep/Glob instead; do not build it from an agent run."}))
         sys.exit(1)
     con = sqlite3.connect(str(DB_PATH))
     con.row_factory = sqlite3.Row
