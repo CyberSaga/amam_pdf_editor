@@ -10,6 +10,7 @@ The owner answered OA-20261223-01, -02 and -03 with A on 12-23: the acceptance c
 ## Suite on the FINAL tree
 - A report cannot name the stamp of the commit it is part of. The final commit, `git rev-parse HEAD^{tree}`, the suite result and the output of `scripts/suite_stamp.py check HEAD` are in `tmp/b7-opus-progress.md` (not tracked); `scripts/suite_stamp.py check HEAD` in this checkout repeats the answer.
 - Before the default changed, on the uncommitted tree: Windows, `scripts/run_suite.py --full`, 12-23: 19,117 passed, 0 failed, 19 skipped, 0 hung. That run gave no stamp and does not count as the final one.
+- First full run on the clean default-on commit 1d6772e9: 19,126 passed, 3 failed, 19 skipped, stamp FAILED. The three tests pinned "each object read once at open"; with vector editing on, the open reads each page object once more by design (D66). They now pin the exact reads with the flag on and off; no product code changed.
 - `test_vector_refusal_controller.py` (object-stream cells in process render mode) passed in both earlier full runs with 2 Qt workers, 14.8 s and 15.0 s.
 - `ruff check .` clean; `mypy model/ utils/` clean, 108 files.
 
