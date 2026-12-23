@@ -3,6 +3,7 @@
 <!-- Paths are repo-relative on purpose (device-guard). -->
 
 ## Current state / next step (at most 40 lines)
+- **12-23: step 7 DONE, the lane's plan is complete.** Contract approved and default ON (OA-20261223-01, -02, -03 = A; D62-D66); report plans/b7-drafts-handoff-report.md. Lines below that say the flag is OFF are history. Next: the owner's push and merge.
 - Owner 12-01: A (B7 class-design steps 3-6 before the flag, no rush). Design by Carbon (agy, gemini-4-carbon-high; Astra unavailable), critique and landing by Claude. Lane `lane/b7-drafts` from 843fab33 (vector-delete-ui + guard-fp). Flag PDF_EDITOR_VECTOR_EDIT stays OFF until the last commit.
 - Source design: plans/b7-class-design-xhigh.md sections 2-5 (owner, private drafts, published reads, model selection, verified history). Halted predecessor: lane/b7-step3 (bcd0a91f, 4c390da7), halted 11-29 by the recurrence rule.
 - Decisions: plans/b7-drafts-decisions.md (D15-D33).

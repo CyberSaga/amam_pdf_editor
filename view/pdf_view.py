@@ -643,7 +643,7 @@ class PDFView(QMainWindow):
     sig_delete_object = Signal(object)  # DeleteObjectRequest
     sig_rotate_object = Signal(object)  # RotateObjectRequest
     sig_resize_object = Signal(object)  # ResizeObjectRequest
-    # internal vector delete (card B7): page_num, x, y (visual page coordinates), tolerance, combine ("replace" | "toggle"),
+    # vector delete (card B7): page_num, x, y (visual page coordinates), tolerance, combine ("replace" | "toggle"),
     # and the token DRAWN in the current scene when the click was made (0 = none; B7 drafts 5, D32)
     sig_vector_select = Signal(int, float, float, float, str, int)
     sig_vector_delete = Signal(int)  # the token of the selection that was displayed when the intent was made
@@ -1734,7 +1734,7 @@ class PDFView(QMainWindow):
         tb_common.addAction(self._action_browse)
         self._action_objects = self._make_mode_action("操作物件", "objects")
         tb_common.addAction(self._action_objects)
-        if vector_edit_enabled():  # internal until every write entry takes a lease (TODOS)
+        if vector_edit_enabled():  # on by default; PDF_EDITOR_VECTOR_EDIT=0 turns it off
             self._action_vector = self._make_mode_action("編輯向量物件", "vector")
             tb_common.addAction(self._action_vector)
         self._action_undo = tb_common.addAction("復原", self.sig_undo.emit)

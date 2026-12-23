@@ -37,6 +37,15 @@ Objects mode enables direct manipulation of non-text objects such as rectangles 
 - Overlap: objects are allowed to overlap; moving/resizing does not auto-reflow or push other objects aside.
 - Rotate/delete: rotate and delete are explicit actions through shortcut/context menu controls.
 
+## 2.2 Vector Mode (編輯向量物件)
+
+Vector mode deletes single drawn paths (lines, shapes) from the page content, for example in CAD drawings. It is on by default; set the environment variable `PDF_EDITOR_VECTOR_EDIT=0` (or `off`, `false`, `no`) before starting the program to turn it off.
+- Selection: click a line to select it; `Shift+Click` adds a line to the selection or takes it out again. There is no box selection yet.
+- Delete: `Delete` key or the context menu. Everything else on the page stays as it is. Undo and Redo are checked on a private copy before they are applied.
+- Encrypted files are refused with a message and are never written to disk unencrypted.
+- Very large files take long (about 44 s for one delete on a 1,310-page file with 334,000 objects). The window keeps repainting; keys and clicks made meanwhile queue and take effect afterwards.
+- A line hidden by a soft mask or a special blend mode, covered by an image, form or text, or white on white paper can still be selected.
+
 ## 3. Text Target Granularity
 
 Text targeting supports `run` and `paragraph` granularity. The UI control `文字選取粒度` defaults to `paragraph`, and startup sync aligns model state to that UI default. For compatibility and overlap safety, when an explicit `target_span_id` is present and mode is not explicitly provided, execution resolves to `run` precision. Key functions include `_on_text_target_mode_changed(...)`, `set_text_target_mode(...)`, `get_text_info_at_point(...)`, and `edit_text(...)` mode resolution.

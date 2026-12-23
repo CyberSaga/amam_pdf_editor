@@ -1,4 +1,4 @@
-"""View side of the internal vector delete (card B7): the click, the Del key and the right-click entry in the
+"""View side of the vector delete (card B7): the click, the Del key and the right-click entry in the
 "vector" mode, and the highlight of what the controller reports as selected.
 
 The view never calls the model.  It emits primitive-typed signals; the controller answers with

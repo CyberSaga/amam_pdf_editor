@@ -1,6 +1,6 @@
 """Card B7, last step: the View/Controller wiring of the internal vector delete (Del key and the right-click
-entry).  A real window (main.run).  The feature stays behind PDF_EDITOR_VECTOR_EDIT until the activation list is
-done (WatermarkTool.on_session_open and the pdf_object_ops free functions still take no lease).  Red first."""
+entry).  A real window (main.run).  On by default since OA-20261223-02 = A; PDF_EDITOR_VECTOR_EDIT=0 turns it off.
+Red first."""
 
 from __future__ import annotations
 
@@ -54,12 +54,13 @@ def _wait(qapp, predicate, ms: int = 6000) -> bool:
     return predicate()
 
 
-def _start(qapp, monkeypatch, tmp_path, enabled: bool = True):
+def _start(qapp, monkeypatch, tmp_path, env: str | None = None):
+    """``env``: the value of PDF_EDITOR_VECTOR_EDIT; None = not set, which is what a user has (on since 12-23)."""
     monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "thread")
-    if enabled:
-        monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
-    else:
+    if env is None:
         monkeypatch.delenv("PDF_EDITOR_VECTOR_EDIT", raising=False)
+    else:
+        monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", env)
     startup = main.run(argv=[_make_pdf(tmp_path / "a.pdf")], start_event_loop=False)
     controller, view, model = startup["controller"], startup["view"], startup["model"]
     view.show()
@@ -101,8 +102,29 @@ def _close(view, model, qapp) -> None:
     destroy_closed_view(view)  # close() only hides it (12-09 suite audit)
 
 
+@pytest.mark.parametrize("value, on", [
+    (None, True), ("", True), ("1", True), ("true", True), ("on", True),
+    ("0", False), ("off", False), ("OFF", False), (" 0 ", False), ("false", False), ("No", False),
+])
+def test_vector_editing_is_on_unless_the_variable_says_off(value, on):
+    """OA-20261223-02 = A: on by default, the environment variable still turns it off."""
+    from utils.feature_flags import VECTOR_EDIT_ENV, vector_edit_enabled
+
+    assert vector_edit_enabled({} if value is None else {VECTOR_EDIT_ENV: value}) is on
+
+
+def test_the_vector_mode_is_offered_by_default(qapp, monkeypatch, tmp_path):
+    _controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        assert view._mode_actions["vector"].text() == "編輯向量物件"
+        view._mode_actions["vector"].trigger()
+        assert view.current_mode == "vector"
+    finally:
+        _close(view, model, qapp)
+
+
 def test_the_vector_mode_does_not_exist_while_the_flag_is_off(qapp, monkeypatch, tmp_path):
-    controller, view, model = _start(qapp, monkeypatch, tmp_path, enabled=False)
+    controller, view, model = _start(qapp, monkeypatch, tmp_path, env="0")
     try:
         view.set_mode("vector")
         assert view.current_mode == "browse"
@@ -316,6 +338,37 @@ def test_a_click_that_picks_nothing_for_a_reason_keeps_the_selection_and_says_wh
         assert event.isAccepted()
         assert _wait(qapp, lambda: b"150 160 40 40 re f" not in _stream(model))
         assert b"20 370 m 120 370 l S" in _stream(model) and model.command_manager.undo_count == 1
+    finally:
+        _close(view, model, qapp)
+
+
+def test_every_pump_of_a_delete_keeps_user_input_out(qapp, monkeypatch, tmp_path):
+    """The contract: keys and clicks made while a delete works queue until it is done (verification review, mutant 1).  Every
+    ``processEvents`` made between the key press and the publication carries ``ExcludeUserInputEvents``."""
+    from PySide6.QtCore import QEventLoop
+
+    from controller import pdf_controller as controller_module
+    from model.vector_paths import commit_state as cs
+
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        monkeypatch.setattr(cs, "PACE_MS", 0.0)
+        flags: list = []
+
+        class Recorder(controller_module.QApplication):
+            @staticmethod
+            def processEvents(*args):  # noqa: N802 - Qt's name
+                if model.write_gate.drafting:
+                    flags.append(args[0] if args else QEventLoop.ProcessEventsFlag.AllEvents)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller_module, "QApplication", Recorder)
+            controller._on_vector_delete(_selected_token(view))
+        assert model.command_manager.undo_count == 1 and flags
+        assert all(flag & QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents for flag in flags)
     finally:
         _close(view, model, qapp)
 
