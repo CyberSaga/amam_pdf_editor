@@ -12,8 +12,11 @@ from model.edit_commands import AddTextboxCommand
 from model.pdf_model import PDFModel
 from scripts import pytest_write_guard as guard
 
-# The allowlist may only shrink: lower this number when a site is routed, never raise it.
-KNOWN_UNGATED_SITES_CEILING = 18
+# The allowlist may only shrink: lower these numbers when a path is routed, never raise them.  Keyed on (site, entry)
+# since B7 step 7 (F4): the 18 sites of before plus the two the guard could not see until it knew ``xref_set_key_exact``
+# (F3: ``_translate_annot``, ``_remove_native_image_invocation``), one key per recorded way in.
+KNOWN_UNGATED_SITES_CEILING = 20
+KNOWN_UNGATED_PATHS_CEILING = 42
 
 
 @pytest.fixture
@@ -31,11 +34,13 @@ def model(tmp_path: Path):
 
 
 def test_the_allowlist_only_shrinks() -> None:
-    assert len(guard._KNOWN_UNGATED_SITES) <= KNOWN_UNGATED_SITES_CEILING
-    for site in guard._KNOWN_UNGATED_SITES:
-        path, _, function = site.partition(":")
-        assert (guard.ROOT / path).is_file(), f"{site}: the file is gone, drop the entry"
-        assert function.split(".")[-1] in (guard.ROOT / path).read_text(encoding="utf-8-sig"), f"{site}: renamed?"
+    assert len({site for site, _entry in guard._KNOWN_UNGATED_SITES}) <= KNOWN_UNGATED_SITES_CEILING
+    assert len(guard._KNOWN_UNGATED_SITES) <= KNOWN_UNGATED_PATHS_CEILING
+    for name in {part for key in guard._KNOWN_UNGATED_SITES for part in key}:
+        path, _, function = name.partition(":")
+        assert (guard.ROOT / path).is_file(), f"{name}: the file is gone, drop the entry"
+        last = function.replace(".<locals>", "").replace(".<lambda>", "").split(".")[-1]
+        assert last in (guard.ROOT / path).read_text(encoding="utf-8-sig"), f"{name}: renamed?"
 
 
 def test_production_site_only_names_production_files() -> None:
@@ -112,3 +117,104 @@ def test_a_read_that_writes_the_live_handle_is_a_finding_and_flips_is_dirty(tmp_
 
 def test_every_allowlisted_site_has_a_reason_that_names_how_it_is_reached() -> None:
     assert all(len(reason) > 30 for reason in guard._KNOWN_UNGATED_SITES.values())
+
+
+# ---- F3 / F4 (plans/doc-mutation-gate-proposal.md 9.2) and the vector-transaction rule (B7 step 7, D57) ------------
+def _production(source: str, name: str, module: str = "model/write_guard_probe.py"):
+    """``name`` compiled from ``source`` as if it stood in ``module`` of this repository (a fake production frame)."""
+    namespace: dict = {}
+    exec(compile(source, str(guard.ROOT / module), "exec"), namespace)  # noqa: S102 - test-only source above
+    return namespace[name]
+
+
+_EXACT = (
+    "from utils.pdf_object_source import exact_set_key, xref_set_key_exact\n"
+    "def write(doc):\n    xref_set_key_exact(doc, doc.pdf_catalog(), 'B7Probe', '(x)')\n"
+    "def routed(doc):\n    with exact_set_key(doc):\n        doc.xref_set_key(doc.pdf_catalog(), 'B7Probe', '(x)')\n"
+)
+
+
+@pytest.mark.parametrize("name", ["write", "routed"])
+def test_an_exact_key_write_is_a_finding_at_its_caller(model: PDFModel, name: str) -> None:
+    """F3: ``pdf_dict_puts`` bypasses ``Document.xref_set_key``; the import-by-name and the instance patch both count."""
+    _production(_EXACT, name)(model.doc)
+    assert {(m, s) for m, s, _t, _e in guard.take_findings()} == {
+        ("xref_set_key_exact", f"model/write_guard_probe.py:{name}")
+    }
+
+
+def test_an_exact_key_write_under_a_gated_entry_or_on_a_private_copy_is_not_a_finding(model: PDFModel) -> None:
+    write = _production(_EXACT, "write")
+    with model.write_gate.begin("text"):
+        write(model.doc)
+    with fitz.open() as private:
+        private.new_page()
+        write(private)
+    assert guard.take_findings() == []
+
+
+@pytest.mark.parametrize(
+    ("options", "finds"), [("", True), (", annots=False, links=False, widgets=False", False), (", annots=False", True)]
+)
+def test_a_full_graft_from_the_live_handle_is_a_finding(model: PDFModel, options: str, finds: bool) -> None:
+    """F3: ``insert_pdf`` strips widget /P of its SOURCE and dirties it, except for a content-only graft (P3, D15)."""
+    graft = _production(
+        f"def graft(target, live):\n    target.insert_pdf(live{options})\n", "graft"
+    )
+    with fitz.open() as target:
+        graft(target, model.doc)
+    found = {(m, s) for m, s, _t, _e in guard.take_findings()}
+    assert found == ({("Document.insert_pdf(source)", "model/write_guard_probe.py:graft")} if finds else set())
+
+
+def test_a_write_to_the_published_handle_inside_an_unpublished_vector_transaction_is_a_finding(model: PDFModel) -> None:
+    """D57: a vector transaction writes its private draft only, so until its swap ANY production write to the published
+    handle came from a handler its pump let run.  The held lease used to hide exactly those."""
+    write = _production(
+        "def write(doc):\n    doc.xref_set_key(doc.pdf_catalog(), 'B7Probe', '(x)')\n", "write"
+    )
+    with model.write_transaction("vector_delete") as lease:
+        write(model.doc)
+        assert [(m, s) for m, s, _t, _e in guard.take_findings()] == [
+            (f"Document.xref_set_key {guard.IN_VECTOR_TRANSACTION}", "model/write_guard_probe.py:write")
+        ]
+        lease.published = True
+        write(model.doc)
+        assert guard.take_findings() == []
+        lease.published = False
+
+
+@pytest.mark.parametrize("read", ["get_text()", "get_text('rawdict')", "get_texttrace()", "get_drawings()", "search_for('x')"])
+def test_a_pymupdf_read_that_writes_a_rotated_page_counts_inside_a_vector_transaction(model: PDFModel, read: str) -> None:
+    """D57: PyMuPDF sets a rotated page's /Rotate to 0 and back to read it, below any production call the guard judged."""
+    reader = _production(f"def read(page):\n    page.{read}\n", "read")
+    page = model.doc[0]
+    with model.write_transaction("vector_delete"):
+        reader(page)
+        assert guard.take_findings() == []  # not rotated: nothing written
+        page.set_rotation(90)  # by the test
+        reader(page)
+        found = guard.take_findings()
+        assert found and {s for _m, s, _t, _e in found} == {"model/write_guard_probe.py:read"}
+        assert all(guard.IN_VECTOR_TRANSACTION in m for m, _s, _t, _e in found)
+        page.get_text()  # by the test, through pdf_model's get_text shim
+        assert guard.take_findings() == []
+    reader(page)  # outside a transaction: the known text-fidelity class
+    assert guard.take_findings() == []
+
+
+def test_a_vector_transaction_finding_is_never_excused_by_the_allowlist() -> None:
+    (site, entry) = next(iter(guard._KNOWN_UNGATED_SITES))
+    plain = ("Page.set_rotation", site, "t", entry)
+    pumped = (f"Page.set_rotation {guard.IN_VECTOR_TRANSACTION}", site, "t", entry)
+    assert guard.unknown_findings([plain]) == []
+    assert guard.unknown_findings([pumped]) == [pumped]
+
+
+def test_the_allowlist_is_keyed_by_site_and_entry() -> None:
+    """F4: a new ungated path to an allowlisted site is a finding."""
+    (site, entry) = next(iter(guard._KNOWN_UNGATED_SITES))
+    known = ("Page.set_rotation", site, "t", entry)
+    new_path = ("Page.set_rotation", site, "t", "controller/pdf_controller.py:PDFController.brand_new")
+    assert guard.unknown_findings([known]) == []
+    assert guard.unknown_findings([new_path]) == [new_path]

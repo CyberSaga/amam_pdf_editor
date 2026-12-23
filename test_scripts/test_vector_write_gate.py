@@ -632,8 +632,10 @@ _MUTATORS = frozenset(
     for name in names
     if name not in {"update", "select", "reset", "update_file", "set_open", "set_name", "set_info", "set_language"}
 )
-# Free-function writers from utils/pdf_object_source (called as helper(doc, ...), not doc.method(...)).
-_EXACT_WRITERS = frozenset({"xref_set_key_exact"})
+# Free-function writers from utils/pdf_object_source (called as helper(doc, ...), not doc.method(...)); ``with
+# exact_set_key(doc):`` reroutes the document's own setter for the block, so whoever opens it writes (F3).  The runtime
+# guard watches both at ``_set_object_value``; the SOURCE of a graft is test_live_handle_isolation's static rule (D15).
+_EXACT_WRITERS = frozenset({"xref_set_key_exact", "exact_set_key"})
 
 
 def writer_candidates(source: str, class_name: str) -> dict[str, tuple[set[str], set[str]]]:
@@ -685,6 +687,8 @@ def test_the_derivation_finds_a_writer_that_uses_the_exact_helpers():
     # explained entries silently left the inventory).
     src = "class C:\n    def ocr(self):\n        self._apply()\n    def _apply(self):\n        xref_set_key_exact(self.doc, 3, 'Contents', '[]')\n"
     assert writer_candidates(src, "C")["ocr"][0] == {"xref_set_key_exact"}
+    patched = "class C:\n    def ocr(self):\n        with exact_set_key(self.doc):\n            helper(1)\n"
+    assert writer_candidates(patched, "C")["ocr"][0] == {"exact_set_key"}
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,7 @@
 """Card B7, the class check (plans/b7-integration-design-astra.md section 1): a vector transaction that pumps events
-at T0 / T1 must end exactly as if it had run alone, whatever entry the pump delivers.
+at T0 / T1 (and, since B7 step 7, inside the source match and the outcome check) must end exactly as if it had run
+alone, whatever entry the pump delivers.  The write guard (``scripts/pytest_write_guard.py``) watches every case: a
+production write to the published handle inside the unpublished transaction fails it (D57).
 
 Shared harness, not collected: the cases live in test_vector_reentrancy_<group>.py, one file per GROUPS key, so
 each file runs in its own interpreter under scripts/run_suite.py (one file of all 13 entries took about 40 min).
@@ -64,7 +66,41 @@ ENTRIES = (
     "redo",
     "ocr_worker_bridge",
     "second_window_adopt",
+    "render_batch",
+    "index_batch_rotated",
+    "index_batch_rotated_inherited",
+    "stale_index_drain_rotated",
 )
+# Where the entry is delivered: the end of the T0 / T1 digest pass, or the LAST yield of the source match / of the
+# outcome check against the published handle (B7 step 7, D62: the last pumped moment before the swap).
+PHASES = ("T0", "T1", "MATCH", "CHECK")
+_PHASE_PASS = {"MATCH": "_match_source", "CHECK": "_source_mismatches"}
+_ROTATED = {"index_batch_rotated": "direct", "stale_index_drain_rotated": "direct", "index_batch_rotated_inherited": "inherited"}
+
+
+def _rotate_page_2(path: str, how: str) -> None:
+    """Page 2 of the edited document shows rotated: its own /Rotate, or one inherited from the page tree."""
+    doc = fitz.open(path)
+    page_xref = doc.page_xref(1)
+    if how == "direct":
+        doc.xref_set_key(page_xref, "Rotate", "90")
+    else:
+        parent = int(doc.xref_get_key(page_xref, "Parent")[1].split()[0])
+        for i in range(len(doc)):
+            doc.xref_set_key(doc.page_xref(i), "Rotate", "null" if i == 1 else "0")
+        doc.xref_set_key(parent, "Rotate", "90")
+    data = doc.tobytes()
+    doc.close()
+    Path(path).write_bytes(data)
+
+
+def _in_pass(name: str) -> bool:
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code.co_name == name:
+            return True
+        frame = frame.f_back
+    return False
 
 
 def _fire(entry: str, ctx: SimpleNamespace) -> None:
@@ -104,6 +140,19 @@ def _fire(entry: str, ctx: SimpleNamespace) -> None:
         model.__dict__.get("_page_index_state", {}).clear() if hasattr(model, "_page_index_state") else None
         model.block_manager.mark_page_stale(0)
         c._schedule_index_batch(0, ctx.sid_a, c._load_gen_by_session.get(ctx.sid_a))
+    elif entry.startswith("index_batch_rotated"):  # the build reads a rotated page by writing its /Rotate (D57)
+        model.block_manager.clear()
+        c._schedule_index_batch(0, ctx.sid_a, c._load_gen_by_session.get(ctx.sid_a))
+    elif entry == "stale_index_drain_rotated":
+        model.block_manager.mark_page_stale(1)
+        assert 1 in model.block_manager.list_stale_pages()
+        c._schedule_stale_index_drain()
+    elif entry == "render_batch":  # the visible pages are painted again from the published document
+        c._invalidate_active_render_state()
+        c._page_quality_map(ctx.sid_a, c._color_profile_for_session(ctx.sid_a)).clear()
+        c._render_batch_pending_by_session[ctx.sid_a] = False
+        c._schedule_visible_render(ctx.sid_a, 0)
+        assert c._render_batch_pending_by_session[ctx.sid_a], "the batch must be queued for the pump"
     elif entry == "release_window":  # the destroyed / promotion path reaches main._release_window directly
         view.closed.emit()
     else:  # pragma: no cover
@@ -160,7 +209,12 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
     fire_after, after the transaction as the serial baseline), with FAULT injected at one publish step.  Returns the
     outcome dict and the failures seen at the pump."""
     monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "thread")
+    from model.vector_paths import commit_state
+
+    monkeypatch.setattr(commit_state, "PACE_MS", 0.0)  # every yield point of the transaction runs, not one per 50 ms
     path_a = _make_pdf(tmp_path / "a.pdf", 3)
+    if entry in _ROTATED:
+        _rotate_page_2(path_a, _ROTATED[entry])
     path_b = _make_pdf(tmp_path / "b.pdf", 2)
     path_c = tmp_path / "c.pdf"
     path_c.write_bytes(_tiny_pdf_bytes())
@@ -194,6 +248,9 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             ),
         )
         doc_a = model.doc
+        if entry == "stale_index_drain_rotated":  # only a page that was built once can go stale
+            assert model.ensure_page_index_built(2) and model.block_manager.page_state(1) == "clean"
+        contents_2 = doc_a[1].get_contents()
         failures: list[str] = []
         finals = [0]
         reads: list[str] = []
@@ -244,7 +301,8 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
                 failures.append("the window context was released inside the transaction")
             if not model.write_gate.active:
                 failures.append("the lease was dropped inside the transaction")
-            if model.doc[1].get_text().strip():
+            # (get_text of a rotated page writes its /Rotate: the check must not be the writer it looks for)
+            if model.doc[1].get_contents() != contents_2 or (model.doc[1].rotation == 0 and model.doc[1].get_text().strip()):
                 failures.append("OCR text reached the document inside the transaction")
             cm = model.command_manager
             if (cm.undo_count, cm.redo_count) != (undo0, redo0):
@@ -259,12 +317,20 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             except Exception as exc:  # noqa: BLE001 - commit_delete turns a raise into a refusal; keep the evidence
                 failures.append(f"{type(exc).__name__}: {exc}")
 
+        delivered = [False]
+
         def on_yield(done: int, total: int) -> None:
+            if phase in _PHASE_PASS and done == total - 1 and _in_pass(_PHASE_PASS[phase]):
+                if entry and not fire_after and not delivered[0]:
+                    delivered[0] = True
+                    deliver()
+                return
             if done != total:
                 return
             finals[0] += 1
-            at = 1 if phase == "T0" else 2
+            at = {"T0": 1, "T1": 2}.get(phase)
             if entry and not fire_after and finals[0] == at:
+                delivered[0] = True
                 deliver()
             if fault == "yield" and finals[0] == 2:
                 raise RuntimeError("injected at the T1 yield")
@@ -318,9 +384,15 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
             assert raised is None and result is None
         stream = b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())  # before any later entry runs
         deleted, kept = b"150 160 40 40 re f" not in stream, b"20 370 m 120 370 l S" in stream
+        if entry and not fire_after:
+            assert delivered[0], f"{entry} was never delivered at {phase}"
         if fire_after and entry:
             _fire(entry, ctx)
         out = _outcome(ctx, settle=True)
+        if entry in _ROTATED and fault == "none":  # a build that had to wait for the transaction ran after it
+            state = model.block_manager.page_state(1)
+            if state != "clean":
+                failures.append(f"the rotated page's index was dropped, not deferred: {state}")
         out["deleted"], out["kept"] = deleted, kept
         out["pristine"] = (not deleted) and kept  # the delete is not there: nothing was published (B7 drafts 3)
         return out, failures
@@ -347,6 +419,7 @@ GROUPS = {
     "search": ("jump_to_result", "jump_to_result_sync_fallback"),
     "index": ("index_batch", "index_batch_missing_page"),
     "handoff": ("second_window_adopt",),
+    "batches": ("render_batch", "index_batch_rotated", "index_batch_rotated_inherited", "stale_index_drain_rotated"),
 }
 assert sorted(e for group in GROUPS.values() for e in group) == sorted(ENTRIES)
 

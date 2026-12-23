@@ -14,6 +14,7 @@ from controller.worker_registry import get_registry
 from model.page_raster import rasterize_thumbnail
 from src.render_worker.process_client import DocSource, JobOutcome, RenderJob, count_fallback
 from utils.helpers import qimage_from_samples
+from utils.qt_deferred import call_later
 
 
 @dataclass(frozen=True)
@@ -282,8 +283,8 @@ class ThumbnailCoordinator(QObject):
             return
         if outcome.status in {'cancelled', 'capacity'}:
             self._process_retries.append(page)
-            QTimer.singleShot(100 if outcome.status == 'capacity' else 0,
-                              lambda: self._submit_process_page(request, page, document))
+            call_later(self, 100 if outcome.status == 'capacity' else 0,
+                       lambda: self._submit_process_page(request, page, document))
             return
         if outcome.status == 'image':
             image = outcome.image

@@ -43,6 +43,8 @@ def slots(monkeypatch):
     monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda ms, fn: captured.append(fn)))
     # the view defers through utils.qt_deferred.call_later (a context-free singleShot is banned in view/)
     monkeypatch.setattr("view.pdf_view.call_later", lambda owner, ms, fn: captured.append(fn))
+    # ... and the controller's delayed timers through _later_while_view_lives (B7 step 7)
+    monkeypatch.setattr("controller.pdf_controller.call_later", lambda owner, ms, fn: captured.append(fn))
     return captured
 
 
@@ -142,6 +144,28 @@ def test_a_newer_prewarm_cancels_the_older_chain(qapp, model, monkeypatch, slots
         for fn in stale_slots:
             fn()
         assert built == []
+    finally:
+        dispose_pdf_view(view, controller, model)
+
+
+def test_a_rotated_page_put_off_by_a_vector_transaction_is_not_ready_and_is_asked_again(qapp, model, monkeypatch, slots):
+    """B7 step 7 (lane review N1): the build waits until the vector undo / redo / delete has published (D62), so the
+    page is not reported ready, and its outlines are asked for again once the transaction is over."""
+    model.doc[1].set_rotation(90)
+    model.block_manager.clear()
+    view, controller, stub = _rig(qapp, model, monkeypatch)
+    built = _count_builds(model, monkeypatch)
+    ready: list[int] = []
+    view.on_text_index_ready = ready.append
+    try:
+        with model.write_transaction("vector_undo"):
+            assert controller.request_page_index(2) is False
+            _run_slots(slots, limit=3)
+            assert built == [] and ready == [] and len(slots) == 1, "one retry stays armed, nothing is drawn"
+        _run_slots(slots)
+        assert ready == [2] and slots == []
+        model.doc[1].set_rotation(0)  # the rotated build itself is the known ungated read (the write guard's list)
+        assert controller.request_page_index(2) is True and built == [1]
     finally:
         dispose_pdf_view(view, controller, model)
 

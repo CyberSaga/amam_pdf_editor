@@ -41,6 +41,8 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/pdf_controller.py", "PDFController._refresh_after_command"),
     ("controller/pdf_controller.py", "PDFController._invalidate_thumbnails"),
     ("controller/pdf_controller.py", "PDFController._schedule_index_batch"),
+    # D62: waits for the transaction to end, then asks the view for an outline redraw; writes nothing
+    ("controller/pdf_controller.py", "PDFController._prewarm_after_the_draft"),
     ("controller/pdf_controller.py", "PDFController._schedule_stale_index_drain"),
     ("controller/pdf_controller.py", "PDFController._drain_stale_index_batch"),
     ("controller/thumbnail_coordinator.py", "ThumbnailCoordinator.request"),
@@ -81,7 +83,8 @@ def _deferred_sites() -> set[tuple[str, str]]:
             visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scope  # noqa: N815
 
             def visit_Call(self, node: ast.Call) -> None:
-                if isinstance(node.func, ast.Attribute) and node.func.attr == "singleShot":
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+                if name in ("singleShot", "_later_while_view_lives", "call_later"):
                     found.add((Path(rel).relative_to(REPO_ROOT).as_posix() if Path(rel).is_absolute() else rel, ".".join(self.stack)))
                 self.generic_visit(node)
 
@@ -90,7 +93,24 @@ def _deferred_sites() -> set[tuple[str, str]]:
 
 
 def test_every_deferred_call_site_is_a_known_entry():
-    assert _deferred_sites() == PINNED_DEFERRED_SITES
+    # (``_later_while_view_lives`` itself forwards; its callers are the entries)
+    found = {site for site in _deferred_sites() if site != ("controller/pdf_controller.py", "_later_while_view_lives")}
+    assert found == PINNED_DEFERRED_SITES
+
+
+def test_no_controller_timer_with_a_delay_can_outlive_the_view():
+    """TODOS 12-10 / B7 6b leftover 1: ``QTimer.singleShot(180, lambda: self.view...)`` has no context object, so it fired
+    into a destroyed view.  A delayed timer in the controller goes through ``_later_while_view_lives``, one of a
+    coordinator (a ``QObject``) through ``call_later(self, ...)``.  A bound method is its own context."""
+    bare = [
+        f"{path.name}:{node.lineno}"
+        for path in sorted((REPO_ROOT / "controller").glob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "singleShot"
+        and len(node.args) == 2 and not (isinstance(node.args[0], ast.Constant) and node.args[0].value == 0)
+        and not isinstance(node.args[1], ast.Attribute)
+    ]
+    assert bare == [], f"delayed QTimer.singleShot without a context object: {bare}"
 
 
 def test_every_group_of_the_harness_has_its_own_test_file():

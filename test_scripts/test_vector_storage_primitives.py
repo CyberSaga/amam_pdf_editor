@@ -195,7 +195,8 @@ def test_save_private_on_an_empty_document_is_not_a_storage_failure(tmp_path) ->
         (fitz.mupdf.FzErrorSystem("cannot fclose: Invalid argument"), True),
         (fitz.mupdf.FzErrorSystem("cannot ftell: Invalid argument"), True),
         (fitz.mupdf.FzErrorSystem("cannot fseek: Invalid argument"), True),
-        (fitz.mupdf.FzErrorSystem("cannot seek: Invalid argument"), True),
+        # MuPDF's INPUT side (its output file says "cannot fseek"): the document being read, not our disk (D46 d)
+        (fitz.mupdf.FzErrorSystem("cannot seek: Invalid argument"), False),
         (fitz.mupdf.FzErrorSystem("cannot open file 'C:/x/hist_1.part': Permission denied"), True),
         # not a file operation, or not MuPDF's system error
         (fitz.mupdf.FzErrorSystem("realloc (43046721 bytes) failed"), False),

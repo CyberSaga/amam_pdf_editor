@@ -502,6 +502,29 @@ def test_decrypted_snapshot_serializes_the_live_handle_only_as_a_copy(
         assert not plain.needs_pass and "page one" in plain[0].get_text()
 
 
+def test_a_plain_worker_snapshot_is_one_serialization_with_the_copys_bytes(
+    model: PDFModel, serialize_calls: list[int]
+) -> None:
+    """B7 step 7 (D62): nothing to decrypt or prune, so the live handle is written once, and the bytes hold the objects
+    the isolated copy used to give (dictionary key order aside); an encrypted source still goes through the copy."""
+    from model import doc_bytes  # noqa: PLC0415
+    from model.vector_paths import commit  # noqa: PLC0415
+
+    password = model.password_for_handle(model.doc)
+    with doc_bytes.isolated_copy(model.doc, password) as copy:
+        through_the_copy = doc_bytes.serialize_in_memory(
+            copy, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
+        )
+    serialize_calls.clear()
+    data = model.capture_worker_snapshot_bytes()
+    assert len(serialize_calls) == (2 if doc_bytes.source_is_encrypted(model.doc) else 1)
+    with fitz.open("pdf", data) as got, fitz.open("pdf", through_the_copy) as want:
+        assert got.xref_length() == want.xref_length() and commit.trailer_entries(got) == commit.trailer_entries(want)
+        assert [commit._read(got, x) for x in range(1, got.xref_length())] == [
+            commit._read(want, x) for x in range(1, want.xref_length())
+        ]
+
+
 # --------------------------------------------------------------------------- 1b. render copy cache
 
 
@@ -817,7 +840,8 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
         "PDFModel.serialize_document_bytes",
         "doc_bytes.serialize_doc(doc, garbage=garbage, no_new_id=no_new_id, deflate=deflate, "
         "encryption=encryption, scratch_dir=None if temp_dir is None else temp_dir.name, "
-        "in_memory=in_memory or bool(self.secure_save_required))",
+        "in_memory=in_memory or bool(self.secure_save_required) or "
+        "(self.holds_encrypted_content and (not doc_bytes.source_is_encrypted(doc))))",
     ): "forwarding sink: no_new_id is the caller's; every serialize_document_bytes call site is checked",
     (
         "model/pdf_model.py",

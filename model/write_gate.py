@@ -61,12 +61,12 @@ class DocumentWriteGate:
         # PDFModel method calling its pdf_object_ops free function, open_pdf calling the watermark open hook) is
         # admitted with the enclosing call's lease, so the holder's own nested writes pass and nobody else's do.
         self._admitted: list[Lease | None] = []
-        # Bumped when a gated write starts and when it ends: a cache of what the document reads like (the
-        # render copy, PDFModel.cached_isolated_copy) keys on it, so a write that moves no revision still retires it.
+        # Bumped when a gated write starts and when it ends: how many gated calls ran.  Caches key on write_epoch.
         self.admissions = 0
         # "The document content may have changed": moves on every admission (entry and exit), lease begin and
         # release, CommandManager execute / record / undo / redo, an edit_count write and a handle swap.  It only
-        # ever grows, so a cache keyed on it can never see an old value again (doc-mutation-gate proposal 4.1).
+        # ever grows, so a cache keyed on it (the render copy, PDFModel.cached_isolated_copy) can never see an old
+        # value again, and a write that moves no revision still retires it (doc-mutation-gate proposal 4.1).
         self.write_epoch = 0
 
     def touch(self) -> None:
@@ -85,6 +85,13 @@ class DocumentWriteGate:
     @property
     def kind(self) -> str | None:
         return None if self._lease is None else self._lease.kind
+
+    @property
+    def drafting(self) -> bool:
+        """A vector delete / undo / redo holds the document and has not swapped yet: it compares its private draft with
+        the published handle between pumps, so nothing may write that handle, not even a write that is put back (D62)."""
+        lease = self._lease
+        return lease is not None and lease.kind.startswith("vector") and not lease.published
 
     @property
     def session_id(self) -> Any:

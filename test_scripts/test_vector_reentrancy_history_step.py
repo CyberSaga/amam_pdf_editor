@@ -29,10 +29,12 @@ from model.vector_paths.scan import scan_page  # noqa: E402
 from vector_reentrancy_harness import (  # noqa: E402
     DEFERRED_ENTRIES,
     ENTRIES,
+    _ROTATED,
     _fire,
     _make_pdf,
     _outcome,
     _pump,
+    _rotate_page_2,
     _tiny_pdf_bytes,
 )
 
@@ -49,6 +51,8 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
     monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "thread")
     monkeypatch.setattr(history, "HISTORY_YIELD_MS", 0)
     path_a = _make_pdf(tmp_path / "a.pdf", 3)
+    if entry in _ROTATED:  # B7 step 7 (D57): the index build of a rotated page writes its /Rotate
+        _rotate_page_2(path_a, _ROTATED[entry])
     path_b = _make_pdf(tmp_path / "b.pdf", 2)
     path_c = tmp_path / "c.pdf"
     path_c.write_bytes(_tiny_pdf_bytes())
@@ -84,6 +88,8 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
                 dirty=False, current_page=0, scale=1.0, color_profile="sRGB",
             ),
         )
+        if entry == "stale_index_drain_rotated":  # only a page that was built once can go stale
+            assert model.ensure_page_index_built(2) and model.block_manager.page_state(1) == "clean"
         doc_a = model.doc
         square_before = _square_present(model)
         counts = (cm.undo_count, cm.redo_count)

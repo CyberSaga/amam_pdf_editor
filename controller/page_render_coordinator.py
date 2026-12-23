@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import fitz
-from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Signal, Slot
 from PySide6.QtGui import QImage
 
 from controller.worker_registry import get_registry
@@ -14,6 +14,7 @@ from model.page_raster import rasterize_page
 from src.render_worker.outcomes import RenderTimedOut, RenderTransportLost
 from src.render_worker.process_client import DocSource, RenderJob, count_fallback
 from utils.helpers import qimage_from_samples
+from utils.qt_deferred import call_later
 from utils.qt_workers import retire_worker_with
 
 
@@ -319,7 +320,7 @@ class PageRenderCoordinator(QObject):
                 self._accept_result(identity, outcome.image)
             elif outcome.status == 'capacity':
                 self._capacity_waiting.add(token)
-                QTimer.singleShot(100, lambda: self._retry_capacity(request))
+                call_later(self, 100, lambda: self._retry_capacity(request))
                 return
             elif outcome.status in {'unavailable', 'oversize', 'error'}:
                 count_fallback(self._backend.metrics, outcome)

@@ -106,7 +106,13 @@ def _is_out_of_memory_one(exc: BaseException) -> bool:
 # MuPDF's file-operation failures (fz_write / fz_close_output / fz_tell / fz_seek / remove / open on its native file
 # output; strings in mupdfcpp64.dll 1.27.1).  A failed write removes the partial file, and a failing remove REPLACES
 # the original "cannot fwrite: ..." text (probe P-2, B7 drafts 6b design 2.8), so the remove counts too.
-_NATIVE_FILE_OP = re.compile(r"\bcannot (?:fwrite|fclose|ftell|f?seek|remove file|open file)\b")
+# "cannot seek" / "cannot tell in file" / "read error" are MuPDF's INPUT stream (the lazily read document), not our disk.
+_NATIVE_FILE_OP = re.compile(r"\bcannot (?:fwrite|fclose|ftell|fseek|remove file|open file)\b")
+
+
+def describe_error(exc: BaseException | None) -> str:
+    """``Type: message`` for a log line: ``str(MemoryError())`` is empty (B7 drafts D59)."""
+    return "no cause recorded" if exc is None else f"{type(exc).__name__}: {exc}".removesuffix(": ")
 
 
 def is_storage_failure(exc: BaseException) -> bool:
@@ -123,6 +129,7 @@ def is_storage_failure(exc: BaseException) -> bool:
     if system is None or not isinstance(exc, system):
         return False
     return bool(_NATIVE_FILE_OP.search(str(exc)))
+
 
 # A whole-document ``encryption=KEEP`` snapshot of a live document.  The model owns
 # the real one (``PDFModel.serialize_document_bytes``: its private temp dir, and
@@ -283,12 +290,17 @@ def open_isolated_copy(doc: fitz.Document, password: str | None) -> fitz.Documen
     return open_isolated_copy_with_bytes(doc, password)[0]
 
 
-def open_isolated_copy_with_bytes(doc: fitz.Document, password: str | None) -> tuple[fitz.Document, bytes]:
+def open_isolated_copy_with_bytes(
+    doc: fitz.Document, password: str | None, *, between: Callable[[], None] | None = None,
+) -> tuple[fitz.Document, bytes]:
     """:func:`open_isolated_copy` and the bytes it was opened from (the vector draft keeps them as its
     undo before-image, B7 drafts 3).  The bytes are MuPDF's full ``garbage=0`` write: every stream gets a
     direct ``/Length`` and unknown trailer keys are not written (measured 1.27.1); the caller that needs
-    those restores them on the private copy (``model.vector_paths.commit``)."""
+    those restores them on the private copy (``model.vector_paths.commit``).  ``between`` runs after the write and
+    before the open, two native calls that are long on a large document (the vector draft pumps there, D62)."""
     data = serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    if between is not None:
+        between()
     copy = fitz.open("pdf", data)
     try:
         if copy.needs_pass and (password is None or copy.authenticate(password) == 0):
@@ -303,9 +315,8 @@ class IsolatedCopyCache:
     """One :func:`open_isolated_copy` kept for as long as its key holds (B7 drafts 1b).
 
     The owner passes a key that changes whenever the source's content may have
-    changed (``PDFModel.cached_isolated_copy``: handle identity and generation,
-    content revision, write-gate admissions); a borrow under another key closes
-    the old copy and serializes a new one.  One slot: a borrow for another handle
+    changed (``PDFModel.cached_isolated_copy``: handle identity and generation, the
+    write gate's ``write_epoch``); a borrow under another key closes the old copy and serializes a new one.  One slot: a borrow for another handle
     evicts.  The copy lives in memory only and is closed by :meth:`clear`.
 
     A borrower may graft from the copy (``insert_pdf`` strips the SOURCE's widget

@@ -471,6 +471,28 @@ def test_an_allocation_failure_on_the_file_rung_is_memory_and_there_is_no_third_
         model.close()
 
 
+@pytest.mark.parametrize("seam", ["copy", "digest"])
+def test_a_memory_refusal_of_a_file_step_is_logged_with_its_cause(tmp_path, monkeypatch, caplog, seam):
+    """TODOS 6b leftover 4: the FILE rung's MEMORY refusal left no line (``_write_refusal`` logs only disk errors), and
+    ``str(MemoryError())`` is empty."""
+    model, _ = _open(tmp_path)
+    try:
+        cmd = _delete(model)
+        _file_backed(model, cmd)
+
+        def fail(*_a, **_k):
+            raise MemoryError
+
+        monkeypatch.setattr(*((doc_bytes, "copy_private_file", fail) if seam == "copy" else (cs, "digest_table", fail)))
+        with caplog.at_level("INFO"), pytest.raises(HistoryStepRefused) as info:
+            model.command_manager.undo()
+        assert info.value.reason == MEMORY
+        lines = [r.getMessage() for r in caplog.records]
+        assert any("out of memory on the FILE rung" in line and "MemoryError" in line for line in lines), lines
+    finally:
+        model.close()
+
+
 # ---- design test 12: the FILE rung's nth-call fault matrix ---------------------------------------------------------------------
 # The new seams of a history step on the FILE rung, by where they are looked up (history calls them through these modules).
 SEAMS = (

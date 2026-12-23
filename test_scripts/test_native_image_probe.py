@@ -373,13 +373,14 @@ def test_unsupported_platform_click_selects_in_process_without_a_job(qapp, model
 
 
 def test_the_ready_message_goes_away_after_four_seconds(qapp, model, monkeypatch):
-    from PySide6.QtCore import QTimer
-
+    from controller import pdf_controller as controller_module
     from test_scripts.qt_teardown import dispose_pdf_view
 
     delays = []
-    real = QTimer.singleShot
-    monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda ms, cb, *a: (delays.append(ms), real(0, cb))[1]))
+    real = controller_module._later_while_view_lives  # every delayed controller timer goes through it (B7 step 7)
+    monkeypatch.setattr(
+        controller_module, "_later_while_view_lives", lambda view, ms, cb: (delays.append(ms), real(view, 0, cb))[1]
+    )
     view, controller, stub, log = _controller(qapp, model, monkeypatch)
     try:
         controller.lookup_object_at_point(1, IMAGE_POINT)

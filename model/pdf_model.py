@@ -2277,7 +2277,7 @@ class PDFModel:
             )
         return session_id
 
-    def ensure_page_index_built(self, page_num: int) -> None:
+    def ensure_page_index_built(self, page_num: int) -> bool:
         """
         Ensure the requested page is immediately edit/search-ready.
 
@@ -2288,13 +2288,19 @@ class PDFModel:
 
         Notes:
         - `page_num` is 1-based to match public UI-facing APIs.
+        - Returns False when the build has to wait: the page is ROTATED, whose text page is read by writing /Rotate on
+          the live page and putting it back (`content_textpage`), and a vector transaction is comparing the published
+          document between two pumps (B7 step 7, D62).  The page keeps its state; a background batch asks again.
         """
         page_idx = page_num - 1
         if page_idx < 0 or not self.doc or page_idx >= len(self.doc):
-            return
+            return True
         if self.block_manager.page_state(page_idx) in {"missing", "stale"}:
+            if self.write_gate.drafting and self.doc[page_idx].rotation != 0:
+                return False
             self.block_manager.rebuild_page(page_idx, self.doc)
         self._capture_vector_page_early(page_num)
+        return True
 
     def _capture_vector_pages_at_open(self) -> None:
         """B7 drafts 6c (D42 (c), design 9.6 D40 (1)): capture the ExtGState table of EVERY page of the document just
@@ -6053,9 +6059,11 @@ class PDFModel:
         Every whole-document snapshot in the model goes through here.  The default
         ``encryption`` is KEEP (the ``_save_doc`` invariant).  The temp file goes to
         this model's private temp dir; a decrypted copy of an encrypted document,
-        a caller-flagged plaintext copy (``in_memory``) and every snapshot of a
+        a caller-flagged plaintext copy (``in_memory``), every snapshot of a
         secure-latched session (its garbage=0 bytes still hold what the
-        destructive edit removed) stay in memory instead.
+        destructive edit removed) and every plaintext snapshot of a session that
+        took pages from an encrypted source (D47 (3): encrypted content never
+        reaches disk unencrypted, owner 11-28) stay in memory instead.
         """
         temp_dir = getattr(self, "temp_dir", None)
         return doc_bytes.serialize_doc(
@@ -6065,7 +6073,9 @@ class PDFModel:
             deflate=deflate,
             encryption=encryption,
             scratch_dir=None if temp_dir is None else temp_dir.name,
-            in_memory=in_memory or bool(self.secure_save_required),
+            in_memory=in_memory or bool(self.secure_save_required) or (
+                self.holds_encrypted_content and not doc_bytes.source_is_encrypted(doc)
+            ),
         )
 
     def capture_worker_snapshot_bytes(self) -> bytes:
@@ -6144,12 +6154,17 @@ class PDFModel:
         strand every page-snapshot undo/redo and every listed xref (DS-1).
 
         The decrypted bytes of an encrypted document never touch disk: ``model.doc_bytes``
-        writes them into an in-memory MuPDF buffer (H10-2 Part B).  Output: the same bytes as before (the
-        copy keeps the numbering and the ``/ID``); cost: one extra in-memory
-        serialization per capture on a plain document (the controller caches the
-        worker bytes per render revision).
+        writes them into an in-memory MuPDF buffer (H10-2 Part B).  The copy keeps the numbering and the ``/ID``.
+
+        A plain document with nothing to prune has nothing to decrypt: the copy's own bytes (the same pure
+        serialization of the live handle) are the answer, one write instead of two (B7 step 7, D62: on a 334k-xref
+        file the second one kept the window from repainting for over a second after a vector redo).  They hold the
+        same objects as a second write would; MuPDF only moves /Type to the front of a dictionary when it re-prints
+        a reopened one.
         """
         doc: fitz.Document = self.doc
+        if garbage == 0 and not doc_bytes.source_is_encrypted(doc):
+            return doc_bytes.serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
         with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             return self.serialize_document_bytes(
                 clone, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE

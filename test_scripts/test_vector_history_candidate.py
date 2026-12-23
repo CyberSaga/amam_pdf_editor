@@ -906,7 +906,7 @@ def test_two_deletes_with_a_shared_boundary_verify_with_their_own_sidecars(tmp_p
     calls = _spy_executor(monkeypatch)
     used: list = []
     real_apply = commit_module._apply_exactness
-    monkeypatch.setattr(commit_module, "_apply_exactness", lambda doc, exact: (used.append(exact), real_apply(doc, exact))[1])
+    monkeypatch.setattr(commit_module, "_apply_exactness", lambda doc, exact, *pace: (used.append(exact), real_apply(doc, exact, *pace))[1])
     model, _ = _open(tmp_path, _fitz_pdf())  # no custom trailer key: the two boundaries are byte-equal
     v1 = _delete(model)
     v2 = _delete(model, (70.0, 30.0))

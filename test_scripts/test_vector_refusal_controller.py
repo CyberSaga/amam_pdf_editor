@@ -404,6 +404,24 @@ def test_every_refusal_code_reaches_the_user_as_its_own_sentence(qapp, monkeypat
         _close(view, model, qapp)
 
 
+def test_the_sentences_are_the_contracts_word_for_word():
+    """The other tests import the table, so a changed sentence would pass them (verification review, item 9).  These are
+    the sentences of plans/vector-delete-ui-acceptance.md and OA-20261220-01."""
+    r = ObjectOpRefusal
+    assert REASON_SENTENCES[r.VECTOR_PAGE_UNSUPPORTED] == "這一頁或這份文件目前無法用這種方式編輯向量線條。"
+    assert REASON_SENTENCES[r.VECTOR_MEMORY] == "記憶體不足，選取的線條沒有刪除，選取仍保留，可以稍後再試一次。"
+    assert REASON_SENTENCES[r.VECTOR_DISK_FULL] == (
+        "暫存空間不足或無法寫入，選取的線條沒有刪除；選取仍保留，釋出磁碟空間後可以再試一次。"
+    )
+    for direction, verb in (("undo", "復原"), ("redo", "重做")):
+        said = {code: history_refusal_sentence(code, direction) for code in r}
+        assert said[r.VECTOR_HISTORY_MISMATCH] == f"無法{verb}這一步：保存的{verb}資料檢查不一致，文件沒有變更。"
+        assert said[r.VECTOR_HISTORY_UNREADABLE] == f"無法{verb}這一步：保存的{verb}資料無法開啟，文件沒有變更。"
+        assert said[r.VECTOR_HISTORY_DISK] == f"無法{verb}這一步：暫存空間不足或無法寫入，文件沒有變更。"
+        assert said[r.VECTOR_HISTORY_STALE] == "文件剛有變動，這一步沒有執行，請再按一次。"
+        assert said[r.VECTOR_HISTORY_MEMORY] == "記憶體不足，這一步沒有執行，文件沒有變更。"
+
+
 # ---- (4) end to end: a FILE-rung delete, then Undo and Redo, through the controller ------------------------------------
 @pytest.mark.parametrize("entry", ["latched", "restart"])
 def test_a_file_rung_delete_then_undo_and_redo_through_the_controller(qapp, monkeypatch, tmp_path, entry):

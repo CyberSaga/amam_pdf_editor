@@ -792,7 +792,7 @@ def test_open_captures_every_page_before_any_serialization_of_the_live_handle(qa
 
 
 def test_open_captures_nothing_while_vector_editing_is_off(qapp, tmp_path, monkeypatch):
-    monkeypatch.delenv("PDF_EDITOR_VECTOR_EDIT", raising=False)
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "0")
     path = _objstm_two_pages(tmp_path)
     model = PDFModel()
     _KEEP.append(model)
@@ -1306,7 +1306,7 @@ def test_a_raw_write_after_the_layout_move_that_keeps_the_table_is_still_stale(q
 
 
 def test_a_page_first_captured_after_the_layout_move_stays_bytes_only(qapp, tmp_path, monkeypatch):
-    monkeypatch.delenv("PDF_EDITOR_VECTOR_EDIT", raising=False)
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "0")
     model = PDFModel()
     _KEEP.append(model)
     model.open_pdf(str(_objstm_gs_line(tmp_path)))
@@ -1371,11 +1371,15 @@ def test_a_refused_mark_dies_with_its_capture_after_evict_and_close(qapp, tmp_pa
     _refused_after_a_move(qapp, model)
     mark = model._vector_layout_refused()[1]
     capture = weakref.ref(model._vector_capture_cache()[1][2])
+    session = weakref.ref(model._active_session())
     assert mark() is capture() is not None
     model._evict_vector_page(1)
     model.close_all_sessions()
     gc.collect()
     assert capture() is None and mark() is None  # the mark pins nothing: no capture outside the D26 budget
+    # D61's "a closed session may linger" was this test's own ``mark`` under the strong-mark mutation (a closure held by
+    # the local); the session itself is gone
+    assert session() is None
 
 
 def test_two_tabs_on_the_same_page_number_keep_their_own_refused_marks(qapp, tmp_path, monkeypatch):

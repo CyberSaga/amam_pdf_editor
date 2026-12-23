@@ -60,9 +60,10 @@ def _count_row_hits(monkeypatch):
     return calls
 
 
-def test_the_limit_is_a_named_constant_with_margin_over_a_normal_click():
-    # the densest real CAD cell clicks in 33 ms in total (D8, 11-30): the limit must leave a slow machine room
-    assert 0.1 <= limits.CLICK_DEADLINE_S <= 0.5
+def test_the_limit_is_the_contracts():
+    # the densest real CAD cell clicks in 33 ms in total (D8, 11-30): the limit must leave a slow machine room, and
+    # plans/vector-delete-ui-acceptance.md promises 0.2 s (B7 step 7 verification review, mutant 7)
+    assert limits.CLICK_DEADLINE_S == 0.2
 
 
 @pytest.mark.parametrize("gated", [False, True])

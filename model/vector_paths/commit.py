@@ -147,7 +147,7 @@ def _is_storage(entry: tuple[str, bytes] | None) -> bool:
     return entry is not None and bool(entry[1]) and _STORAGE_TYPE.search(entry[0]) is not None
 
 
-def _apply_exactness(doc: fitz.Document, exact: cs.BoundaryExactness) -> None:
+def _apply_exactness(doc: fitz.Document, exact: cs.BoundaryExactness, pace: cs.Pacer | None = None) -> None:
     """Put back on a PRIVATE handle (a delete's draft, an Undo/Redo candidate) what MuPDF's full write normalised
     (measured 1.27.1, plans/b7-drafts.md D23): pad the table to ``exact.xref_length`` (reserved numbers, R8-SIG-B),
     set each indirect ``/Length`` of ``exact.length_refs`` only where the object it names holds the stream's raw
@@ -156,6 +156,8 @@ def _apply_exactness(doc: fitz.Document, exact: cs.BoundaryExactness) -> None:
     while doc.xref_length() < exact.xref_length:
         doc.get_new_xref()
     for xref, value in exact.length_refs.items():
+        if pace is not None:
+            pace.step()
         try:
             if not doc.xref_is_stream(xref) or doc.xref_get_key(xref, "Length") == ("xref", value):
                 continue
@@ -175,13 +177,17 @@ def _apply_exactness(doc: fitz.Document, exact: cs.BoundaryExactness) -> None:
             xref_set_key_exact(doc, -1, key[1:], value)
 
 
-def _match_source(source: fitz.Document, draft: fitz.Document) -> cs.BoundaryExactness:
+def _match_source(source: fitz.Document, draft: fitz.Document, pace: cs.Pacer | None = None) -> cs.BoundaryExactness:
     """Make the private draft exact against the published ``source`` (``_apply_exactness``: indirect ``/Length``
     references a repaired source no longer carries are not put back, the trailer's document entries, the padding).
     Returns what was put back (the history sidecar, B7 drafts 6a design 2.2): only the references the draft holds
-    afterwards.  Reads ``source`` only."""
+    afterwards.  Reads ``source`` only.  ``pace`` pumps between two objects; what a handler could change meanwhile is
+    compared again by the outcome check (``_source_mismatches``)."""
+    pace = pace if pace is not None else cs.Pacer(None)
     refs: dict[int, str] = {}
-    for xref in range(1, source.xref_length()):
+    length = source.xref_length()
+    for xref in range(1, length):
+        pace(xref, length)
         try:
             if not source.xref_is_stream(xref) or not draft.xref_is_stream(xref):
                 continue
@@ -195,8 +201,12 @@ def _match_source(source: fitz.Document, draft: fitz.Document) -> cs.BoundaryExa
     wanted = cs.BoundaryExactness(
         source.xref_length(), refs, trailer_entries(source), tuple(source.page_xref(i) for i in range(len(source))),
     )
-    _apply_exactness(draft, wanted)
-    kept = {x: v for x, v in refs.items() if draft.xref_get_key(x, "Length") == ("xref", v)}
+    _apply_exactness(draft, wanted, pace)
+    kept = {}
+    for x, v in refs.items():
+        pace.step()
+        if draft.xref_get_key(x, "Length") == ("xref", v):
+            kept[x] = v
     return cs.BoundaryExactness(draft.xref_length(), kept, wanted.trailer, wanted.page_xrefs)
 
 
@@ -380,29 +390,48 @@ def _with_trailer_file(path: Path, wanted: dict[str, str]) -> None:
 
 def _source_mismatches(
     source: fitz.Document, draft: fitz.Document, page_xref: int, rewritten: frozenset[int], copies: frozenset[int],
+    pace: cs.Pacer | None = None,
 ) -> list[str]:
     """The outcome check against the published handle: every object outside the write set has the same canonical
     text (``_read``: key order and container spacing aside) and raw stream, the page differs at most in ``/Contents``, every written stream's ``/Length`` is a direct number
-    equal to its raw length, the table grew by the copies alone, and the trailer's document entries are identical."""
+    equal to its raw length, the table grew by the copies alone, and the trailer's document entries are identical.
+
+    ``pace`` pumps between two objects (D62).  Gated writes are refused while the lease is held, so a handler can
+    change the published handle only through an ungated one; the known kind (``content_textpage`` on a rotated page)
+    writes page objects.  Read AFTER the last yield: the table length, the page list, every page object, the trailer,
+    and (by the caller, ``_own_content_moved``) the edited page's own content, which this check leaves out.  Any
+    OTHER object is compared once, at its turn: a write to it after that is kept out by the write gate and, for an
+    ungated writer, only by the test-time write guard (no such writer is known)."""
     bad: list[str] = []
-    if draft.xref_length() != source.xref_length() + len(copies):
-        bad.append(f"xref length {draft.xref_length()} != {source.xref_length()} + {len(copies)}")
-    if len(draft) != len(source) or any(draft.page_xref(i) != source.page_xref(i) for i in range(len(source))):
-        bad.append("page list")
-    for xref in range(1, source.xref_length()):
-        if xref in rewritten:
-            continue
-        if xref == page_xref:
-            a = sorted((k, cs._canon(v)) for k, v in cs.exact_dict_items(xref_object_exact(source, xref)) or [] if k != "/Contents")
-            b = sorted((k, cs._canon(v)) for k, v in cs.exact_dict_items(xref_object_exact(draft, xref)) or [] if k != "/Contents")
-            if a != b or not a:
-                bad.append(f"page {xref}")
+    length = source.xref_length()
+    pages = {source.page_xref(i) for i in range(len(source))}
+    for xref in range(1, length):
+        if pace is not None:
+            pace(xref, length)
+        if xref in rewritten or xref == page_xref or xref in pages:
             continue
         old = _read(source, xref)
         if _is_storage(old):
             continue
         if old != _read(draft, xref):
             bad.append(f"object {xref}")
+    # ---- no yield below this line
+    if draft.xref_length() != source.xref_length() + len(copies) or source.xref_length() != length:
+        bad.append(f"xref length {draft.xref_length()} != {source.xref_length()} + {len(copies)}")
+    page_list = [source.page_xref(i) for i in range(len(source))]
+    if [draft.page_xref(i) for i in range(len(draft))] != page_list or set(page_list) != pages:
+        bad.append("page list")
+    for xref in sorted(pages | ({page_xref} if 0 < page_xref < length else set())):
+        if xref in rewritten:
+            continue
+        if xref != page_xref:
+            if _read(source, xref) != _read(draft, xref):
+                bad.append(f"object {xref}")
+            continue
+        a = sorted((k, cs._canon(v)) for k, v in cs.exact_dict_items(xref_object_exact(source, xref)) or [] if k != "/Contents")
+        b = sorted((k, cs._canon(v)) for k, v in cs.exact_dict_items(xref_object_exact(draft, xref)) or [] if k != "/Contents")
+        if a != b or not a:
+            bad.append(f"page {xref}")
     for xref in rewritten | copies:
         kind, value = draft.xref_get_key(xref, "Length")
         if kind != "int" or int(value) != len(draft.xref_stream_raw(xref)):
@@ -411,6 +440,34 @@ def _source_mismatches(
     if canon_source != {k: cs._canon(v) for k, v in trailer_entries(draft).items()}:
         bad.append("trailer")
     return bad
+
+
+def _own_content_moved(source: fitz.Document, page_num: int, start: cs.PagePrestate, plan: VectorPlan) -> bool:
+    """What the delete replaces, read again on the published handle after the last yield: ``/Contents`` and each content
+    stream's bytes and dictionary are those of the attempt's start, the bytes also those the plan was made from.  The
+    outcome check skips them (they are the write set), so a write a pump let in would be published over (D62)."""
+    now = cs.vector_page_prestate(source, source[page_num - 1])
+    return now != start or tuple(s.decoded_sha256 for s in now.streams) != tuple(plan.source_digests)
+
+
+class _HandlerFailed(Exception):
+    """An event handler run by a pump raised a file error.  Not an ``OSError``: the pumps inside the FILE rung's writes
+    must not read it as OUR disk being full (``doc_bytes.is_storage_failure``).  ``__cause__`` is the error."""
+
+
+def _handlers_apart(on_yield: Callable[[int, int], None] | None) -> Callable[[int, int], None] | None:
+    if on_yield is None:
+        return None
+
+    def pump(done: int, total: int) -> None:
+        try:
+            on_yield(done, total)
+        except Exception as exc:
+            if doc_bytes.is_storage_failure(exc):
+                raise _HandlerFailed("an event handler failed while the delete was pumping") from exc
+            raise
+
+    return pump
 
 
 _RAM = "ram"
@@ -500,7 +557,9 @@ def _run(
         return _attempt(model, plan, token, on_yield, lease, record, gate, baseline, _FILE)
     except _Refused as exc:
         if exc.reason == ObjectOpRefusal.VECTOR_MEMORY:  # HEAD logged this with its traceback; the cause's frames are cleared
-            logger.warning("vector delete refused: out of memory on the FILE rung: %s", exc.__cause__)
+            logger.warning(
+                "vector delete refused: out of memory on the FILE rung: %s", doc_bytes.describe_error(exc.__cause__)
+            )
         if exc.reason == ObjectOpRefusal.VECTOR_DISK_FULL:
             model.set_file_rung_latch(session_id, False)  # the disk failed: RAM first again (design 2.3)
         _refuse(model, exc.reason)
@@ -523,7 +582,7 @@ def _ram_rung(
         if exc.reason != ObjectOpRefusal.VECTOR_MEMORY:
             _refuse(model, exc.reason)
             return None
-        logger.info("vector delete: the RAM rung ran out of memory (%s)", str(exc.__cause__))
+        logger.info("vector delete: the RAM rung ran out of memory (%s)", doc_bytes.describe_error(exc.__cause__))
         _drop_frames(exc, outer)
     return _RESTART
 
@@ -586,23 +645,30 @@ def _gate(model: PDFModel, plan: VectorPlan, token: int) -> _Gate | None:
     return _Gate(state, page_num, tuple(xrefs), tuple(edited), slow, repaired_at_start)
 
 
-def _write_before_image(source: fitz.Document, part: Path, live: Path, wanted: dict[str, str]) -> None:
+def _write_before_image(
+    source: fitz.Document, part: Path, live: Path, wanted: dict[str, str], pace: cs.Pacer,
+) -> None:
     """The FILE rung's before-image (design 2.5 steps 1-3): the published handle written whole into the reserved
     ``part`` through the D15 chokepoint, copied to the draft's own ``live`` copy (the writer's bytes, the bytes the RAM
     rung's draft opens), then the trailer put back on the file (:func:`_with_trailer_file`)."""
     with _writing("the before-image"):
         doc_bytes.save_private(source, part, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    pace.step()
     with _writing("the draft's copy"):
         doc_bytes.copy_private_file(part, live)
+    pace.step()
     _with_trailer_file(part, wanted)
+    pace.step()
 
 
-def _write_after_image(draft: fitz.Document, part: Path, wanted: dict[str, str]) -> None:
+def _write_after_image(draft: fitz.Document, part: Path, wanted: dict[str, str], pace: cs.Pacer) -> None:
     """The FILE rung's ``after`` (design 2.5 step 5): the verified draft written whole into the reserved ``part``, then
     the same trailer patch."""
     with _writing("the after-image"):
         doc_bytes.save_private(draft, part, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+    pace.step()
     _with_trailer_file(part, wanted)
+    pace.step()
 
 
 def _attempt(
@@ -630,12 +696,15 @@ def _attempt(
     history: Any = None
     spilled: list[Path] = []  # the spill-before-eviction files (design 2.7), released in ``finally`` by reachability
     published = False
+    pace = cs.Pacer(_handlers_apart(on_yield), finals=slow)  # one clock for the whole attempt (D62)
+    in_pass = pace if on_yield is not None else None  # a digest pass asks it per object: the pacer alone keeps time
     try:
         try:
             book = MaintenanceBook.capture(model)
             page_state = model.capture_page_state()
             epoch = model.xref_epoch
             wanted_trailer = trailer_entries(source)
+            own = cs.vector_page_prestate(source, source[page_num - 1])  # before the first pump (_own_content_moved)
             before: StoredRevision
             if rung == _FILE:
                 hist = model.reserve_attempt_file("hist")  # registered BEFORE anything is written (D48 U2)
@@ -644,24 +713,31 @@ def _attempt(
                 reserved.append(live)
                 with _writing("the before-image"):  # the rename (a write); its hash is a read (PrivateSourceReadError)
                     before = write_document_revision(
-                        hist, lambda part: _write_before_image(source, part, live, wanted_trailer),
+                        hist, lambda part: _write_before_image(source, part, live, wanted_trailer, pace),
                         book=book, xref_epoch=epoch, page_state=page_state,
                     )
+                pace.step()
                 # its own copy, never the history file (design 2.5 step 3); the source is not encrypted (the gate and
                 # file_rung_allowed), so the copy needs no password
                 draft = _open_by_path(live)
-                exact = _match_source(source, draft)
+                pace.step()
+                exact = _match_source(source, draft, pace)
             else:
-                draft, base = doc_bytes.open_isolated_copy_with_bytes(source, model.password_for_handle(source))
-                exact = _match_source(source, draft)
+                draft, base = doc_bytes.open_isolated_copy_with_bytes(
+                    source, model.password_for_handle(source), between=pace.step,
+                )
+                pace.step()
+                exact = _match_source(source, draft, pace)
+                pace.step()
                 before = DocSnapshot.of(_with_trailer(base, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
                 del base
+            pace.step()
             doc = draft
             page = doc[page_num - 1]
             if [int(x) for x in page.get_contents()] != xrefs:
                 raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
             prior = cs.vector_page_prestate(doc, page)
-            t0 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True)
+            t0 = cs.digest_table(doc, on_yield=in_pass, yield_every_ms=0, graph=True)
             model.vector_last_pass_ms = t0.elapsed_ms
             if t0.repaired:  # MuPDF rebuilt the xref table during the read: nothing read before it is authoritative
                 raise _Refused(ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
@@ -672,8 +748,11 @@ def _attempt(
                 m = _ONE_REF.match(prior.contents)
                 if m and xref_object_exact(doc, int(m.group(1))).strip().startswith("["):
                     array_xref = int(m.group(1))
+            pace.step()
             exclusive = cs.sole_page_streams(t0, page.xref, [xrefs[i] for i in edited], array_xref)
+            pace.step()
             reach0 = cs.other_pages_reach(doc, t0, page.xref)
+            pace.step()
             in_place: dict[int, bool] = {}
             retained: dict[int, list[tuple[str, str]]] = {}
             for i in edited:
@@ -745,7 +824,8 @@ def _attempt(
                         raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
                 elif new != old:
                     raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-            t1 = cs.digest_table(doc, on_yield=on_yield if slow else None, graph=True, reuse=t0)  # D33
+            pace.step()
+            t1 = cs.digest_table(doc, on_yield=in_pass, yield_every_ms=0, graph=True, reuse=t0)  # D33
             model.vector_last_pass_ms = t1.elapsed_ms
             if t1.repaired or t1.load_errors != t0.load_errors:
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
@@ -753,23 +833,21 @@ def _attempt(
                 index = cs.referrers(t1)
                 if any(index.get(x) != [page.xref] for x in predicted.values()):
                     raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            pace.step()
             bad = cs.undeclared(t0, t1, write_set)
             if bad:
                 logger.warning("vector commit rejected: undeclared change in xrefs %s", bad[:20])
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+            pace.step()
             # D16 outcome check: what every other page reaches is the same set, holds no written xref, and is unchanged
             reach1 = cs.other_pages_reach(doc, t1, page.xref)
+            pace.step()
             written = write_set.stream_xrefs | write_set.new_xrefs
             if reach1 != reach0 or reach1 & written or any(t0.entries.get(x) != t1.entries.get(x) for x in reach1):
                 logger.warning("vector commit rejected: another page's content or resources changed")
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-            # The outcome against the PUBLISHED handle (the digest ignores /Length and /ID, D23)
-            mismatches = _source_mismatches(source, doc, page.xref, write_set.stream_xrefs, write_set.new_xrefs)
-            if mismatches or _repaired(source) != gate.repaired_at_start:
-                logger.warning("vector commit rejected: the draft differs from the published document: %s", mismatches[:20])
-                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
-
-            # ---- prepare history and index privately, then the one swap
+            # ---- the record's images and packed tables: private to this attempt, and long on a large document, so they
+            # are made BEFORE the outcome check, which stays the last thing the pump can interrupt (D62)
             command = None
             history = None
             if record:
@@ -784,22 +862,38 @@ def _attempt(
                     verified = doc
                     with _writing("the after-image"):
                         after = write_document_revision(
-                            hist_after, lambda part: _write_after_image(verified, part, wanted_trailer),
+                            hist_after, lambda part: _write_after_image(verified, part, wanted_trailer, pace),
                             book=book, xref_epoch=epoch, page_state=page_state,
                         )
                     del verified
                 else:
                     after_data = doc_bytes.serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+                    pace.step()
                     after = DocSnapshot.of(_with_trailer(after_data, wanted_trailer), book, xref_epoch=epoch, page_state=page_state)
                     del after_data
+                pace.step()
                 # B7 drafts 6a: the stored tables are packed (no edges) and the sidecar names what was put back; the
                 # history step verifies a candidate against them before it publishes (``model.vector_paths.history``)
+                digest_before = cs.pack_table(t0)
+                pace.step()
+                digest_after = cs.pack_table(t1)
                 command = VectorDeleteCommand(
                     model, "vector_delete", [page_num], before, after, "刪除向量物件",
-                    digest_before=cs.pack_table(t0), digest_after=cs.pack_table(t1),
+                    digest_before=digest_before, digest_after=digest_after,
                     exact_before=replace(exact, xref_length=t0.xref_length),
                     exact_after=replace(exact, xref_length=t1.xref_length),
                 )
+
+            # The outcome against the PUBLISHED handle (the digest ignores /Length and /ID, D23): the last yields
+            mismatches = _source_mismatches(source, doc, page.xref, write_set.stream_xrefs, write_set.new_xrefs, pace)
+            if not mismatches and _own_content_moved(source, page_num, own, plan):
+                mismatches = ["the edited page's own content"]
+            if mismatches or _repaired(source) != gate.repaired_at_start:
+                logger.warning("vector commit rejected: the draft differs from the published document: %s", mismatches[:20])
+                raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+
+            # ---- prepare history and index privately, then the one swap: nothing below yields
+            if command is not None:
                 history = model.command_manager.prepare_record(
                     command, lease, spill=_spill_writer(model, baseline.session_id, spilled),
                 )

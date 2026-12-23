@@ -221,6 +221,8 @@ spill of both boundaries is two full-document writes (`write_file_revision` -> `
 two full re-reads to hash (`doc_bytes.hash_private_file`), all unpumped. Consecutive spills also write a before-image
 that dedup then discards (review F3): about 48 MiB of extra unpumped write plus one re-read to hash (about 0.1 s) per spill on the 334k-xref sample, measured 12-20 (D54; D50 (8) had estimated 220 MB);
 hashing first instead would cost a GUI-thread hash (D45).
+Step 7 (D62) pumps between these calls and through the delete's compare and digest passes; the spill inside
+`prepare_record` stays unpumped (it runs after the outcome check, where nothing may yield).
 
 ## 3. Alternatives
 

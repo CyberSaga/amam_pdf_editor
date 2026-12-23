@@ -71,6 +71,40 @@ class WriteSet:
     new_xrefs: frozenset[int]
 
 
+PACE_MS = 50.0  # how long a vector transaction may work between two pumps (measured from the end of the last one)
+
+
+class Pacer:
+    """The one clock of a vector delete's pumps (B7 step 7, D62; OA-20261220-03 = A).
+
+    Every pass and every step between two native calls reports to the same pacer; ``on_yield`` (the controller's
+    pump, no Qt here) runs only when ``every_ms`` of work passed since the last pump, whatever pass it fell in, so a
+    small document never pumps and a large one does from its first delete on.  Callable as a pass's ``on_yield``:
+    with ``finals`` the end of a pass (``done == total``) pumps in any case.  Every other pump reports
+    ``done < total``.  A raising ``on_yield`` propagates: never call the pacer inside a per-object ``except``."""
+
+    def __init__(
+        self, on_yield: Callable[[int, int], None] | None, *, finals: bool = False, every_ms: float | None = None,
+    ) -> None:
+        self._on_yield = on_yield
+        self._finals = finals
+        self._every = (PACE_MS if every_ms is None else every_ms) / 1000.0
+        self._last = time.perf_counter()
+
+    def __call__(self, done: int, total: int) -> None:
+        if self._on_yield is None:
+            return
+        if (self._finals and done >= total) or time.perf_counter() - self._last >= self._every:
+            try:
+                self._on_yield(done, total)
+            finally:
+                self._last = time.perf_counter()
+
+    def step(self) -> None:
+        """Between two steps that report no progress of their own (native calls, table walks)."""
+        self(0, 1)
+
+
 def _h(*parts: bytes) -> bytes:
     h = hashlib.blake2b(digest_size=16)
     for part in parts:

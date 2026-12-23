@@ -74,6 +74,47 @@ def test_inserting_pages_from_an_owner_password_only_source_taints_and_is_never_
         model.close()
 
 
+@pytest.mark.parametrize("tainted", [True, False])
+def test_snapshots_of_a_plain_document_holding_grafted_encrypted_pages_never_reach_the_temp_dir(
+    tmp_path, monkeypatch, tainted
+):
+    """D47 (3): the document's own file is plain, so its KEEP snapshot is plaintext, grafted secret included."""
+    from model import doc_bytes
+
+    model = _model(tmp_path)
+    try:
+        source = _pdf(tmp_path / "source.pdf", "SECRET", **(OWNER_ONLY if tainted else {}))
+        assert model.insert_pages_from_file(str(source), [1], 2) == [2]
+        assert model.holds_encrypted_content is tainted
+        written: list[object] = []
+        real = doc_bytes.serialize_via_file
+        monkeypatch.setattr(doc_bytes, "serialize_via_file", lambda *a, **k: written.append(a[1]) or real(*a, **k))
+        for data in (model._capture_doc_snapshot(), model.capture_session_transfer_bytes()):
+            with fitz.open("pdf", bytes(data)) as copy:
+                assert "SECRET" in copy[1].get_text()
+        assert len(written) == (0 if tainted else 2)  # a plain session keeps the native file sink (H10-2)
+    finally:
+        model.close()
+
+
+def test_an_encrypted_session_keeps_the_file_sink_for_its_encrypted_snapshots(tmp_path, monkeypatch):
+    """Its KEEP bytes are ciphertext: nothing to protect, so no second in-memory copy of a large document."""
+    from model import doc_bytes
+
+    model = _model(tmp_path, "enc.pdf", **USER_PW)
+    try:
+        written: list[object] = []
+        real = doc_bytes.serialize_via_file
+        monkeypatch.setattr(doc_bytes, "serialize_via_file", lambda *a, **k: written.append(a[1]) or real(*a, **k))
+        assert model.holds_encrypted_content is True
+        data = bytes(model._capture_doc_snapshot())
+        with fitz.open("pdf", data) as copy:
+            assert copy.needs_pass
+        assert len(written) == 1
+    finally:
+        model.close()
+
+
 def test_inserting_pages_from_a_plain_source_taints_nothing(tmp_path):
     model = _model(tmp_path)
     try:

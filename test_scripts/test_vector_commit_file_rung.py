@@ -523,7 +523,7 @@ def test_a_state_change_during_the_ram_attempts_pump_then_oom_is_stale_with_no_f
     try:
         cm = model.command_manager
         token, plan = _select(model)
-        model.vector_last_pass_ms = 1e6  # a slow document: the digest passes pump through on_yield
+        monkeypatch.setattr(cs, "PACE_MS", 0.0)  # every yield point pumps, not one per 50 ms
         source = model.doc
         real = cs.digest_table
         calls: list[int] = []
@@ -584,6 +584,23 @@ def test_an_allocation_failure_on_the_file_rung_is_logged(tmp_path, monkeypatch,
             assert model.record_vector_delete(plan, token) is None
         assert _refusal(model) == MEMORY
         assert any("out of memory on the FILE rung" in r.getMessage() for r in caplog.records)
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("rung", ["RAM", "FILE"])
+def test_a_bare_memory_error_is_named_in_the_log(tmp_path, monkeypatch, caplog, rung):
+    """D59: ``str(MemoryError())`` is empty, so the refusal's log line said nothing about its cause."""
+    model, _ = _open(tmp_path, _raw_pdf())
+    try:
+        token, plan = _select(model)
+        if rung == "FILE":
+            _latch(model)
+        _fail_nth(monkeypatch, cs, "digest_table", 1, MemoryError)
+        with caplog.at_level("INFO"):
+            model.record_vector_delete(plan, token)
+        lines = [r.getMessage() for r in caplog.records if "out of memory" in r.getMessage() or "ran out" in r.getMessage()]
+        assert any(f"{rung} rung" in line and "MemoryError" in line for line in lines), lines
     finally:
         model.close()
 
@@ -812,7 +829,9 @@ def test_a_page_cycle_holding_a_refused_file_drafts_copy_is_collected_and_the_co
         real_prestate = cs.vector_page_prestate
 
         def prestate_then_refuse(doc, page):
-            real_prestate(doc, page)
+            result = real_prestate(doc, page)
+            if doc is model.doc:  # the published handle, read before the draft exists (D62)
+                return result
             holder: dict = {"page": page.this}
             holder["self"] = holder  # only the collector frees it, and the MuPDF page keeps the draft's file open
             del holder

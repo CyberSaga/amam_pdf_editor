@@ -357,7 +357,7 @@ def test_a_memory_or_disk_refusal_inside_the_draft_keeps_the_selection(tmp_path,
     source, before = model.doc, _objects(model)
     reason = ObjectOpRefusal[name]
 
-    def refuse(_source, _draft):
+    def refuse(_source, _draft, _pace=None):
         raise commit._Refused(reason)
 
     monkeypatch.setattr(commit, "_match_source", refuse)

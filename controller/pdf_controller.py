@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import fitz
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -70,6 +70,7 @@ from utils import object_probe_platform, timeline
 from utils.file_reveal import reveal_in_file_manager
 from utils.helpers import pixmap_to_qimage, pixmap_to_qpixmap
 from utils.preferences import UserPreferences
+from utils.qt_deferred import call_later
 from utils.qt_workers import retire_worker_with
 from view.message_boxes import (
     confirm_degraded_fallback,
@@ -325,6 +326,16 @@ def _normalize_run_text(text: str) -> str:
     return "".join((text or "").split()).casefold()
 
 
+def _later_while_view_lives(view: object, delay_ms: int, callback: Callable[[], object]) -> None:
+    """Run ``callback()`` after ``delay_ms`` unless ``view`` is destroyed first (a bare ``QTimer.singleShot`` fires into
+    the deleted view; TODOS 12-10, B7 6b leftover 1).  Every delayed timer of the controller goes through here
+    (``test_vector_reentrancy_sites.py``).  A stand-in view that is no ``QObject`` owns no timer: plain single shot."""
+    if isinstance(view, QObject):
+        call_later(view, delay_ms, callback)
+    else:
+        QTimer.singleShot(delay_ms, QCoreApplication.instance(), callback)
+
+
 class PDFController:
     _VALID_MODES = {"browse", "edit_text", "add_text", "rect", "highlight", "markup_line", "add_annotation"}
     # F11-1 drain flags: class-level defaults so a ``PDFController.__new__``
@@ -530,7 +541,7 @@ class PDFController:
         self.view.sig_rotate_object.connect(self._live_only(self.rotate_object))
         if hasattr(self.view, "sig_resize_object"):
             self.view.sig_resize_object.connect(self._live_only(self.resize_object))
-        if hasattr(self.view, "sig_vector_select"):  # internal vector delete (card B7), flag-gated in the slots
+        if hasattr(self.view, "sig_vector_select"):  # vector delete (card B7); the slots do nothing when it is switched off
             self.view.sig_vector_select.connect(self._live_only(self._on_vector_select))
             self.view.sig_vector_delete.connect(self._live_only(self._on_vector_delete))
             self.view.sig_vector_clear.connect(self._live_only(self._on_vector_clear))
@@ -635,7 +646,7 @@ class PDFController:
         logger.info("%s refused: the document is busy with another edit", name)
         try:
             self.view.set_status_bar_override_message(BUSY_SENTENCE)
-            QTimer.singleShot(3000, lambda: self.view.set_status_bar_override_message(None))
+            _later_while_view_lives(self.view, 3000, lambda: self.view.set_status_bar_override_message(None))
         except Exception:  # noqa: BLE001
             logger.debug("busy sentence not shown", exc_info=True)
 
@@ -1160,7 +1171,10 @@ class PDFController:
         if anchor is None:
             return
         QTimer.singleShot(0, lambda sid=session_id, g=gen, a=anchor: self._restore_viewport_anchor_if_current(sid, g, a))
-        QTimer.singleShot(180, lambda sid=session_id, g=gen, a=anchor: self._restore_viewport_anchor_if_current(sid, g, a))
+        _later_while_view_lives(
+            self.view, 180,
+            lambda sid=session_id, g=gen, a=anchor: self._restore_viewport_anchor_if_current(sid, g, a),
+        )
 
     def _session_page_sizes(self, session_id: str) -> list[tuple[float, float]]:
         cached = self._page_sizes_by_session.get(session_id)
@@ -1871,7 +1885,9 @@ class PDFController:
             snapshot = snapshots[active_session_id]
             self._render_active_session(initial_page_idx=snapshot.current_page)
             QTimer.singleShot(0, lambda snap=snapshot: self._restore_active_fullscreen_anchor(snap))
-            QTimer.singleShot(180, lambda snap=snapshot: self._restore_active_fullscreen_anchor(snap))
+            _later_while_view_lives(
+                self.view, 180, lambda snap=snapshot: self._restore_active_fullscreen_anchor(snap)
+            )
         self._fullscreen_session_snapshots.clear()
 
     def toggle_fullscreen(self) -> None:
@@ -1971,7 +1987,8 @@ class PDFController:
                 len(self.model.doc),
             )
         self._schedule_visible_render(sid, immediate_page_idx=initial_page_idx)
-        QTimer.singleShot(
+        _later_while_view_lives(
+            self.view,
             OPEN_BACKGROUND_FALLBACK_MS,
             lambda sid=sid, load_gen=gen: self._start_open_background_loading_if_current(sid, load_gen),
         )
@@ -2256,7 +2273,7 @@ class PDFController:
             self._deferred_session_activation_retry_armed = False
             self._drain_deferred_session_activations()
 
-        QTimer.singleShot(DEFERRED_SESSION_ACTIVATION_RETRY_MS, _retry)
+        _later_while_view_lives(self.view, DEFERRED_SESSION_ACTIVATION_RETRY_MS, _retry)
 
     def start_merge_pdfs(self) -> None:
         active_sid = self.model.get_active_session_id()
@@ -3679,7 +3696,7 @@ class PDFController:
                 except RuntimeError:  # the view is gone
                     pass
 
-        QTimer.singleShot(4000, clear_if_unchanged)
+        _later_while_view_lives(self.view, 4000, clear_if_unchanged)
 
     def _on_object_probe_failed(self, kind: str, page_num: int, reason: str) -> None:
         if kind == "text":
@@ -3884,8 +3901,9 @@ class PDFController:
             self._drop_pending_text_click(page)
         self._sync_text_status()
 
-    def _build_text_index_inline(self, page: int, *, foreground: bool, measure_input=None) -> None:
-        """Build in the foreground (busy cursor); the one inline path of gestures AND prewarm.  With
+    def _build_text_index_inline(self, page: int, *, foreground: bool, measure_input=None) -> bool:
+        """Build in the foreground (busy cursor); the one inline path of gestures AND prewarm.  ``False`` when the
+        page has to wait for a vector transaction (``ensure_page_index_built``, D62): nothing was built.  With
         ``measure_input`` (the page was routed inline by its size) a build over
         ``SLOW_INLINE_BUILD_SECONDS`` marks the page's bytes key slow, so the estimate is wrong at
         most once: the page goes to the child from then on."""
@@ -3894,16 +3912,29 @@ class PDFController:
         QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
         started = time.perf_counter()
         try:
-            self.model.ensure_page_index_built(page)
+            waits = self.model.ensure_page_index_built(page) is False
         finally:
             QApplication.restoreOverrideCursor()
             if foreground:
                 self._sync_text_status()
+        if waits:
+            return False
         if measure_input is not None and time.perf_counter() - started > text_index_jobs.SLOW_INLINE_BUILD_SECONDS:
             try:
                 text_index_jobs.mark_slow(self.model, measure_input.key)
             except Exception:  # no copy, no key: nothing to remember
                 logger.debug("slow text index build of page %s not remembered", page)
+        return True
+
+    def _prewarm_after_the_draft(self, page: int) -> None:
+        """A page whose build had to wait for a vector transaction is drawn once that is over: the ready redraw starts
+        a new prewarm pass, which asks for the page again (visible pages of Edit Text only, the view checks)."""
+        if self.model.write_gate.drafting:
+            _later_while_view_lives(self.view, 100, lambda: self._prewarm_after_the_draft(page))
+            return
+        ready = getattr(self.view, "on_text_index_ready", None)
+        if callable(ready):
+            ready(page)
 
     def _text_index_gate(self, page: int, page_input=None, *, replay: bool = False) -> str:
         """``"ready"`` (the page index is clean), ``"inline"`` (built now, busy cursor) or
@@ -3962,10 +3993,12 @@ class PDFController:
             # gesture's gate builds it with the busy cursor.
             return False
         if reason != "child":
-            self._build_text_index_inline(
+            built = self._build_text_index_inline(
                 page, foreground=False, measure_input=page_input if reason == "under_limit" else None
             )
-            return True
+            if not built:
+                self._prewarm_after_the_draft(page)
+            return built
         probe.request_text_index(page, page_input, front=False)
         return model.block_manager.page_state(page - 1) == "clean"
 
@@ -4758,7 +4791,7 @@ class PDFController:
                         v.restore_viewport_anchor(a)
 
                 QTimer.singleShot(0, _restore)
-                QTimer.singleShot(180, _restore)
+                _later_while_view_lives(self.view, 180, _restore)
         except Exception as e:
             # ZH-REFUSALS: one plain zh-TW sentence per refusal reason; the
             # technical detail goes to the log only.
@@ -5319,8 +5352,8 @@ class PDFController:
             logger.debug("object selection clear failed", exc_info=True)
 
     # ------------------------------------------------------------------
-    # Internal vector select / delete (card B7).  Off unless PDF_EDITOR_VECTOR_EDIT=1: the Astra r5 must-fixes of
-    # this flow are open (plans/b7-review-r5.md); the write entries all take the lease since 11-28.
+    # Vector select / delete (card B7).  On by default since OA-20261223-02 = A; PDF_EDITOR_VECTOR_EDIT=0 turns it
+    # off.  Every write entry takes the lease since 11-28.
     # ------------------------------------------------------------------
 
     def _vector_toast(self, message: str) -> None:
@@ -5720,7 +5753,7 @@ class PDFController:
 
         # 還原 viewport anchor，避免 undo/redo 後捲軸跳位
         QTimer.singleShot(0, lambda a=anchor: self.view.restore_viewport_anchor(a))
-        QTimer.singleShot(180, lambda a=anchor: self.view.restore_viewport_anchor(a))
+        _later_while_view_lives(self.view, 180, lambda a=anchor: self.view.restore_viewport_anchor(a))
 
     def change_page(self, page_idx: int):
         if not self.model.doc or page_idx < 0 or page_idx >= len(self.model.doc):
@@ -5938,9 +5971,12 @@ class PDFController:
         n = len(self.model.doc)
         end = min(start + INDEX_BATCH_SIZE, n)
         for i in range(start, end):
-            self.model.ensure_page_index_built(i + 1)
+            if self.model.ensure_page_index_built(i + 1) is False:  # it has to wait (D62): this page is next again
+                end = i
+                break
         if end < n:
-            QTimer.singleShot(
+            _later_while_view_lives(
+                self.view,
                 INDEX_BATCH_INTERVAL_MS,
                 lambda e=end, sid=session_id, g=gen: self._schedule_index_batch(e, sid, g),
             )
@@ -5990,12 +6026,14 @@ class PDFController:
             routed_child = not text_index_jobs.restore_builds_inline(self.model, page_idx + 1)
         except Exception:
             routed_child = False
+        waits = False
         if routed_child:
             skipped.add(page_idx)
         else:
-            self.model.ensure_page_index_built(page_idx + 1)
-        if len(pending) > 1:
-            QTimer.singleShot(
+            waits = self.model.ensure_page_index_built(page_idx + 1) is False  # D62: asked again until it may build
+        if len(pending) > 1 or waits:
+            _later_while_view_lives(
+                self.view,
                 INDEX_BATCH_INTERVAL_MS,
                 lambda sid=session_id, g=gen, s=skipped: self._drain_stale_index_batch(sid, g, s),
             )

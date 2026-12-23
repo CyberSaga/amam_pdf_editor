@@ -307,6 +307,11 @@ def _verify_and_publish(
     except HistoryStepRefused as refusal:
         if refusal.reason == ObjectOpRefusal.VECTOR_HISTORY_DISK:
             model.set_file_rung_latch(session_id, False)  # the disk failed: RAM first again (design 2.3)
+        if refusal.reason == ObjectOpRefusal.VECTOR_HISTORY_MEMORY:
+            logger.warning(
+                "vector %s refused: out of memory on the FILE rung (%s): %s",
+                direction, refusal, doc_bytes.describe_error(refusal.__cause__),
+            )
         raise
 
 
@@ -324,7 +329,10 @@ def _ram_rung(
     except HistoryStepRefused as refusal:
         if type(refusal) is not HistoryStepRefused or refusal.reason != ObjectOpRefusal.VECTOR_HISTORY_MEMORY:
             raise
-        logger.info("vector %s: the RAM rung ran out of memory (%s)", direction, refusal)
+        logger.info(
+            "vector %s: the RAM rung ran out of memory (%s): %s",
+            direction, refusal, doc_bytes.describe_error(refusal.__cause__),
+        )
         _drop_frames(refusal, outer)
     else:
         return None
