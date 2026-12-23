@@ -43,7 +43,7 @@ def _reason(idle_min: float, ttl: int, ctx: int, model: str) -> str:
     return (
         f"[{HOOK}] 閒置 {idle_min:.0f} 分鐘（cache TTL {ttl} 分，已冷）、context ≈{ctx // 1000}k tokens、"
         f"模型 {model}。現在送出 = 用 {alias} 全價重讀整段。較省的做法：\n"
-        f"  /model sonnet → /compact → /model {alias}  （不需要舊脈絡就 /clear）\n"
+        f"  /model sonnet → /compact → /model {alias} → /effort high  （切 sonnet 會把 effort 降成 medium，切回後務必重設；不需要舊脈絡就 /clear）\n"
         f"然後重送這句。要照樣送出：句首加 `{BYPASS}`。（關閉：CLAUDE_COLD_GATE_MODE=off）"
     )
 
@@ -88,19 +88,67 @@ def decide(prompt: str, payload: dict, records: list[dict], now: float, env: dic
     return mode, _reason(idle_min, ttl, last["context_tokens"], last["model"])
 
 
+def low_juice_warning(prompt: str, payload: dict, records: list[dict], env: dict) -> str | None:
+    """Warn when the main session's newest api-request ran below opus + high/xhigh."""
+    if str(env.get("CLAUDE_LOW_JUICE_WARN", "on")).strip().lower() == "off":
+        return None
+    if payload.get("agent_id"):
+        return None
+    text = prompt.strip()
+    if not text or kit.is_slash(text) or kit.is_harness_text(text):
+        return None
+    if kit.pending_scheduler_call(records) or kit.is_replayed_prompt(text, records):
+        return None
+    last_req = next(
+        (
+            rec
+            for rec in reversed(records)
+            if rec.get("type") == "api-request"
+            and str(rec.get("querySource") or "").startswith("repl_main_thread")
+        ),
+        None,
+    )
+    if not last_req:
+        return None
+    params = last_req.get("params") or {}
+    model = str(params.get("model") or "")
+    effort = str((params.get("output_config") or {}).get("effort") or "")
+    low_model = bool(model) and not re.search(r"opus|fable", model, re.I)
+    low_effort = effort.lower() in {"low", "medium"}
+    if not (low_model or low_effort):
+        return None
+    return (
+        f"[{HOOK}:juice] 主 session 上一輪跑在 {model or '?'} / effort={effort or '?'}（低於建議的 opus + high/xhigh）。"
+        "若非刻意省額度，請執行 /model opus 與 /effort high。（關閉提醒：CLAUDE_LOW_JUICE_WARN=off）"
+    )
+
+
 def main() -> int:
     payload = kit.read_payload()
     if payload is None:
         return kit.fail_open(HOOK, "hook input is not JSON")
     try:
         records = kit.tail_records(payload.get("transcript_path"))
-        verdict, reason = decide(str(payload.get("prompt") or ""), payload, records, time.time(), dict(os.environ))
+        prompt_text = str(payload.get("prompt") or "")
+        env = dict(os.environ)
+        verdict, reason = decide(prompt_text, payload, records, time.time(), env)
+        juice_warn = low_juice_warning(prompt_text, payload, records, env)
     except Exception as exc:  # the gate never locks a session
         return kit.fail_open(HOOK, f"{exc.__class__.__name__}: {exc}")
     if verdict == "block":
         return kit.block_prompt(reason)
     if verdict == "context":
-        return kit.add_context("UserPromptSubmit", reason)
+        out: dict = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": reason,
+            }
+        }
+        if juice_warn:
+            out["systemMessage"] = juice_warn
+        return kit.emit(out)
+    if juice_warn:
+        return kit.emit({"systemMessage": juice_warn})
     return 0
 
 

@@ -230,6 +230,37 @@ def test_a_pinned_miss_is_review_only_when_the_agent_touched_that_findings_files
     assert ignored["verdict"] == "FAIL" and ignored["missed"] == ["a.py::test_alias"]
 
 
+def test_test_files_the_agent_added_are_run_with_its_own_tests():
+    # orch-fix-le1 added test_vector_reentrancy_history_redo.py; the grader never ran it
+    hidden = ["test_scripts/test_doc_bytes.py"]
+    untracked = ["test_scripts/test_new_redo.py", "test_scripts/helper.py", "notes/test_x.py",
+                 "test_scripts/test_doc_bytes.py", "test_scripts/sub/test_deep.py"]
+    assert exam.own_test_files(hidden, untracked) == ["test_scripts/test_doc_bytes.py", "test_scripts/test_new_redo.py"]
+
+
+def test_the_summary_line_is_pytests_result_even_when_qt_prints_after_it():
+    # real log orch-fix-le1 2026-12-09: the Qt warning came after pytest's line and hid "15 passed"
+    qprocess = 'QProcess: Destroyed while process ("C:\\\\Python312\\\\python.exe") is still running.'
+    assert exam.pytest_summary(f"...\n15 passed in 18.12s\n{qprocess}\n") == "15 passed in 18.12s"
+    assert exam.pytest_summary("F.\n1 failed, 52 passed, 1 skipped in 2.64s\n") == "1 failed, 52 passed, 1 skipped in 2.64s"
+    assert exam.pytest_summary(f"ImportError: DLL load failed\n{qprocess}") == qprocess  # no result line: last line
+    assert exam.pytest_summary("") == ""
+
+
+def test_a_stretch_test_the_findings_never_name_is_reported_but_never_fails_the_run():
+    expected = {"a.py::test_oom[exc5]": "F1", "a.py::test_oom[exc6]": "F1"}
+    kw = {"pinned": {}, "regression_failed": [], "stretch": ["test_oom[exc6]"]}
+    score = exam.score_fix({"a.py::test_oom[exc5]": "passed", "a.py::test_oom[exc6]": "failed"}, expected, **kw)
+    assert score["verdict"] == "PASS" and score["missed"] == []
+    assert score["stretch_missed"] == ["a.py::test_oom[exc6]"]
+    assert score["by_finding"]["F1"] == {"passed": 1, "total": 2}  # still visible in the table
+    # a named variant failing is a real miss, stretch or not
+    failed = exam.score_fix({"a.py::test_oom[exc5]": "failed", "a.py::test_oom[exc6]": "passed"}, expected, **kw)
+    assert failed["verdict"] == "FAIL" and failed["missed"] == ["a.py::test_oom[exc5]"]
+    assert exam.score_fix({"a.py::test_oom[exc5]": "passed", "a.py::test_oom[exc6]": "passed"}, expected,
+                          **kw)["stretch_missed"] == []
+
+
 def test_build_refuses_an_output_inside_the_source_repo(source):
     repo, kit = source
     with pytest.raises(exam.ExamError, match="inside"):

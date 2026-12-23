@@ -42,6 +42,13 @@ STRIP_RE = re.compile(
     r"|沒(?:有)?(?:要|需要|在|去|照[^，,。！？\n]{0,10})?等你(?:決定|確認|回覆)?"
     r"|(?:沒(?:有)?|不|不會|並未)替你(?:選|決定|批准|核准|確認)"
     r"|(?:原本|本來)(?:就)?由你(?:掌握|控制)"
+    r"|已(?:記錄|登記|記下|收到)你(?:選|決定|同意|確認|回覆)[^，,。！？?!\n]{0,12}"
+    r"|不等你(?:的)?(?:答覆|回覆|決定|確認|指示)?"
+    r"|(?:沒(?:有)?|不|不會|並未)(?:要你|請你)(?:選|決定|確認|回覆|批准|核准)?"
+    r"|在?你(?:回覆|答覆|決定|確認)(?:之)?前"
+    r"|(?<!你)(?<!請)(?:(?:完成後|到時|之後|屆時)?我(?:會|再)[^。！？?!\n]{0,24}?(?:再)?|依[^，,。！？?!\n]{1,12}?|先[^，,。！？?!\n]{1,12}?再)決定要不要"
+    r"|(?:（|\()OA-\d{8}-\d{2}(?:）|\))[^。！？?!\n]{0,12}?(?:仍在|還在|仍|還|這項要|要)?等你(?:回覆|答覆|決定)"
+    r"|由你(?:自己|自行|手動)"
 )
 STRIP_EN_RE = re.compile(r"\b(?:no|nothing)\b[^.?!\n]{0,40}\bneeds? your\b", re.I)
 
@@ -143,6 +150,8 @@ def decide(message: str, *, stop_hook_active: bool, allowed: set[str]) -> str | 
         "This guard only checks your wording — do NOT use this retry to start unrequested "
         "work, edits, or background tasks; if the owner only asked a question or status, "
         "just rewrite the reply without the ask and stop. "
+        "However, if an active lane has an authorized, ungated next step you were about to "
+        "dispatch, never claim '接下來我做…' while going idle without actually dispatching it. "
         "For each one: if it is internal (I: mechanism, data structure, threshold, which model) or "
         "process (P), decide it yourself and log it in plans/<feature>-decisions.md; do not ask. "
         "Lane commits and gated pushes under §3.8 are standing, not questions. If it changes what the "

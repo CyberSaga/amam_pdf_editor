@@ -340,10 +340,21 @@ class Runner:
         except subprocess.TimeoutExpired:
             text, code = f"timeout after {PYTEST_TIMEOUT} s", -1
         xml.with_suffix(".log").write_text(text, encoding="utf-8")
-        tail = [line for line in text.strip().splitlines() if line.strip()][-1:] or [""]
         cases = junit_cases(xml, rel_file) if xml.is_file() else {}
-        return {"file": rel_file, "exit": code, "summary": tail[0][:200], "cases": cases,
+        return {"file": rel_file, "exit": code, "summary": pytest_summary(text)[:200], "cases": cases,
                 "seconds": round(time.time() - started, 1)}
+
+
+_PYTEST_RESULT_RE = re.compile(r"^=*\s*\d+ (?:passed|failed|error|errors|skipped|deselected)\b.* in [\d.]+s")
+
+
+def pytest_summary(text: str) -> str:
+    """pytest's own result line; Qt can print warnings after it, so the last line is only the fallback."""
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    for line in reversed(lines):
+        if _PYTEST_RESULT_RE.match(line):
+            return line.strip("= ")
+    return lines[-1] if lines else ""
 
 
 def run_files(runner: Runner, ws: Path, files: list[str], into: Path) -> list[dict]:
@@ -371,13 +382,16 @@ def finding_of(node: str, rules: list[dict]) -> str:
 
 def score_fix(outcomes: dict[str, str], expected: dict[str, str], *, pinned: dict[str, str],
               regression_failed: list[str], touched: set[str] | None = None,
-              finding_files: dict[str, list[str]] | None = None) -> dict:
+              finding_files: dict[str, list[str]] | None = None, stretch: list[str] | None = None) -> dict:
     """Per finding: how many discriminating tests (red on the start, green on the answer) pass now.
+
+    A STRETCH test checks something the findings never name (a variant only a scan of the library would show): a
+    miss is reported in ``stretch_missed`` and does not fail the run.
 
     A failing PINNED test (it asserts one particular fix) is "needs review" only when the agent changed the
     finding's files: an agent that left them alone simply missed the finding."""
     by_finding: dict[str, dict[str, int]] = {}
-    missed, needs_review = [], []
+    missed, needs_review, stretch_missed = [], [], []
     for node, finding in expected.items():
         slot = by_finding.setdefault(finding, {"passed": 0, "total": 0})
         slot["total"] += 1
@@ -385,6 +399,8 @@ def score_fix(outcomes: dict[str, str], expected: dict[str, str], *, pinned: dic
         worked_on = touched is None or not files or bool(set(files) & touched)
         if outcomes.get(node) == "passed":
             slot["passed"] += 1
+        elif any(key in node for key in stretch or ()):
+            stretch_missed.append(node)
         elif any(key in node for key in pinned) and worked_on:
             needs_review.append(node)
         else:
@@ -396,7 +412,7 @@ def score_fix(outcomes: dict[str, str], expected: dict[str, str], *, pinned: dic
     else:
         verdict = "PASS"
     return {"by_finding": by_finding, "missed": missed, "needs_review": needs_review,
-            "regression_failed": regression_failed, "verdict": verdict}
+            "stretch_missed": stretch_missed, "regression_failed": regression_failed, "verdict": verdict}
 
 
 def overall_verdict(task_verdict: str, audit_verdict: str) -> str:
@@ -449,6 +465,16 @@ def _answer_files(repo: Path, data: dict, rels: list[str]) -> dict[str, bytes]:
 def _patched_files(kit: Path, data: dict) -> list[str]:
     patch = (kit / data["start_patch"]).read_text(encoding="utf-8")
     return re.findall(r"^diff --git a/(\S+) b/", patch, re.M)
+
+
+def own_test_files(hidden: list[str], untracked: list[str]) -> list[str]:
+    """The exam's test files plus any top-level test_scripts/test_*.py the agent created."""
+    added = [r for r in untracked if re.fullmatch(r"test_scripts/test_[^/]+\.py", r) and r not in hidden]
+    return list(hidden) + sorted(added)
+
+
+def _untracked(ws: Path) -> list[str]:
+    return [r for r in _git(ws, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", "replace").split("\0") if r]
 
 
 def _agent_diff(ws: Path, base: str) -> str:
@@ -516,7 +542,7 @@ def _grade_fix(kit: Path, data: dict, ws: Path, repo: Path, results: Path, runne
     touched = {p for p in _git(ws, "diff", "--name-only", "-z", base).decode("utf-8", "replace").split("\0") if p}
     hidden = list(data["hidden_tests"])
     print("agent's own test files:")
-    own = run_files(runner, ws, hidden, results / "own")
+    own = run_files(runner, ws, own_test_files(hidden, _untracked(ws)), results / "own")
     saved = {rel: (ws / rel).read_bytes() for rel in hidden if (ws / rel).is_file()}
     for rel, blob in _answer_files(repo, data, hidden).items():
         (ws / rel).write_bytes(blob)
@@ -534,7 +560,7 @@ def _grade_fix(kit: Path, data: dict, ws: Path, repo: Path, results: Path, runne
     regression = [r["file"] for r in runs if r["file"] in data.get("regression_tests", []) and r["exit"] != 0]
     finding_files = {fid: meta.get("files", []) for fid, meta in data.get("findings", {}).items()}
     score = score_fix(outcomes, expected, pinned=data.get("pinned_tests", {}), regression_failed=regression,
-                      touched=touched, finding_files=finding_files)
+                      touched=touched, finding_files=finding_files, stretch=data.get("stretch_tests", []))
     if not expected:
         score["verdict"] = "UNCALIBRATED (run selfcheck first)"
     return {
@@ -586,7 +612,8 @@ def render(summary: dict, data: dict) -> str:
             slot = score["by_finding"].get(fid)
             cell = f"{slot['passed']}/{slot['total']}" if slot else "no hidden test (check agent.diff by hand)"
             lines.append(f"| {fid} {meta['severity']}: {meta['title'][:70]} | {cell} |")
-        lines += ["", f"- missed: {len(score['missed'])}", f"- needs review (pinned tests): {score['needs_review']}",
+        lines += ["", f"- missed: {len(score['missed'])}", f"- stretch missed (not named by the findings): {score.get('stretch_missed', [])}",
+                  f"- needs review (pinned tests): {score['needs_review']}",
                   f"- regression files failing: {score['regression_failed']}", "", "own tests:"]
         lines += [f"- {r['file']}: {r['summary']}" for r in summary["own_tests"]]
     elif summary["task"] == "review":
