@@ -8,7 +8,8 @@ other write entry refuses with WriteGateBusy before it touches anything; an OCR 
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -143,6 +144,7 @@ GATED_MODEL_METHODS: tuple[str, ...] = (
     "set_toc",
     "apply_pending_redactions",
     "apply_ocr_spans",
+    "clear_ocr_layer",
     "add_textbox",
     "add_image_object",
     "edit_text",
@@ -229,9 +231,13 @@ GATED_TOOL_METHODS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -> Any:
+@contextmanager
+def write_scope(gate: Any, name: str, lease: Lease | None = None) -> Iterator[None]:
+    """One gated write: refused before anything is touched while another transaction holds the document, and calls made
+    inside are admitted with its lease.  For a writer that is no method (``model.ocr_history``)."""
     if not isinstance(gate, DocumentWriteGate):
-        return call()
+        yield
+        return
     if lease is None and gate._admitted:
         lease = gate._admitted[-1]  # nested in a gated call: that call's lease
     gate.check(lease)
@@ -241,11 +247,16 @@ def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -
     gate.admissions += 1
     gate.touch()
     try:
-        return call()
+        yield
     finally:
         gate.admissions += 1
         gate.touch()
         gate._admitted.pop()
+
+
+def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -> Any:
+    with write_scope(gate, name, lease):
+        return call()
 
 
 def gated(fn: Any) -> Any:

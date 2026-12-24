@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import fitz
 
-from model import table_objects
+from model import ocr_history, table_objects
 from model.annot_geometry import annot_page_rect, raw_rect_to_page, set_annot_page_rect
 from model.font_stream_compaction import font_compaction_scope, insert_htmlbox_tracked
 from model.geometry import (
@@ -1952,6 +1952,7 @@ def _redact_and_restore_textbox_region(
         filtered_annots.append(saved)
     page.add_redact_annot(redact_rect)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+    ocr_history.revoke(model, page.number, [redact_rect])
     if filtered_annots:
         model.tools.annotation._restore_annots(page, filtered_annots)
     return True
@@ -2648,6 +2649,7 @@ def _delete_table_object(
         return _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
     page_idx = request.page_num - 1
     unrotated = table_objects.erase_table(doc[page_idx], table)
+    ocr_history.revoke(model, page_idx, [unrotated])
     model.block_manager.rebuild_page(page_idx, model.doc)
     _register_mutation(model, page_idx, unrotated)
     return True

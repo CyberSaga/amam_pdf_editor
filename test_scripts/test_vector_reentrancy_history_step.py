@@ -135,6 +135,7 @@ def _run(qapp, monkeypatch, tmp_path: Path, entry: str | None, phase: str, direc
         for sid in list(model.session_ids):
             model.activate_session(sid)
             model.command_manager.mark_saved()
+            model.tools.ocr.on_session_saved(sid)  # OCR text alone makes a session dirty (A4)
             model.edit_count = 0
             model.secure_save_required = False
         if view.isVisible():

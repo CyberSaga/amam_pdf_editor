@@ -28,6 +28,7 @@ import fitz
 # Optimizer internals live in `model/pdf_optimizer.py`.
 # `PDFModel` keeps the public facade stable and delegates to the internal module.
 from model import doc_bytes, pdf_object_ops, pdf_optimizer, pdf_text_edit, save_compaction, signed_append_save
+from model import ocr_history, ocr_layer
 from model import content_scan, fitz_setup, outline_ops, page_refs, pdf_content_ops, table_objects, xref_compaction
 from model.content_scan import StreamScan
 from model.navigation_graft import NavigationGraft
@@ -70,7 +71,7 @@ from model.text_block import (
     EditableSpan,
     TextBlockManager,
 )
-from model.text_block_parsing import compose_block_text_for_hit
+from model.text_block_parsing import compose_block_text_for_hit, indexed_blocks, is_ocr_block
 from model.geometry import (
     clamp_rect_to_page,
     rect_overlap_ratio,
@@ -98,7 +99,7 @@ from model.text_normalization import normalize_text, normalized_similarity
 from model.tools import ToolManager
 from model.tools.ocr_tool import _render_ocr_page
 from utils import object_probe_platform
-from utils.pdf_object_source import exact_set_key, xref_object_exact, xref_set_key_exact
+from utils.pdf_object_source import exact_set_key, xref_set_key_exact
 from utils.text_chars import css_font_family
 
 # [優化 1] 模組級正則預編譯：避免每次呼叫 _convert_text_to_html 時重新編譯，提升效能
@@ -1563,6 +1564,8 @@ class PDFModel:
         manager.write_gate = self.write_gate
         manager.history_executor = self._step_verified_history  # B7 drafts 6a: the verified vector undo/redo
         manager.on_mutated = self._sweep_history_files  # B7 drafts 6b (design 2.2): a real manager only
+        manager.step_scope = self._ocr_step_scope  # A4: a step runs on the page without its OCR layer
+        manager.on_recorded = self._ocr_recorded
         if session is not None:
             manager.owner_id = session.session_id
             manager.active_owner = self.get_active_session_id
@@ -1577,6 +1580,12 @@ class PDFModel:
         else:
             self._legacy_command_manager = value
         self._sweep_history_files()  # the replaced history is unreachable now (design 2.2, B-8)
+
+    def _ocr_step_scope(self, cmd: Any, direction: str, lease: Any = None) -> Any:
+        return ocr_history.history_step(self, cmd, direction, lease)
+
+    def _ocr_recorded(self, cmd: Any) -> None:
+        ocr_history.attach_revocations(self, cmd)
 
     @property
     def edit_count(self) -> int:
@@ -3608,11 +3617,13 @@ class PDFModel:
         if not self.doc or page_num < 1 or page_num > len(self.doc):
             return None
         page = self.doc[page_num - 1]
-        hit = self._get_text_info_at_point_unrotated(
-            page_num,
-            visual_to_unrotated_point(page, point),
-            allow_fallback=allow_fallback,
-        )
+        # allow_fallback: the hit is an edit target, and OCR text is none (A4)
+        with self.block_manager.without_ocr() if allow_fallback else nullcontext():
+            hit = self._get_text_info_at_point_unrotated(
+                page_num,
+                visual_to_unrotated_point(page, point),
+                allow_fallback=allow_fallback,
+            )
         return self._text_hit_to_visual(page, hit)
 
     @staticmethod
@@ -3906,7 +3917,7 @@ class PDFModel:
         if not selected_keys:
             return "", None
 
-        raw_blocks = content_text(page, "dict", flags=0).get("blocks", [])
+        raw_blocks = indexed_blocks(page)
         line_texts: list[str] = []
         line_rects: list[fitz.Rect] = []
         for key in sorted(selected_keys):
@@ -3916,7 +3927,7 @@ class PDFModel:
             )
             block_idx, line_idx = key
             raw_line = None
-            if 0 <= block_idx < len(raw_blocks):
+            if block_idx in raw_blocks:
                 block_lines = raw_blocks[block_idx].get("lines") or []
                 if 0 <= line_idx < len(block_lines):
                     raw_line = block_lines[line_idx]
@@ -4348,13 +4359,14 @@ class PDFModel:
         if not self.doc or page_idx < 0 or page_idx >= len(self.doc):
             return []
         bm = self.block_manager
-        if mode == "paragraph":
-            items = list(getattr(bm, "get_paragraphs", lambda _i: [])(page_idx) or [])
-        else:
-            runs: list = getattr(bm, "get_runs", lambda _i: [])(page_idx) or []
-            items = self._group_runs_for_targets(page_idx, runs)
-            if blocks_fallback and not items:
-                items = list(getattr(bm, "get_blocks", lambda _i: [])(page_idx) or [])
+        with getattr(bm, "without_ocr", nullcontext)():  # an outline is what a click can edit: no OCR text (A4)
+            if mode == "paragraph":
+                items = list(getattr(bm, "get_paragraphs", lambda _i: [])(page_idx) or [])
+            else:
+                runs: list = getattr(bm, "get_runs", lambda _i: [])(page_idx) or []
+                items = self._group_runs_for_targets(page_idx, runs)
+                if blocks_fallback and not items:
+                    items = list(getattr(bm, "get_blocks", lambda _i: [])(page_idx) or [])
         page = self.doc[page_idx]
         return [self._text_geometry_to_visual(page, item) for item in items]
 
@@ -4365,6 +4377,9 @@ class PDFModel:
         resolver = getattr(self, "_source_run_resolver", None)
         if resolver is None:
             resolver = self._source_run_resolver = SourceRunResolver()
+        if any(is_ocr_block(run.block_idx) for run in runs):  # a browse lookup: group the page's own runs, as an edit does
+            with self.block_manager.without_ocr():
+                runs = self.block_manager.get_runs(page_idx)
         return resolver.group_for_span(self.doc, page_idx, runs, span_id)
 
     def _group_runs_for_targets(self, page_idx: int, runs) -> list:
@@ -4498,6 +4513,7 @@ class PDFModel:
             rotate=int(page.rotation) % 360,
         )
 
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num], appends=True)
     def add_image_object(
         self,
         page_num: int,
@@ -4525,12 +4541,15 @@ class PDFModel:
         *,
         write_lease: Lease | None = None,
     ) -> int:
-        """Insert OCR-detected strings as invisible text (render_mode=3).
+        """Make OCR-detected strings the page's managed invisible text layer (render_mode=3).
 
         ``spans`` is a sequence of ``OcrSpan``-like objects with ``bbox``,
         ``text``, and ``confidence`` attributes. Bboxes are in visual page
         coordinates. Returns the number of spans actually written.
         The write-gate wrapper consumes ``write_lease`` before calling this method.
+
+        The layer replaces the page's earlier one and is no part of the undo history (A4, ``model.ocr_history``).
+        All or nothing: on an exception the page is what it was.
         """
         if not self.doc:
             return 0
@@ -4540,50 +4559,60 @@ class PDFModel:
             return 0
 
         page_idx = page_num - 1
-        page = self.doc[page_idx]
-        unrot_bounds = self._unrotated_page_rect(page)
-        page_rotation = int(page.rotation) % 360
 
-        inserted = 0
-        for span in spans:
+        def insert(page: fitz.Page, span: Any) -> tuple[str, tuple[float, float, float, float]] | None:
             text = (getattr(span, "text", "") or "").strip()
             if not text:
-                continue
+                return None
             bbox = getattr(span, "bbox", None)
             if bbox is None or len(bbox) != 4:
-                continue
+                return None
+            unrot_bounds = self._unrotated_page_rect(page)
+            page_rotation = int(page.rotation) % 360
 
             visual_rect = fitz.Rect(*bbox)
             unrot_rect = self._visual_rect_to_unrotated_rect(page, visual_rect)
             unrot_rect = clamp_rect_to_page(unrot_rect, unrot_bounds)
-            height = float(unrot_rect.height)
-            width = float(unrot_rect.width)
+            # the line as the reader sees it: on a turned page its height and its left end are other sides of unrot_rect
+            seen_rect = unrotated_to_visual_rect(page, unrot_rect)
+            height = float(seen_rect.height)
+            width = float(seen_rect.width)
             if height < 1.0 or width < 1.0:
-                continue
+                return None
 
             font_name = self._pick_ocr_font(text)
             font_size = max(1.0, height * 0.9)
-            baseline_x = float(unrot_rect.x0)
-            baseline_y = float(unrot_rect.y1 - height * 0.12)
 
             insert_text_page_space(
                 page,
-                fitz.Point(baseline_x, baseline_y),
+                visual_to_unrotated_point(page, fitz.Point(seen_rect.x0, seen_rect.y1 - height * 0.12)),
                 text,
                 fontname=font_name,
                 fontsize=font_size,
                 render_mode=3,
                 rotate=page_rotation,
             )
-            inserted += 1
+            return text, (unrot_rect.x0, unrot_rect.y0, unrot_rect.x1, unrot_rect.y1)
 
-        if inserted:
-            self.block_manager.rebuild_page(page_idx, self.doc)
-            self.mark_page_content_dirty(page_idx, fitz.Rect(page.rect))
-            self.edit_count += 1
-            logger.info("apply_ocr_spans page=%s inserted=%s", page_num, inserted)
-        return inserted
+        layer = ocr_layer.build(self.doc, self.doc.page_xref(page_idx), spans, insert)
+        if layer is None:
+            return 0
+        ocr_history.accept(self, page_idx, layer)
+        self.edit_count += 1
+        logger.info("apply_ocr_spans page=%s inserted=%s", page_num, len(layer.spans))
+        return len(layer.spans)
 
+    def clear_ocr_layer(self, page_num: int) -> bool:
+        """Remove the page's managed OCR text; ``False`` when it has none.  Undo and Redo do not bring it back."""
+        if not self.doc or page_num < 1 or page_num > len(self.doc):
+            raise ValueError(f"無效頁碼: {page_num}")
+        if ocr_history.page_layer(self, page_num - 1) is None:
+            return False
+        ocr_history.accept(self, page_num - 1, None)
+        self.edit_count += 1
+        return True
+
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num], appends=True)
     def add_textbox(
         self,
         page_num: int,
@@ -5012,8 +5041,8 @@ class PDFModel:
 
     def drain_pending_ocr(self) -> list[Applied | Deferred | Stale]:
         """Acknowledge only the completed prefix. A failed attempt leaves its head in place."""
-        if self._ocr_draining:
-            return []
+        if self._ocr_draining or ocr_history.busy(self):
+            return []  # a page being edited without its layer drains again when it is whole
         out: list[Applied | Deferred | Stale] = []
         self._ocr_draining = True
         try:
@@ -5047,36 +5076,7 @@ class PDFModel:
         doc = self.doc
         if not doc or not 1 <= page_num <= len(doc):
             return Stale("page gone")
-        page_idx = page_num - 1
-        page = doc[page_idx]
-        kind, contents = doc.xref_get_key(page.xref, "Contents")
-        # MuPDF appends to /Contents arrays in place. Give this page a private array when another page could share it.
-        array_xref = int(contents.split()[0]) if kind == "xref" else 0
-        array = xref_object_exact(doc, array_xref) if array_xref and not doc.xref_is_stream(array_xref) else None
-        private_contents = array if array is not None and array.startswith("[") else None
-        edits, protected = len(self.pending_edits), page_idx in self.fidelity_protected_pages
-        edit_count = self.edit_count
-        try:
-            if private_contents is not None:
-                xref_set_key_exact(doc, page.xref, "Contents", private_contents)
-            inserted = self.apply_ocr_spans(page_num, spans, write_lease=lease)
-            if private_contents is not None and not inserted:
-                xref_set_key_exact(doc, page.xref, "Contents", contents)
-            return Applied(inserted)
-        except Exception:
-            try:
-                if doc.xref_get_key(page.xref, "Contents") != (kind, contents):
-                    xref_set_key_exact(doc, page.xref, "Contents", contents)
-                self.block_manager.mark_page_stale(page_idx)
-                del self.pending_edits[edits:]
-                if protected:
-                    self.fidelity_protected_pages.add(page_idx)
-                if self.edit_count != edit_count:
-                    self.edit_count = edit_count
-            except Exception:
-                self.vector_editing_blocked = "OCR write recovery failed"
-                logger.exception("could not undo the failed OCR write on page %s", page_num)
-            raise
+        return Applied(self.apply_ocr_spans(page_num, spans, write_lease=lease))  # all or nothing (ocr_history.accept)
 
     def verify_vector_digest(self, table: Any) -> bool:
         """A fresh whole-document pass equals ``table`` (a ``DigestTable`` or a stored ``PackedTable``); a mismatch
@@ -5794,18 +5794,23 @@ class PDFModel:
         (``ObjectOpRefusal.ANALYSING``); each is returned once."""
         return content_scan.take_verification_requests()
 
+    @ocr_history.on_base_page(lambda request: [request.source_page, request.destination_page], appends=True, refuses=True)
     def move_object(self, request: MoveObjectRequest) -> bool:
         return pdf_object_ops.move_object(self, request)
 
+    @ocr_history.on_base_page(lambda request: [request.page_num], appends=True, refuses=True)
     def rotate_object(self, request: RotateObjectRequest) -> bool:
         return pdf_object_ops.rotate_object(self, request)
 
+    @ocr_history.on_base_page(lambda request: [request.page_num], refuses=True)
     def delete_object(self, request: DeleteObjectRequest) -> bool:
         return pdf_object_ops.delete_object(self, request)
 
+    @ocr_history.on_base_page(lambda requests: [request.page_num for request in requests], refuses=True)
     def delete_objects_atomic(self, requests: list[DeleteObjectRequest]) -> bool:
         return pdf_object_ops.delete_objects_atomic(self, requests)
 
+    @ocr_history.on_base_page(lambda request: [request.page_num], appends=True, refuses=True)
     def resize_object(self, request: ResizeObjectRequest) -> bool:
         return pdf_object_ops.resize_object(self, request)
 
@@ -6435,6 +6440,13 @@ class PDFModel:
         # Open the replacement first: a bad snapshot must not leave the session
         # on a closed handle (an in-memory doc holds no file lock to release).
         fresh = self._reauthenticate_if_needed(fitz.open("pdf", snapshot_bytes))
+        if restore_tool_state:  # else: a merge result, whose pages already carry their current OCR text
+            try:
+                state, snapshot_epoch = getattr(snapshot_bytes, "page_state", None), getattr(snapshot_bytes, "xref_epoch", None)
+                ocr_history.compose(self, fresh, state, snapshot_epoch, rollback=True)  # A4: history never rewinds OCR
+            except BaseException:
+                fresh.close()
+                raise
         doc.close()
         self.doc = fresh
         # B7 drafts 6c (C-6): a handle the session made from its own serialization runs no ExtGState file proof (the
@@ -6753,7 +6765,10 @@ class PDFModel:
             raise TypeError("page restore requires a PageSnapshot")
         # typed bind; callers guarantee an open doc here (undo/rollback path)
         doc: fitz.Document = self.doc
-        restore_page_graph(doc, page_num_0based, snapshot, xref_epoch=self.xref_epoch)
+        epoch = self.xref_epoch
+        ocr_history.restore_page(
+            self, page_num_0based, lambda: restore_page_graph(doc, page_num_0based, snapshot, xref_epoch=epoch)
+        )
 
     def _build_insert_css(
         self,
@@ -6840,11 +6855,12 @@ class PDFModel:
         cleaned = 0
         for page_idx in sorted(unique_pages - skipped):
             if 0 <= page_idx < len(self.doc):
-                try:
-                    self.doc[page_idx].clean_contents()
-                    cleaned += 1
-                except Exception as e:
-                    logger.warning(f"clean_contents 失敗（頁面 {page_idx + 1}）: {e}")
+                with ocr_history.rewriting(self, page_idx):
+                    try:
+                        self.doc[page_idx].clean_contents()
+                        cleaned += 1
+                    except Exception as e:
+                        logger.warning(f"clean_contents 失敗（頁面 {page_idx + 1}）: {e}")
         logger.debug(
             f"apply_pending_redactions: 已清理 {cleaned}/{len(unique_pages)} 頁的 content stream"
         )
@@ -6963,6 +6979,7 @@ class PDFModel:
     def _resolve_effective_target_mode(self, *args, **kwargs):
         return pdf_text_edit._resolve_effective_target_mode(self, *args, **kwargs)
 
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num])
     def edit_text(self, page_num: int, rect: fitz.Rect, new_text: str,
                   font: str = "helv", size: float = 12.0,
                   color: tuple = (0.0, 0.0, 0.0),
@@ -7733,6 +7750,7 @@ class PDFModel:
         # unsigned save-back must not append and keep it in an earlier
         # revision (CF17).  No secure latch: garbage=1 keeps the numbering.
         self.note_saved_content_replaced()
+        ocr_history.page_replaced(self, idx)  # the raster is drawn at another angle: its OCR text no longer fits
         try:
             self.block_manager.rebuild_page(idx, self.doc)
         except Exception:

@@ -15,8 +15,13 @@ This module is the single chokepoint that replaces it:
 * :func:`capture_page_graph` records the page object plus every object
   reachable from it (never up through ``/Parent`` or a structure ``/P``, and
   never into other pages / the page tree / the catalog) as
-  ``(xref, object text, raw stream bytes)`` triples;
-* :func:`restore_page_graph` writes those objects back at the SAME xrefs.
+  ``(xref, object text, raw stream bytes)`` triples, with the generation number
+  each has in the cross-reference table;
+* :func:`restore_page_graph` writes those objects back at the SAME xrefs and
+  generations: ``Document.update_object`` gives an object generation 0 when it
+  was free (a full save frees what an operation replaced) or not yet written
+  through this handle, and the page still names it ``4 1 R``.  MuPDF finds an
+  object by its number alone; other readers find nothing there.
   There is no graft fallback anywhere: when an in-place restore is impossible
   (the live document was renumbered since the capture) it raises
   :class:`PageSnapshotStale` BEFORE any write, the same zero-mutation contract
@@ -34,9 +39,12 @@ from __future__ import annotations
 import logging
 import re
 import struct
+from collections.abc import Mapping
+from typing import Any
 
 import fitz
 
+from model.ocr_layer import base_page_text
 from model.text_commit.cid_fonts import PdfRef, parse_pdf_value
 from utils.pdf_object_source import xref_object_exact
 from utils.pymupdf_refs import sync_open_pages
@@ -48,9 +56,9 @@ PAGE_SNAPSHOT_MAX_OBJECTS = 100_000
 PAGE_SNAPSHOT_MAX_XREF_GROWTH = 4_000_000
 _STRUCTURAL_TYPES = frozenset({"/Page", "/Pages", "/Catalog"})
 
-_MAGIC = b"PGSNAP1\x00"
+_MAGIC = b"PGSNAP2\x00"
 _HEADER = struct.Struct("<qII")
-_RECORD = struct.Struct("<IIq")
+_RECORD = struct.Struct("<IIIq")
 
 _RE_PARENT = re.compile(r"/Parent\s+\d+\s+\d+\s+R")
 _RE_P = re.compile(r"/P\s+\d+\s+\d+\s+R")
@@ -78,7 +86,7 @@ class PageSnapshot(bytes):
     holding a page's object graph.
 
     Layout: ``MAGIC`` + ``<qII xref_epoch page_xref n_records`` then per record
-    ``<IIq xref len(obj) raw_len|-1`` + obj (utf-8, surrogatepass) + raw.
+    ``<IIIq xref generation len(obj) raw_len|-1`` + obj (utf-8, surrogatepass) + raw.
     Everything lives in the bytes: no instance attributes.
     """
 
@@ -90,14 +98,17 @@ class PageSnapshot(bytes):
         page_xref: int,
         xref_epoch: int,
         records: list[tuple[int, str, bytes | None]],
+        generations: Mapping[int, int] | None = None,
     ) -> PageSnapshot:
+        """``generations``: xref -> generation, for the records where it is not 0."""
+        known = generations or {}
         parts: list[bytes] = [
             _MAGIC,
             _HEADER.pack(int(xref_epoch), int(page_xref), len(records)),
         ]
         for xref, obj, raw in records:
             obj_b = obj.encode("utf-8", "surrogatepass")
-            parts.append(_RECORD.pack(int(xref), len(obj_b), -1 if raw is None else len(raw)))
+            parts.append(_RECORD.pack(int(xref), known.get(xref, 0), len(obj_b), -1 if raw is None else len(raw)))
             parts.append(obj_b)
             if raw is not None:
                 parts.append(raw)
@@ -121,7 +132,7 @@ class PageSnapshot(bytes):
         pos = len(_MAGIC) + _HEADER.size
         out: list[tuple[int, str, bytes | None]] = []
         for _ in range(count):
-            xref, obj_len, raw_len = _RECORD.unpack_from(self, pos)
+            xref, _generation, obj_len, raw_len = _RECORD.unpack_from(self, pos)
             pos += _RECORD.size
             obj = bytes(self[pos : pos + obj_len]).decode("utf-8", "surrogatepass")
             pos += obj_len
@@ -131,6 +142,32 @@ class PageSnapshot(bytes):
                 pos += raw_len
             out.append((xref, obj, raw))
         return tuple(out)
+
+    def generations(self) -> dict[int, int]:
+        """xref -> generation of every record."""
+        _epoch, _page, count = self._header()
+        pos = len(_MAGIC) + _HEADER.size
+        out: dict[int, int] = {}
+        for _ in range(count):
+            xref, generation, obj_len, raw_len = _RECORD.unpack_from(self, pos)
+            out[xref] = generation
+            pos += _RECORD.size + obj_len + max(0, raw_len)
+        return out
+
+
+# ------------------------------------------------------------------ generations
+
+
+def _entry(doc: fitz.Document, xref: int) -> Any:
+    """The live cross-reference entry (a view into MuPDF's table), ``None`` when there is none."""
+    return fitz.mupdf.ll_pdf_get_xref_entry_no_change(fitz._as_pdf_document(doc).m_internal, xref)
+
+
+def object_generation(doc: fitz.Document, xref: int) -> int:
+    """The generation a reference to ``xref`` must name.  An object in an object stream always has 0 (its entry keeps
+    the index in that stream in the same field), and a free number has none: 0."""
+    entry = _entry(doc, xref)
+    return int(entry.gen) if entry is not None and str(entry.type) == "n" else 0
 
 
 # ---------------------------------------------------------------------- capture
@@ -153,16 +190,20 @@ def _collect_refs(value: object, out: list[int]) -> None:
 
 
 def capture_page_graph(doc: fitz.Document, page_index: int, *, xref_epoch: int) -> PageSnapshot:
-    """Snapshot the page object and everything reachable from it."""
+    """Snapshot the page object and everything reachable from it.
+
+    The page as it reads WITHOUT its managed OCR layer (``model.ocr_layer``, A4): undo history never holds that text.
+    """
     try:
         root = int(doc.page_xref(page_index))
         length = int(doc.xref_length())
         records: list[tuple[int, str, bytes | None]] = []
+        generations: dict[int, int] = {}
         seen: set[int] = {root}
         stack: list[int] = [root]
         while stack:
             xref = stack.pop()
-            obj = xref_object_exact(doc, xref)
+            obj = base_page_text(doc, xref) if xref == root else xref_object_exact(doc, xref)
             if obj.strip() == "null":
                 continue
             is_stream = bool(doc.xref_is_stream(xref))
@@ -183,6 +224,7 @@ def capture_page_graph(doc: fitz.Document, page_index: int, *, xref_epoch: int) 
                 continue
             raw = doc.xref_stream_raw(xref) if is_stream else None
             records.append((xref, obj, raw))
+            generations[xref] = object_generation(doc, xref)
             if len(records) > PAGE_SNAPSHOT_MAX_OBJECTS:
                 raise PageSnapshotError("budget")
             # Reverse so the first ref is visited first (stable capture order).
@@ -190,7 +232,7 @@ def capture_page_graph(doc: fitz.Document, page_index: int, *, xref_epoch: int) 
                 if 0 < ref < length and ref not in seen:
                     seen.add(ref)
                     stack.append(ref)
-        return PageSnapshot.build(root, xref_epoch, records)
+        return PageSnapshot.build(root, xref_epoch, records, generations)
     except PageSnapshotError:
         raise
     except (RuntimeError, ValueError, IndexError, fitz.mupdf.FzErrorBase) as exc:
@@ -221,7 +263,17 @@ def _live_parent_xref(doc: fitz.Document, page_xref: int) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _write_record(doc: fitz.Document, xref: int, obj: str, raw: bytes | None) -> None:
+def _write_record(doc: fitz.Document, xref: int, obj: str, raw: bytes | None, generation: int) -> None:
+    _write_object(doc, xref, obj, raw)
+    if object_generation(doc, xref) != generation:
+        entry = _entry(doc, xref)
+        if entry is not None and str(entry.type) == "n":  # elsewhere the field means something else
+            entry.gen = generation
+        if object_generation(doc, xref) != generation:
+            raise RuntimeError(f"generation restore verification failed xref={xref}")
+
+
+def _write_object(doc: fitz.Document, xref: int, obj: str, raw: bytes | None) -> None:
     # Callers pass exact source text in ``obj`` (``xref_object_exact``: the
     # snapshot records, the signed append replay) and every read here is exact:
     # ``xref_object`` text renames a name that holds a literal backslash-u
@@ -264,6 +316,7 @@ def restore_page_graph(
     """
     try:
         records = snapshot.records()
+        generations = snapshot.generations()
         snap_epoch = snapshot.xref_epoch
         snap_page = snapshot.page_xref
     except (PageSnapshotError, struct.error, UnicodeError) as exc:
@@ -293,7 +346,7 @@ def restore_page_graph(
     # record the live document already holds byte-equal is neither written
     # again nor rolled back: ``_write_record`` would only re-read and compare
     # it, and nothing between this pass and the writes touches an existing slot.
-    prior: list[tuple[int, str, bytes | None]] = []
+    prior: list[tuple[int, str, bytes | None, int]] = []
     unchanged: set[int] = set()
     for xref, obj, raw in records:
         if xref >= length:
@@ -311,21 +364,22 @@ def restore_page_graph(
             # orphan every object packed in it.
             raise PageSnapshotStale(f"slot holds an object/xref stream since the snapshot xref={xref}")
         live_raw = doc.xref_stream_raw(xref) if live_stream else None
-        if live_obj == obj and live_raw == raw:
+        live_generation = object_generation(doc, xref)
+        if live_obj == obj and live_raw == raw and live_generation == generations[xref]:
             unchanged.add(xref)
         else:
-            prior.append((xref, live_obj, live_raw))
+            prior.append((xref, live_obj, live_raw, live_generation))
     while int(doc.xref_length()) <= max_xref:
         doc.get_new_xref()
     ordered = [rec for rec in records if rec[0] != snap_page] + [root_record]
     try:
         for xref, obj, raw in ordered:
             if xref not in unchanged:
-                _write_record(doc, xref, obj, raw)
+                _write_record(doc, xref, obj, raw, generations[xref])
     except Exception as exc:
-        for xref, obj, raw in prior:
+        for xref, obj, raw, generation in prior:
             try:
-                _write_record(doc, xref, obj, raw)
+                _write_record(doc, xref, obj, raw, generation)
             except Exception:  # best effort: keep putting the rest back
                 logger.exception("page snapshot rollback failed xref=%s", xref)
         logger.error("page snapshot restore failed (%s); page put back", type(exc).__name__)

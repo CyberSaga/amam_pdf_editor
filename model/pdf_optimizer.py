@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import fitz
 
 from model.doc_bytes import isolated_copy
+from model.ocr_layer import without_layer
 from utils.path_staging import replace_file, staging_sibling
 from utils.pdf_object_source import exact_set_key
 
@@ -604,10 +605,11 @@ def apply_optimize_options(
 
     if options.content_cleanup and execution_profile.run_content_cleanup:
         for page_index in range(len(working_doc)):
-            try:
-                working_doc[page_index].clean_contents()
-            except Exception as exc:
-                logger.warning("clean_contents 失敗（頁面 %s）: %s", page_index + 1, model._safe_exc_message(exc))
+            with without_layer(working_doc, working_doc.page_xref(page_index)):  # it would melt the OCR layer in (A4)
+                try:
+                    working_doc[page_index].clean_contents()
+                except Exception as exc:
+                    logger.warning("clean_contents 失敗（頁面 %s）: %s", page_index + 1, model._safe_exc_message(exc))
 
     if options.remove_metadata:
         with exact_set_key(working_doc):

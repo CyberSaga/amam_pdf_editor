@@ -400,6 +400,7 @@ def _run_transaction(qapp, monkeypatch, tmp_path, entry, phase, *, fault="none",
         for sid in list(model.session_ids):  # leave nothing dirty so closing the window asks no question
             model.activate_session(sid)
             model.command_manager.mark_saved()
+            model.tools.ocr.on_session_saved(sid)  # OCR text alone makes a session dirty (A4)
             model.edit_count = 0
             model.secure_save_required = False
         if view.isVisible():

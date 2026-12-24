@@ -179,8 +179,9 @@ def test_notification_failure_cannot_reapply_an_acknowledged_head(scan):
     scan.drain_pending_ocr()
     scan.drain_pending_ocr()
     assert scan.pending_ocr_count == 0
-    assert scan.doc[1].get_text().split() == ["first", "second"]
-    assert receipts == [["first"], ["first", "second"]]
+    # each result was written once, in order; the page holds the one accepted last (A4: one managed layer per page)
+    assert receipts == [["first"], ["second"]]
+    assert scan.doc[1].get_text().split() == ["second"]
 
 
 @pytest.mark.parametrize("shared_contents", [False, True], ids=["private-contents", "shared-contents"])

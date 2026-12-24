@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 import fitz
 
-from model import doc_bytes
+from model import doc_bytes, ocr_history
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
 from model.vector_paths import commit_state as cs
 from model.vector_paths.edit import VectorPlan
@@ -891,6 +891,10 @@ def _attempt(
             if mismatches or _repaired(source) != gate.repaired_at_start:
                 logger.warning("vector commit rejected: the draft differs from the published document: %s", mismatches[:20])
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+
+            # A4: verified as written; only now the page's OCR layer lets go of the streams the delete replaced (it
+            # names the base content, so they would stay in the saved file).  The record keeps the verified image.
+            ocr_history.settle_draft(model, doc, page_num - 1)
 
             # ---- prepare history and index privately, then the one swap: nothing below yields
             if command is not None:

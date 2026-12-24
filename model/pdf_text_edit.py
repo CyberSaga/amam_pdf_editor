@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import fitz
 
+from model import ocr_history
 from model.edit_commands import EditTextResult, MaintenanceBook
 from model.edit_requests import RebuildConsent, SourceShowRef, StyleOverrides, UnkeepableGlyph
 from model.font_stream_compaction import font_compaction_scope, insert_htmlbox_tracked
@@ -47,6 +48,7 @@ from model.page_content_text import content_text, content_textpage
 from model.pdf_object_ops import sync_textbox_markers_after_text_edit, textbox_page_words
 from model.rtl_text import contains_rtl, grows_right_to_left
 from model.text_block import EditableSpan, TextBlock, rotation_degrees_from_dir
+from model.text_block_parsing import indexed_blocks, is_ocr_block
 from model.text_commit.dto import (
     CommitOutcome,
     CommitStatus,
@@ -1636,13 +1638,9 @@ def _push_down_overlapping_text(
     # only read it -- so a second extraction would return the same dict.
     _glyphs_before = _glyphs_from_rawdict(raw_glyphs)
     _pushed_blocks = {block_idx for _bbox, block_idx, _block, _dy in plan}
-    _redaction = _redact_owned_glyphs(
-        page,
-        _glyphs_before,
-        [g for g in _glyphs_before if g.block_idx in _pushed_blocks],
-        redact_rects,
-        _pd_flags,
-    )
+    _owned = [g for g in _glyphs_before if g.block_idx in _pushed_blocks]
+    _redaction = _redact_owned_glyphs(page, _glyphs_before, _owned, redact_rects, _pd_flags)
+    ocr_history.revoke(model, page.number, [g.bbox for g in _owned if g.inked])
     if _redaction.survivors:
         raise TextEditRefused(
             TextEditRefusal.REDACTION_LEFT_SOURCE,
@@ -3188,14 +3186,16 @@ def _apply_redact_insert_body(
     _cluster_rects = [
         fitz.Rect(s.bbox) for s in resolve_result.overlap_cluster if not fitz.Rect(s.bbox).is_empty
     ]
+    _owned = _glyphs_owned_by_runs(
+        _glyphs_before, resolve_result.overlap_cluster, resolve_result.redact_rect
+    )
     _redaction = _redact_owned_glyphs(
         page,
         _glyphs_before,
-        _glyphs_owned_by_runs(
-            _glyphs_before, resolve_result.overlap_cluster, resolve_result.redact_rect
-        ),
+        _owned,
         _cluster_rects or [fitz.Rect(resolve_result.redact_rect)],
     )
+    ocr_history.revoke(model, page_idx, [g.bbox for g in _owned if g.inked])
     _survivors = _redaction.survivors
     if _survivors:
         logger.warning(
@@ -4368,7 +4368,7 @@ def _dict_line_for_runs(
     blocks = (
         dict_blocks
         if dict_blocks is not None
-        else content_text(page, "dict", flags=0).get("blocks", [])
+        else [block for index, block in indexed_blocks(page).items() if not is_ocr_block(index)]
     )
     if not (0 <= first.block_idx < len(blocks)):
         return None  # P3: index may be stale/shifted
@@ -4627,36 +4627,34 @@ def derive_tier0_preview_target(
     # Same boundary rule as ``edit_text``: displayed-space rect in, index space
     # for the resolve pipeline.
     rect = visual_to_unrotated_rect(page, fitz.Rect(rect))
-    effective_target_mode = model._resolve_effective_target_mode(
-        target_mode=target_mode,
-        target_span_id=target_span_id,
-        new_rect=None,
-        page_idx=page_idx,
-        rect=rect,
-        original_text=original_text,
-    )
-    resolve_status, resolve_result = model._resolve_edit_target(
-        page_num=page_num,
-        page_idx=page_idx,
-        page=page,
-        rect=rect,
-        new_text=original_text or "",
-        font="helv",
-        size=12.0,
-        color=(0.0, 0.0, 0.0),
-        original_text=original_text,
-        new_rect=None,
-        resolved_target_span_id=target_span_id,
-        effective_target_mode=effective_target_mode,
-        source_ref=source_ref,
-        check_no_change=False,
-    )
-    if resolve_status is not EditTextResult.SUCCESS or resolve_result is None:
-        return None
-    target = _tier0_target_from_resolve(model, page_idx, resolve_result)
-    if target is None:
-        return None
-    return target
+    with model.block_manager.without_ocr():  # the commit resolves on the page without its OCR layer (A4)
+        effective_target_mode = model._resolve_effective_target_mode(
+            target_mode=target_mode,
+            target_span_id=target_span_id,
+            new_rect=None,
+            page_idx=page_idx,
+            rect=rect,
+            original_text=original_text,
+        )
+        resolve_status, resolve_result = model._resolve_edit_target(
+            page_num=page_num,
+            page_idx=page_idx,
+            page=page,
+            rect=rect,
+            new_text=original_text or "",
+            font="helv",
+            size=12.0,
+            color=(0.0, 0.0, 0.0),
+            original_text=original_text,
+            new_rect=None,
+            resolved_target_span_id=target_span_id,
+            effective_target_mode=effective_target_mode,
+            source_ref=source_ref,
+            check_no_change=False,
+        )
+        if resolve_status is not EditTextResult.SUCCESS or resolve_result is None:
+            return None
+        return _tier0_target_from_resolve(model, page_idx, resolve_result)
 
 
 def _classify_tier0_candidate(

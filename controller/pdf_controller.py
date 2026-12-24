@@ -43,7 +43,7 @@ from model.object_requests import (
     ResizeObjectRequest,
     RotateObjectRequest,
 )
-from model import pdf_optimizer, table_objects, text_index_jobs
+from model import ocr_history, pdf_optimizer, table_objects, text_index_jobs
 from model.content_scan import INLINE_REFUSED
 from model.pdf_model import (
     DamagedSessionSaveError,
@@ -4986,12 +4986,13 @@ class PDFController:
             self.model.ensure_page_index_built(source_page)
             self.model.ensure_page_index_built(destination_page)
 
-            resolved_target_span_id = self._resolve_cross_page_move_source_span_id(
-                source_page=source_page,
-                source_rect=source_rect,
-                original_text=original_text,
-                target_span_id=target_span_id,
-            )
+            with self.model.block_manager.without_ocr():  # OCR text is no edit target
+                resolved_target_span_id = self._resolve_cross_page_move_source_span_id(
+                    source_page=source_page,
+                    source_rect=source_rect,
+                    original_text=original_text,
+                    target_span_id=target_span_id,
+                )
             if not resolved_target_span_id:
                 raise UserFacingEditError("找不到要移動的原始文字。")
 
@@ -5136,11 +5137,9 @@ class PDFController:
         """How many indexed runs on ``source_page`` carry exactly ``probe``."""
         if not probe:
             return 0
-        return sum(
-            1
-            for run in self.model.block_manager.get_runs(source_page - 1)
-            if _normalize_run_text(getattr(run, "text", "")) == probe
-        )
+        with self.model.block_manager.without_ocr():
+            runs = self.model.block_manager.get_runs(source_page - 1)
+        return sum(1 for run in runs if _normalize_run_text(getattr(run, "text", "")) == probe)
 
     def _resolve_cross_page_move_source_span_id(
         self,
@@ -6723,14 +6722,16 @@ class PDFController:
             if target is None:
                 coordinator.end_session()
             else:
-                session = open_preview_session(
-                    self.model.doc,
-                    page_idx,
-                    session_key,
-                    password=getattr(self.model, "password", None),
-                    max_tier=self._text_commit_settings().max_tier,
-                    serialize=self.model.serialize_document_bytes,
-                )
+                # the page as the commit will see it: without its OCR layer
+                with ocr_history.preview_source(self.model, page_idx) as (source, serialize):
+                    session = open_preview_session(
+                        source,
+                        page_idx,
+                        session_key,
+                        password=getattr(self.model, "password", None),
+                        max_tier=self._text_commit_settings().max_tier,
+                        serialize=serialize,
+                    )
                 if session is None:
                     # Encrypted document whose password is unavailable: no
                     # exact preview is possible. The live document is intact

@@ -23,13 +23,60 @@ from dataclasses import dataclass, field
 
 import fitz
 
-from model.page_content_text import content_text
+from model import ocr_layer
+from model.page_content_text import content_text, content_textpage
 from model.rtl_text import contains_rtl, first_strong_is_rtl
 from model.text_normalization import expand_ligatures as _expand_ligatures
 
 _RE_WS_STRIP = re.compile(r"\s+")
 logger = logging.getLogger(__name__)
 _BULLET_PREFIXES = ("- ", "* ", "• ", "▪ ", "● ")
+
+# The managed OCR layer (A4, ``model.ocr_layer``) is drawn before the page's own content and ends with a blank far
+# outside the page.  Its blocks are numbered from here, after the page's own, so a native block, run or paragraph has
+# the same id whether the layer is on the page (search, selection) or taken off it (every native edit).
+OCR_BLOCK_BASE = 1_000_000
+
+
+def is_ocr_block(block_idx: int) -> bool:
+    """The block belongs to the page's managed OCR layer: found and copied, never an edit target."""
+    return block_idx >= OCR_BLOCK_BASE
+
+
+def _ocr_block_count(page: fitz.Page, textpage: fitz.TextPage, blocks_raw: list[dict]) -> int:
+    """How many leading blocks of the extraction are the managed layer's (0: the page has none).
+
+    The closing blank lies outside the page, so the extracted dict leaves it out; its place is read from the text page,
+    whose block positions the dict keeps as ``number``."""
+    unit = abs(float(page.transformation_matrix.a) or float(page.transformation_matrix.b))
+    far = ocr_layer.SENTINEL_ORIGIN[0] * unit / 2
+    for position, block in enumerate(textpage.this):
+        if block.m_internal.type == fitz.mupdf.FZ_STEXT_BLOCK_TEXT and block.m_internal.bbox.x1 < far:
+            return sum(1 for b in blocks_raw if b["number"] < position)
+    return 0
+
+
+def _has_ocr_layer(page: fitz.Page) -> bool:
+    doc = getattr(page, "parent", None)
+    return bool(doc is not None and doc.is_pdf and ocr_layer.find(doc, page.xref) is not None)
+
+
+def numbered_blocks(
+    page: fitz.Page, textpage: fitz.TextPage, blocks_raw: list[dict]
+) -> list[tuple[int, int, dict]]:
+    """``(position, block index, block)`` of an extraction: the page's own blocks first, then the OCR blocks."""
+    count = _ocr_block_count(page, textpage, blocks_raw) if _has_ocr_layer(page) else 0
+    own = [(i, i - count, b) for i, b in enumerate(blocks_raw) if i >= count]
+    return own + [(i, OCR_BLOCK_BASE + i, blocks_raw[i]) for i in range(count)]
+
+
+def indexed_blocks(page: fitz.Page) -> dict[int, dict]:
+    """The page's ``dict`` blocks under the block indexes the text index gives them."""
+    if not _has_ocr_layer(page):
+        return dict(enumerate(content_text(page, "dict", flags=0).get("blocks", [])))
+    textpage = content_textpage(page, 0)
+    blocks_raw = content_text(page, "dict", textpage=textpage).get("blocks", [])
+    return {index: block for _position, index, block in numbered_blocks(page, textpage, blocks_raw)}
 
 
 def rotation_degrees_from_dir(dir_tuple) -> int:
@@ -1282,11 +1329,10 @@ def _dynamic_scan(
     doc: fitz.Document,
 ) -> TextBlock | None:
     page = doc[page_num]
-    blocks_raw = content_text(page, "dict", flags=0).get("blocks", [])
     temp_blocks: list[TextBlock] = []
 
-    for i, block in enumerate(blocks_raw):
-        if block.get("type") != 0:
+    for i, block in indexed_blocks(page).items():
+        if block.get("type") != 0 or is_ocr_block(i):
             continue
         if not fitz.Rect(block["bbox"]).intersects(rect):
             continue

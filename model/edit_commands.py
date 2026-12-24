@@ -8,8 +8,10 @@ import itertools
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import fitz
@@ -1809,6 +1811,16 @@ class CommandManager:
     # the duration of that preparation; None on every real manager, so a legacy record / execute / redo never spills.
     _spill_writer: SpillWriter | None = None
 
+    # A4 (model.ocr_history), bound by PDFModel.command_manager on a REAL manager: what runs around one legacy step (the
+    # page's OCR layer comes off and goes back on) and when a finished operation is recorded.
+    step_scope: Callable[[Any, str, Any], Any] | None = None  # (command, direction, the caller's lease)
+    on_recorded: Callable[[Any], Any] | None = None
+
+    def _step_scope(self, cmd: EditCommand, direction: str, lease: Any) -> Any:
+        if self.step_scope is None:
+            return nullcontext(SimpleNamespace(done=False))
+        return self.step_scope(cmd, direction, lease)
+
     def _notify_mutated(self) -> None:
         hook = self.on_mutated
         if hook is None:
@@ -1856,7 +1868,9 @@ class CommandManager:
         self._check_owner(cmd)
         self._stamp_owner(cmd)
         try:
-            executed = cmd.execute()
+            with self._step_scope(cmd, "execute", lease) as step:
+                executed = cmd.execute()
+                step.done = executed is not False
         finally:
             self.revision = next_revision()
         if executed is False:
@@ -1899,6 +1913,8 @@ class CommandManager:
         self._check_gate(lease)
         self._check_owner(cmd)
         self._stamp_owner(cmd)
+        if self.on_recorded is not None:
+            self.on_recorded(cmd)
         # All-or-nothing: a failure in dedup, trim or the redo discard puts the history back as it was, and the
         # publish flag is the last thing set, so a lease that THIS method publishes always has a complete record
         # behind it.  (A history-free vector commit also publishes its lease, at the draft swap, with no record:
@@ -2059,7 +2075,9 @@ class CommandManager:
                 logger.exception("after a published %s: the history's own tail failed", direction)
             return True
         try:
-            done = cmd.undo() if direction == "undo" else cmd.execute()
+            with self._step_scope(cmd, direction, lease) as step:
+                done = cmd.undo() if direction == "undo" else cmd.execute()
+                step.done = done is not False
         finally:
             self.revision = next_revision()
         if done is False:
