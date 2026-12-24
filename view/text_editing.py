@@ -1968,6 +1968,18 @@ class PreviewBackedInlineTextEditor(InlineTextEditor):
         self.plan_token_state_changed.emit()
         return True
 
+    def offer_shift(self, generation: int, token: str) -> None:
+        """The current text fits only if the paragraphs below move down."""
+        if generation == self._plan_generation:
+            self._shift_offer = (generation, token)
+            self.plan_token_state_changed.emit()
+
+    def current_shift_token(self) -> str | None:
+        offer = getattr(self, "_shift_offer", None)
+        if offer is None or offer[0] != self._plan_generation or self._preedit_text:
+            return None
+        return offer[1]
+
     def plan_rejection_reason(self) -> str | None:
         """The refusal code recorded for the CURRENT generation, else None."""
         rejection = self._plan_rejection
@@ -2518,6 +2530,22 @@ class TextEditManager:
             view.text_font.currentIndexChanged.connect(view._on_edit_font_family_changed)
             view._edit_font_family_connected = True
 
+    def fit_editor_to_raster(self, raster_height_px: int) -> None:
+        """Make the box as tall as a re-set paragraph's raster, never lower than
+        it opened, so a line the edit adds is on screen before Apply."""
+        view = self._view
+        editor = view.text_editor.widget() if view.text_editor else None
+        if editor is None or float(view.text_editor.rotation()) != 0.0:
+            return
+        height = max(int(getattr(editor, "_height", editor.height())), int(raster_height_px))
+        change = height - editor.height()
+        if change == 0:
+            return
+        editor.setFixedHeight(height)
+        # The page clamp of a drag holds the source span, not the added line.
+        view._editing_height_pad_px = max(0, int(view._editing_height_pad_px) + change)
+        self.refresh_text_editor_mask_color()
+
     def _install_editor_in_scene(
         self,
         editor: PreviewBackedInlineTextEditor,
@@ -2950,6 +2978,7 @@ class TextEditManager:
         reason: TextEditFinalizeReason = TextEditFinalizeReason.CLICK_AWAY,
         *,
         allow_rebuild: bool = False,
+        shift: bool = False,
     ) -> TextEditFinalizeResult | None:
         view = self._view
         if view._finalizing_text_edit:
@@ -2960,7 +2989,11 @@ class TextEditManager:
             return None
         view._finalizing_text_edit = True
         try:
-            result = self.finalize_text_edit_impl(reason, allow_rebuild=allow_rebuild)
+            result = (
+                self.finalize_text_edit_impl(reason, shift=True)
+                if shift
+                else self.finalize_text_edit_impl(reason, allow_rebuild=allow_rebuild)
+            )
             view._last_text_edit_finalize_result = result
             logger.debug(
                 "text edit finalize: reason=%s intent=%s outcome=%s delta=%s",
@@ -3119,11 +3152,49 @@ class TextEditManager:
             TextEditFinalizeReason.APPLY, allow_rebuild=True
         )
 
+    def has_changes(self) -> bool:
+        """Whether the open box holds anything that is not on the page yet."""
+        view, editor = self._view, self._live_editor()
+        if editor is None:
+            return False
+        original = editor.property("original_text")
+        return (
+            _editor_is_composing(editor)
+            or _normalize_for_edit_compare(editor.toPlainText())
+            != _normalize_for_edit_compare(original if original is not None else "")
+            or _editing_style_changed(view)
+            or _editing_position_changed(view)
+            or _editing_page_changed(view)
+        )
+
+    def _shift_token(self) -> str | None:
+        view = self._view
+        if (
+            _editing_style_changed(view)
+            or _editing_position_changed(view)
+            or _editing_page_changed(view)
+        ):
+            return None
+        token_of = getattr(self._live_editor(), "current_shift_token", None)
+        return token_of() if callable(token_of) else None
+
+    def shift_offered(self) -> bool:
+        """Whether "推開下方段落" would apply the current input."""
+        return self._shift_token() is not None
+
+    def request_shift(self) -> TextEditFinalizeResult | None:
+        """The explicit choice to make room by moving the paragraphs below: the
+        same request as Apply, bound to the candidate the preview proved."""
+        if not self.shift_offered():
+            return None
+        return self.finalize_text_edit(TextEditFinalizeReason.APPLY, shift=True)
+
     def finalize_text_edit_impl(
         self,
         reason: TextEditFinalizeReason = TextEditFinalizeReason.CLICK_AWAY,
         *,
         allow_rebuild: bool = False,
+        shift: bool = False,
     ) -> TextEditFinalizeResult:
         """``allow_rebuild`` is the explicit "改用重建文字…" consent (UI step
         10): an argument of THIS call only, never stored, so it cannot leak
@@ -3269,7 +3340,7 @@ class TextEditManager:
             self._teardown_editor()
             return _result(TextEditOutcome.NO_OP)
         else:
-            if not allow_rebuild and not self.apply_permitted():
+            if not allow_rebuild and not shift and not self.apply_permitted():
                 # Plan preview is on and the typed input has no verified
                 # preview yet: nothing may be committed.  (The explicit
                 # rebuild consent bypasses the token gate by design,
@@ -3303,6 +3374,8 @@ class TextEditManager:
                     if hasattr(editor, "current_plan_token") and not allow_rebuild
                     else None
                 )
+                if shift:
+                    plan_token = self._shift_token()
                 request = EditTextRequest(
                     page=session.edit_page + 1,
                     rect=session.original_rect,

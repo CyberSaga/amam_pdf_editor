@@ -94,8 +94,14 @@ def _build_fallback_rows(blocks_raw: list[dict]) -> list[FallbackRow]:
     return rows
 
 
-def extract_page_entry(page_num: int, page: fitz.Page) -> PageIndexEntry:
-    """Pure half of the index build: interpret ``page`` and return its entry."""
+def extract_page_entry(
+    page_num: int, page: fitz.Page, *, paragraph_grouping: bool = False
+) -> PageIndexEntry:
+    """Pure half of the index build: interpret ``page`` and return its entry.
+
+    ``paragraph_grouping`` (``TextCommitSettings``) regroups the paragraphs by
+    the visual line; blocks, runs and everything else stay the same.
+    """
     # Content only (F11-ANN-4): an annotation's appearance text is not an
     # editable block.  One interpretation serves both extractions.
     textpage = content_textpage(page, 0)
@@ -118,6 +124,11 @@ def extract_page_entry(page_num: int, page: fitz.Page) -> PageIndexEntry:
         page_spans.extend(_tbp._parse_spans(page_num, block_idx, block))
 
     paragraphs = _tbp._build_paragraphs(page_num, page_spans)
+    if paragraph_grouping:
+        from model.paragraph_evidence import page_evidence
+        from model.paragraph_grouping import regroup
+
+        paragraphs = regroup(paragraphs, page_spans, page_evidence(page, raw_blocks))
     run_map: dict[str, str] = {}
     for para in paragraphs:
         for run_id in para.run_ids:
@@ -370,6 +381,8 @@ def _check_entry(page_num: int, entry: PageIndexEntry) -> None:
 
 class TextBlockManager:
     def __init__(self):
+        #: ``TextCommitSettings.paragraph_grouping``; the model keeps it current.
+        self.paragraph_grouping = False
         self._index: dict[int, list[TextBlock]] = {}
         self._span_index: dict[int, list[EditableSpan]] = {}
         self._paragraph_index: dict[int, list[EditableParagraph]] = {}
@@ -506,7 +519,10 @@ class TextBlockManager:
         self._page_state.update(remapped_state)
 
     def _build_page_index(self, page_num: int, page: fitz.Page) -> None:
-        self.install_page_entry(page_num, extract_page_entry(page_num, page))
+        self.install_page_entry(
+            page_num,
+            extract_page_entry(page_num, page, paragraph_grouping=self.paragraph_grouping),
+        )
 
     def install_page_entry(self, page_num: int, entry: PageIndexEntry) -> None:
         """Install half of the index build: write every per-page store and mark the page clean.

@@ -103,6 +103,7 @@ from utils.qt_deferred import call_later
 from view.glyph_icons import curved_arrow_icon, set_glyph_theme
 from view.icons import load_icon
 from view.message_boxes import plain_text, show_error
+from view.line_spacing_row import LineSpacingRow
 from view.text_edit_reasons import rejection_reason_text
 from view.text_inline_action_bar import TextInlineActionBar, compute_inline_action_bar_pos
 from view.text_live_strip import commit_ime_composition
@@ -633,6 +634,7 @@ class PDFView(QMainWindow):
     sig_add_strikeout = Signal(int, object, object)
     sig_add_rect = Signal(int, object, object, object, float)
     sig_edit_text = Signal(object)  # EditTextRequest
+    sig_set_line_spacing = Signal(int, str, float, bool, object)  # page, run id, multiple, connected, session
     sig_text_edit_plan_preview = Signal(object)  # plan-preview payload dict
     sig_move_text_across_pages = Signal(object)  # MoveTextRequest
     # page_num, visual_rect, text, font, size, color, document session id
@@ -2403,6 +2405,9 @@ class PDFView(QMainWindow):
         self.text_target_mode_combo.currentIndexChanged.connect(self._on_text_target_mode_changed)
         text_layout.addWidget(QLabel("文字選取粒度"))
         text_layout.addWidget(self.text_target_mode_combo)
+        self.line_spacing_row = LineSpacingRow(self.text_card)
+        self.line_spacing_row.apply_requested.connect(self._on_line_spacing_requested)
+        text_layout.addWidget(self.line_spacing_row)
         # R4-2: Apply / Cancel, the refusal reason and the rebuild consent live
         # in the inline bar beside the editor (_build_text_action_bar), not here.
         text_layout.addStretch()
@@ -2507,9 +2512,11 @@ class PDFView(QMainWindow):
         self.text_cancel_btn = bar.cancel_btn
         self.text_plan_status_label = bar.status_label
         self.text_rebuild_btn = bar.rebuild_btn
+        self.text_shift_btn = bar.shift_btn
         bar.apply_btn.clicked.connect(self._on_text_apply_clicked)
         bar.cancel_btn.clicked.connect(self._on_text_cancel_clicked)
         bar.rebuild_btn.clicked.connect(self._on_text_rebuild_clicked)
+        bar.shift_btn.clicked.connect(self._on_text_shift_clicked)
         bar.move_grip.drag_started.connect(self._on_move_grip_started)
         bar.move_grip.drag_moved.connect(self._on_move_grip_moved)
         bar.move_grip.drag_finished.connect(self._on_move_grip_finished)
@@ -2536,7 +2543,7 @@ class PDFView(QMainWindow):
         last = getattr(self, "text_target_mode_combo", None)
         if bar is None or last is None:
             return
-        buttons = (bar.rebuild_btn, bar.apply_btn, bar.cancel_btn)
+        buttons = (bar.rebuild_btn, bar.shift_btn, bar.apply_btn, bar.cancel_btn)
         chain = (last, *buttons)
         if all(a.nextInFocusChain() is b for a, b in zip(chain, chain[1:])):
             return
@@ -2704,11 +2711,56 @@ class PDFView(QMainWindow):
                 # Hand focus back to the editor so typing simply continues.
                 self.text_editor.widget().setFocus(Qt.OtherFocusReason)
 
+    def _sync_line_spacing_row(self) -> None:
+        """行距 belongs to the paragraph in the live editor; asked once per editor."""
+        row = getattr(self, "line_spacing_row", None)
+        if row is None:
+            return
+        proxy = getattr(self, "text_editor", None)
+        editor = proxy.widget() if proxy else None
+        if editor is not getattr(self, "_line_spacing_editor", None):
+            self._line_spacing_editor = editor
+            ask = getattr(getattr(self, "controller", None), "line_spacing_at", None)
+            run_id = getattr(self, "editing_target_span_id", None)
+            spacing = None
+            if (
+                editor is not None
+                and callable(ask)
+                and run_id
+                and getattr(self, "editing_target_mode", None) == "paragraph"
+                and getattr(self, "editing_intent", "edit_existing") == "edit_existing"
+            ):
+                spacing = ask(self._editing_page_idx + 1, run_id)
+            row.show_spacing(spacing)
+        if editor is not None and not row.isHidden():
+            row.set_may_apply(not self._ensure_text_edit_manager().has_changes())
+
+    def _on_line_spacing_requested(self, multiple: float, connected: bool) -> None:
+        manager = self._ensure_text_edit_manager()
+        if not (self.text_editor and self.text_editor.widget()) or manager.has_changes():
+            return
+        request = (
+            self._editing_page_idx + 1, self.editing_target_span_id, multiple, connected,
+            getattr(self, "editing_session_id", None),
+        )
+        manager.finalize_text_edit(TextEditFinalizeReason.APPLY)  # nothing typed: it only closes
+        if not self.text_editor:
+            self.sig_set_line_spacing.emit(*request)
+
+    def _on_text_shift_clicked(self) -> None:
+        """"推開下方段落": apply the edit and move the paragraphs below it."""
+        if self.text_editor and self.text_editor.widget():
+            self._ensure_text_edit_manager().request_shift()
+            self._sync_text_apply_enabled()
+            if self.text_editor and self.text_editor.widget():
+                self.text_editor.widget().setFocus(Qt.OtherFocusReason)
+
     def _sync_text_apply_enabled(self) -> None:
         """Gate the inline Apply on a current-generation plan token, and show
         the current refusal (UI step 10)."""
         try:
             self._sync_text_refusal_state()
+            self._sync_line_spacing_row()
             button = getattr(self, "text_apply_btn", None)
             if button is None or not hasattr(button, "setEnabled"):
                 return
@@ -2738,6 +2790,11 @@ class PDFView(QMainWindow):
         offered = manager is not None and manager.rebuild_offered()
         button.setHidden(not offered)
         button.setEnabled(bool(offered))
+        shift = getattr(self, "text_shift_btn", None)
+        if shift is not None:
+            room = manager is not None and manager.shift_offered()
+            shift.setHidden(not room)
+            shift.setEnabled(bool(room))
         if editor is not None and hasattr(editor, "setToolTip"):
             editor.setToolTip(text)
 
@@ -6528,6 +6585,8 @@ class PDFView(QMainWindow):
         image,
         plan_token: str | None,
         reject_reason: str | None,
+        fit_box: bool = False,
+        shift_token: str | None = None,
     ) -> None:
         """Route a plan-backed preview raster to the live inline editor.
 
@@ -6541,7 +6600,9 @@ class PDFView(QMainWindow):
         if getattr(editor, "plan_preview_session_key", None) != session_key:
             return
         if image is not None and hasattr(editor, "apply_plan_preview"):
-            editor.apply_plan_preview(generation, image, plan_token)
+            accepted = editor.apply_plan_preview(generation, image, plan_token)
+            if accepted and fit_box:
+                self._ensure_text_edit_manager().fit_editor_to_raster(image.height())
         elif reject_reason is not None:
             logger.debug("plan preview unavailable: %s", reject_reason)
             # UI step 10: the refusal is shown (and may offer the rebuild)
@@ -6549,6 +6610,9 @@ class PDFView(QMainWindow):
             set_state = getattr(editor, "set_plan_preview_state", None)
             if callable(set_state):
                 set_state(generation, reject_reason)
+                offer = getattr(editor, "offer_shift", None)
+                if shift_token is not None and callable(offer):
+                    offer(generation, shift_token)
         self._sync_text_apply_enabled()
 
     def _finalize_text_edit(

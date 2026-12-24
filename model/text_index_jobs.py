@@ -239,6 +239,19 @@ def route_for_page(
     return "child" if route_reason(model, page_num, page_input) == "child" else "inline"
 
 
+#: suffix of the child's page-index payload that asks for paragraphs by the visual line
+PARAGRAPH_GROUPING_MARK = b" p"
+
+
+def child_request(model: PDFModel, page_num: int) -> bytes:
+    """Second payload of a text job: the 0-based page index and how to group its paragraphs."""
+    request = str(int(page_num) - 1).encode("ascii")
+    settings = getattr(model, "text_commit_settings", None)
+    if getattr(settings, "paragraph_grouping", False) is True:
+        request += PARAGRAPH_GROUPING_MARK
+    return request
+
+
 def install_text_index(
     model: PDFModel, job_key: tuple, entry: PageIndexEntry, current: table_objects.PageInput | None = None
 ) -> InstallResult:

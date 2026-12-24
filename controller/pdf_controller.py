@@ -27,7 +27,13 @@ from PySide6.QtWidgets import (
 )
 
 from model.color_profile import ColorProfile, safe_to_fitz_colorspace
-from model.edit_commands import AddTextboxCommand, EditTextCommand, EditTextResult, SnapshotCommand
+from model.edit_commands import (
+    AddTextboxCommand,
+    EditTextCommand,
+    EditTextResult,
+    LineSpacingCommand,
+    SnapshotCommand,
+)
 from model.edit_requests import RebuildConsent, StyleOverrides, UnkeepableGlyph
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
 from model.write_gate import WriteGateBusy
@@ -56,13 +62,18 @@ from model.pdf_model import (
     SignatureWouldBreakError,
     SourceChangedOnDiskError,
 )
-from model.pdf_text_edit import _Tier0Target, derive_tier0_preview_target
+from model.pdf_text_edit import (
+    _Tier0Target,
+    derive_paragraph_preview_target,
+    derive_tier0_preview_target,
+)
 from model.text_commit.inspect import SignatureStateUnknown
 from model.text_commit.dto import (
     CommitOutcome,
     TextCommitSettings,
     is_real_fallback_commit,
 )
+from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.preview import PlanPreviewResult, open_preview_session
 from model.text_normalization import strip_unrenderable_controls
 from model.tools.ocr_tool import is_device_available
@@ -398,6 +409,8 @@ class PDFController:
         self._text_commit_preview_coordinator: TextCommitPreviewCoordinator | None = None
         self._plan_preview_session_key: str | None = None
         self._plan_preview_target: _Tier0Target | None = None
+        # Tier 2R: the visual paragraph of the same session (flag on only).
+        self._plan_preview_paragraph: ParagraphBindTarget | None = None
         # Task 12 P0-C phase 1: whether the most recent edit_text call ended
         # in a DEGRADED_COMMITTED outcome. The View pulls-and-clears this via
         # consume_last_edit_degraded() so its mode-switch finalize path never
@@ -520,6 +533,8 @@ class PDFController:
         self.view.sig_add_strikeout.connect(self._live_only(self.add_strikeout))
         self.view.sig_add_rect.connect(self._live_only(self.add_rect))
         self.view.sig_edit_text.connect(self._live_only(self.edit_text))
+        if hasattr(self.view, "sig_set_line_spacing"):
+            self.view.sig_set_line_spacing.connect(self._live_only(self.set_line_spacing))
         if hasattr(self.view, "sig_text_edit_plan_preview"):
             self.view.sig_text_edit_plan_preview.connect(
                 self._live_only(self.on_text_edit_plan_preview_request)
@@ -4811,6 +4826,47 @@ class PDFController:
                 return
             show_error(self.view, user_message_for_exception(e))
 
+    def line_spacing_at(self, page: int, run_id: str) -> tuple[float, int] | None:
+        """``(multiple, paragraphs of the same level)`` for the 行距 row; ``None``
+        when the paragraph's spacing cannot be set (Tier 2R off, one line)."""
+        ask = getattr(self.model, "paragraph_line_spacing", None)
+        if not callable(ask):
+            return None
+        try:
+            now = ask(page, run_id)
+            return None if now is None else (float(now.multiple), len(now.connected))
+        except (AttributeError, RuntimeError, TypeError, ValueError, fitz.mupdf.FzErrorBase):
+            logger.debug("line spacing not read page=%s", page, exc_info=True)
+            return None
+
+    def set_line_spacing(
+        self, page: int, run_id: str, multiple: float, connected: bool, session_id: object = None
+    ) -> None:
+        """行距: one undoable step, the text itself unchanged."""
+        if self._refuse_foreign_session(session_id if isinstance(session_id, str) else None):
+            return
+        if not self.model.doc or not 1 <= page <= len(self.model.doc):
+            return
+        self._end_text_edit_plan_preview_session()
+        try:
+            command = LineSpacingCommand(
+                self.model, page, run_id, multiple, connected=connected,
+                page_snapshot_bytes=self.model._capture_page_snapshot(page - 1),
+            )
+            self.model.command_manager.execute(command)
+        except Exception as exc:
+            log_edit_failure("調整行距失敗", exc)
+            show_error(self.view, user_message_for_exception(exc))
+            return
+        self._update_undo_redo_tooltips()
+        if command.result is EditTextResult.REJECTED:
+            self._record_edit_refusal(self._last_refusal_reason())
+        elif command.result is not EditTextResult.SUCCESS:
+            self._show_edit_result_feedback(command.result, reason=self._last_refusal_reason())
+        else:
+            self._invalidate_active_render_state()
+            self.show_page(page - 1)
+
     @staticmethod
     def _remembered_consent(
         ask: Callable[[tuple[str, ...]], bool | RebuildConsent],
@@ -6635,6 +6691,7 @@ class PDFController:
     def _end_text_edit_plan_preview_session(self) -> None:
         self._plan_preview_session_key = None
         self._plan_preview_target = None
+        self._plan_preview_paragraph = None
         coordinator = getattr(self, "_text_commit_preview_coordinator", None)
         if coordinator is not None:
             coordinator.end_session()
@@ -6683,9 +6740,10 @@ class PDFController:
             )
             return
         coordinator = self._ensure_text_commit_preview_coordinator()
+        paragraph = getattr(self, "_plan_preview_paragraph", None)
         if (
             self._plan_preview_session_key == session_key
-            and self._plan_preview_target is not None
+            and (self._plan_preview_target is not None or paragraph is not None)
             and not coordinator.has_active_session
         ):
             # The coordinator's session was ended without going through
@@ -6698,6 +6756,7 @@ class PDFController:
             clear_cache = getattr(self.model, "clear_verified_candidates", None)
             if callable(clear_cache):
                 clear_cache()
+            paragraph = None
             try:
                 target = derive_tier0_preview_target(
                     self.model,
@@ -6711,6 +6770,16 @@ class PDFController:
                     # re-derives to a mismatch and resolves no target.
                     source_ref=payload.get("source_ref"),
                 )
+                if self._text_commit_settings().paragraph_grouping:
+                    paragraph = derive_paragraph_preview_target(
+                        self.model,
+                        page_num=page_idx + 1,
+                        rect=fitz.Rect(payload.get("rect")),
+                        original_text=payload.get("original_text"),
+                        target_span_id=payload.get("target_span_id"),
+                        target_mode=payload.get("target_mode"),
+                        source_ref=payload.get("source_ref"),
+                    )
             except Exception as exc:  # preview must never break editing
                 logger.warning(
                     "plan preview target derivation failed: %s", type(exc).__name__
@@ -6720,7 +6789,8 @@ class PDFController:
             # session must not re-run the resolve pipeline per keystroke.
             self._plan_preview_session_key = session_key
             self._plan_preview_target = target
-            if target is None:
+            self._plan_preview_paragraph = paragraph
+            if target is None and paragraph is None:
                 coordinator.end_session()
             else:
                 session = open_preview_session(
@@ -6736,18 +6806,39 @@ class PDFController:
                     # exact preview is possible. The live document is intact
                     # either way -- fall back without claiming exactness.
                     self._plan_preview_target = None
+                    self._plan_preview_paragraph = None
                     coordinator.end_session()
                     self._notify_plan_preview_rejected(
                         session_key, generation, "snapshot_unavailable"
                     )
                     return
                 coordinator.begin_session(session)
-        if self._plan_preview_target is None:
+        target = self._plan_preview_target
+        if target is None and paragraph is None:
             self._notify_plan_preview_rejected(
                 session_key, generation, "target_unresolved"
             )
             return
-        target = self._plan_preview_target
+        if paragraph is not None:
+            coordinator.request(
+                generation=generation,
+                target_text=target.text if target else paragraph.text,
+                replacement_text=(
+                    target.replacement_for(replacement_text) if target else replacement_text
+                ),
+                expected_origin=target.origin if target else None,
+                target_bbox=target.bbox if target else None,
+                clip_rect=clip_rect,
+                render_scale=render_scale,
+                style_overrides=style_overrides,
+                new_rect=new_rect,
+                whitespace_reconstructed=bool(target and target.whitespace_reconstructed),
+                paragraph=paragraph,
+                paragraph_text=replacement_text,
+                paragraph_only=target is None,
+            )
+            return
+        assert target is not None
         coordinator.request(
             generation=generation,
             target_text=target.text,
@@ -6808,6 +6899,8 @@ class PDFController:
             image=image,
             plan_token=result.plan_token if image is not None else None,
             reject_reason=result.reject_reason,
+            **({"fit_box": True} if result.fits_box else {}),
+            **({"shift_token": result.shift_token} if result.shift_token else {}),
         )
 
     def _on_plan_preview_failed(

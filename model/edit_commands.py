@@ -23,6 +23,7 @@ from model.text_commit.dto import (
     is_real_fallback_commit,
 )
 from model.page_snapshot import PageSnapshotStale
+from model.text_commit.donor_fonts import DonorRecord, attach, detach, page_text, restore_page
 from model.text_commit.inspect import (
     StreamStorage,
     capture_stream_storage,
@@ -339,7 +340,12 @@ class EditTextCommand(EditCommand):
 
     def _byte_size(self) -> int:
         after = self._after_page_snapshot_bytes
-        return len(self._page_snapshot_bytes) + (len(after) if after is not None else 0)
+        donors = self._donors()
+        return (
+            len(self._page_snapshot_bytes)
+            + (len(after) if after is not None else 0)
+            + (donors.byte_size if donors is not None else 0)
+        )
 
     def _snapshot_chunks(self) -> tuple[bytes, ...]:
         after = self._after_page_snapshot_bytes
@@ -422,36 +428,7 @@ class EditTextCommand(EditCommand):
                 type(exc).__name__,
             )
 
-        self.result = self._model.edit_text(
-            self._page_num,
-            self._rect,
-            self._new_text,
-            self._font,
-            self._size,
-            self._color,
-            self._original_text,
-            self._vertical_shift_left,
-            new_rect=self._new_rect,
-            target_span_id=self._target_span_id,
-            target_mode=self._target_mode,
-            style_overrides=self.style_overrides,
-            # UI step 5: the token binds the FIRST execute to the previewed
-            # candidate.  A re-execute (redo of a command with no retained
-            # forward patch) replays the decision already made -- like the
-            # source_ref below, the token (now stale) and its requirement
-            # stay with the first execute.
-            plan_token=None if self._source_ref_proven else self.plan_token,
-            # UI step 8: a consented rebuild is never re-run (its redo
-            # restores the after-snapshot), so this is always the FIRST
-            # decision's callback -- asked at most once per command.
-            confirm_fallback=self._confirm_fallback,
-            source_ref=None if self._source_ref_proven else self.source_ref,
-            requires_preview_token=(
-                False if self._source_ref_proven else self.requires_preview_token
-            ),
-            allow_rebuild=self.allow_rebuild,
-            place_anyway=self.place_anyway,
-        )
+        self.result = self._first_execute()
         if self.result is not EditTextResult.SUCCESS:
             self._executed = False
             logger.debug(
@@ -497,6 +474,39 @@ class EditTextCommand(EditCommand):
         self._applied = True
         logger.debug(f"EditTextCommand.execute(): {self.description}")
         return True
+
+    def _first_execute(self) -> EditTextResult:
+        """The model call this command stands for."""
+        return self._model.edit_text(
+            self._page_num,
+            self._rect,
+            self._new_text,
+            self._font,
+            self._size,
+            self._color,
+            self._original_text,
+            self._vertical_shift_left,
+            new_rect=self._new_rect,
+            target_span_id=self._target_span_id,
+            target_mode=self._target_mode,
+            style_overrides=self.style_overrides,
+            # UI step 5: the token binds the FIRST execute to the previewed
+            # candidate.  A re-execute (redo of a command with no retained
+            # forward patch) replays the decision already made -- like the
+            # source_ref below, the token (now stale) and its requirement
+            # stay with the first execute.
+            plan_token=None if self._source_ref_proven else self.plan_token,
+            # UI step 8: a consented rebuild is never re-run (its redo
+            # restores the after-snapshot), so this is always the FIRST
+            # decision's callback -- asked at most once per command.
+            confirm_fallback=self._confirm_fallback,
+            source_ref=None if self._source_ref_proven else self.source_ref,
+            requires_preview_token=(
+                False if self._source_ref_proven else self.requires_preview_token
+            ),
+            allow_rebuild=self.allow_rebuild,
+            place_anyway=self.place_anyway,
+        )
 
     def _capture_after_snapshot(self, page_idx: int) -> bytes | None:
         """The page exactly as this rebuild left it, or ``None`` (then redo
@@ -611,6 +621,9 @@ class EditTextCommand(EditCommand):
             page = self._model.doc[page_idx]
         except (IndexError, ValueError):
             return
+        if self._donors() is not None:
+            # Redo adds the fonts first: it patches the page that has them.
+            pre_fingerprint = page_fingerprint(self._model.doc, page, streams=pre_streams)
         reversal = build_reversal_patchset(self._model.doc, page, pre_streams, pre_fingerprint)
         if reversal is None:
             logger.debug(
@@ -655,6 +668,44 @@ class EditTextCommand(EditCommand):
                 type(exc).__name__,
             )
             self._post_storage = ()
+
+    def _donors(self) -> DonorRecord | None:
+        """The fonts this commit added to the page (Tier 2R), if any."""
+        found = getattr(self.outcome, "donors", None)
+        return found if isinstance(found, DonorRecord) else None
+
+    def _replay_with_donors(self, donors: DonorRecord, *, inverse: bool) -> None:
+        """Undo: the stream back, then the added fonts out.  Redo: the fonts
+        in, then the stream.  Both or neither; raises like a stale replay."""
+        doc = self._model.doc
+        page = doc[self._page_num - 1]
+        text = page_text(doc, page)
+        retained = (
+            self._tier0_forward_patchset, self._tier0_inverse_patchset,
+            self._pre_storage, self._post_storage, self._tier0_layout,
+        )
+        streams = [capture_stream_storage(doc, xref) for xref in page.get_contents()]
+        try:
+            if inverse:
+                self._apply_retained_patchset(inverse=True)
+                patchset = self._tier0_inverse_patchset
+                if patchset is None:
+                    raise StalePlanError("no retained reversal")
+                detach(doc, doc[self._page_num - 1], donors, patchset.replacements[0].stream_xref)
+            else:
+                attach(doc, page, donors)
+                self._apply_retained_patchset(inverse=False)
+        except BaseException as exc:
+            for storage in streams:
+                restore_stream_storage(doc, storage)
+            restore_page(doc, doc[self._page_num - 1], text)
+            (
+                self._tier0_forward_patchset, self._tier0_inverse_patchset,
+                self._pre_storage, self._post_storage, self._tier0_layout,
+            ) = retained
+            if isinstance(exc, _REPLAY_READ_ERRORS):
+                raise StalePlanError(f"replay unreadable ({type(exc).__name__})") from exc
+            raise
 
     @staticmethod
     def _page_xref_layout(page: fitz.Page) -> tuple[Any, ...]:
@@ -856,8 +907,12 @@ class EditTextCommand(EditCommand):
             # defensive refusal keeps mypy honest and mutates nothing.
             return False
         page_idx = self._page_num - 1
+        donors = self._donors()
         try:
-            self._apply_retained_patchset(inverse=False)
+            if donors is not None:
+                self._replay_with_donors(donors, inverse=False)
+            else:
+                self._apply_retained_patchset(inverse=False)
         except (StalePlanError, SpliceError, IndexError, ValueError) as exc:
             logger.warning(
                 "EditTextCommand.redo(): tier0 forward patch stale (%s)",
@@ -929,8 +984,12 @@ class EditTextCommand(EditCommand):
         page_num_0based = self._page_num - 1
 
         if self._tier0_inverse_patchset is not None and self._tier0_active:
+            donors = self._donors()
             try:
-                self._apply_retained_patchset(inverse=True)
+                if donors is not None:
+                    self._replay_with_donors(donors, inverse=True)
+                else:
+                    self._apply_retained_patchset(inverse=True)
             except (StalePlanError, SpliceError, IndexError, ValueError) as exc:
                 logger.warning(
                     "EditTextCommand.undo(): tier0 inverse patch stale (%s); "
@@ -988,6 +1047,42 @@ class EditTextCommand(EditCommand):
 # ──────────────────────────────────────────────────────────────────────────────
 # Snapshot-command bookkeeping (one mechanism for every snapshot-restoring command)
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+class LineSpacingCommand(EditTextCommand):
+    """Line spacing of one or more paragraphs.
+
+    One content stream changes, exactly as in a Tier 0-2R text edit, so undo,
+    redo and relocation are :class:`EditTextCommand`'s own.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        page_num: int,
+        run_id: str,
+        multiple: float,
+        *,
+        connected: bool,
+        page_snapshot_bytes: bytes,
+    ) -> None:
+        super().__init__(
+            model=model, page_num=page_num, rect=fitz.Rect(), new_text="", font="", size=0.0,
+            color=(0.0, 0.0, 0.0), original_text=None, vertical_shift_left=True,
+            page_snapshot_bytes=page_snapshot_bytes, old_block_id=None, old_block_text=None,
+            target_span_id=run_id, target_mode="paragraph",
+        )
+        self._multiple = float(multiple)
+        self._connected = bool(connected)
+
+    @property
+    def description(self) -> str:
+        return f"行距 {self._multiple:g} 倍（頁面 {self._page_num}）"
+
+    def _first_execute(self) -> EditTextResult:
+        return self._model.set_paragraph_line_spacing(
+            self._page_num, self._target_span_id, self._multiple, connected=self._connected
+        )
 
 
 class MaintenanceBook:

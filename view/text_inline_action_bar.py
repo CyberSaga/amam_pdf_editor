@@ -35,6 +35,7 @@ from view.text_live_strip import LiveTextStrip
 logger = logging.getLogger(__name__)
 
 REBUILD_TOOLTIP = "以可用的字型重新寫入這段文字；字型或排版可能改變，套用前會再確認"
+SHIFT_TOOLTIP = "套用這次修改，並把下方的段落往下移，空出需要的行"
 MOVE_GRIP_TEXT = "移動"
 MOVE_GRIP_TOOLTIP = "按住拖曳以移動文字框；移動位置後需要「改用重建文字…」才能套用"
 
@@ -141,17 +142,21 @@ class TextInlineActionBar(QFrame):
         self.rebuild_btn = QPushButton("改用重建文字…")
         self.rebuild_btn.setToolTip(REBUILD_TOOLTIP)
         self.rebuild_btn.setHidden(True)
+        self.shift_btn = QPushButton("推開下方段落")
+        self.shift_btn.setToolTip(SHIFT_TOOLTIP)
+        self.shift_btn.setHidden(True)
         self.apply_btn = QPushButton("套用")
         self.apply_btn.setEnabled(False)
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.setEnabled(False)
-        for button in (self.rebuild_btn, self.apply_btn, self.cancel_btn):
+        for button in (self.rebuild_btn, self.shift_btn, self.apply_btn, self.cancel_btn):
             button.setFocusPolicy(Qt.TabFocus)
             button.setAutoDefault(False)
         for widget in (
             self.move_grip,
             self.status_label,
             self.rebuild_btn,
+            self.shift_btn,
             self.apply_btn,
             self.cancel_btn,
         ):

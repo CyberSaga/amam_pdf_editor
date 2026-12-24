@@ -472,6 +472,10 @@ class TieredCommitEngine:
 
     # ------------------------------------------------------------ helpers
 
+    def scratch_copy(self) -> fitz.Document | None:
+        """A throwaway copy of the live document for Tier 2R; the caller closes it."""
+        return self._build_scratch_copy()
+
     def _build_scratch_copy(self) -> fitz.Document | None:
         """Build a throwaway, content-readable clone of the live document.
 

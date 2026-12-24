@@ -9,6 +9,10 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, IntEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from model.text_commit.donor_fonts import DonorRecord
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +205,13 @@ class RejectReason:
     # would claim a candidate was tried and refuted.
     ANNOTATIONS_NOT_INDIRECT = "annotations_not_indirect"
 
+    # Tier 2R (plans/paragraph-grouping-reflow.md part C): the re-set
+    # paragraph would run into what lies below it, or its commit was refuted
+    # and taken back.  Both are terminal: no other tier may answer instead.
+    REFLOW_DOES_NOT_FIT = "reflow_does_not_fit"
+    LINE_PITCH_DOES_NOT_FIT = "line_pitch_does_not_fit"
+    TIER2R_COMMIT_FAILED = "tier2r_commit_failed"
+
 
 # T16-4X S1 (X3, "one splice primitive, three grammars, one proof
 # dispatch"): the grammar a ``PreparedEdit``'s byte range obeys.  Declared
@@ -234,6 +245,8 @@ class CommitTier(IntEnum):
     TIER0_LOSSLESS_STREAM_PATCH = 0
     TIER1_REBUILD_WITH_VALIDATED_FACE = 1
     TIER2_LEGACY = 2
+    # Tried before every other tier; the number is a name, not a rank.
+    TIER2R_PARAGRAPH_RESET = 3
 
 
 # The tiers whose commit is byte-provable and undo-reversible via a single
@@ -244,6 +257,7 @@ class CommitTier(IntEnum):
 HIGH_FIDELITY_TIERS: tuple[CommitTier, ...] = (
     CommitTier.TIER0_LOSSLESS_STREAM_PATCH,
     CommitTier.TIER1_REBUILD_WITH_VALIDATED_FACE,
+    CommitTier.TIER2R_PARAGRAPH_RESET,
 )
 
 
@@ -288,6 +302,9 @@ class CommitOutcome:
     # attribution stays in fallback_chain, which remains reserved for true
     # fidelity degrades (Task 12 Step 7 cleanup).
     decision_chain: tuple[str, ...] = ()
+    #: Tier 2R: the fonts this commit added to the page (plain data), for the
+    #: undo that takes them out again and the redo that puts them back.
+    donors: DonorRecord | None = None
 
 
 _ENGINE_VALUES = ("tiered",)
@@ -349,6 +366,10 @@ class TextCommitSettings:
     max_tier: int = 1
     strict: bool = False
     preview: str = "plan"
+    # Paragraphs by the visual line in the text index, and Tier 2R for edits of
+    # them (plans/paragraph-grouping-reflow.md).  ``TEXT_COMMIT_PARAGRAPH=1``.
+    # Off: the index and every edit are byte-for-byte what they were.
+    paragraph_grouping: bool = False
     # ``confirm_degrade`` (the P0-C consent opt-in) was retired in UI step 7:
     # a tiered refusal is now final unless the REQUEST carries the explicit
     # rebuild consent (``EditTextRequest.allow_rebuild``); the Controller
@@ -424,6 +445,7 @@ class TextCommitSettings:
             max_tier=int(max_tier_raw),
             strict=_flag("TEXT_COMMIT_STRICT"),
             preview=preview,
+            paragraph_grouping=_flag("TEXT_COMMIT_PARAGRAPH"),
         )
 
 

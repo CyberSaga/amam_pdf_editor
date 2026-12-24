@@ -39,6 +39,7 @@ from model.edit_commands import (
     next_revision,
     stored_file_paths_of,
 )
+from model.paragraph_line_pitch import LineSpacing, line_spacing, set_line_spacing
 from model.write_gate import Applied, Deferred, DocumentWriteGate, Lease, Stale, TransactionRecoveryFailed, WriteGateBusy
 from model.write_gate import install as _install_write_gate
 from model.object_requests import (
@@ -1546,7 +1547,12 @@ class PDFModel:
     @property
     def block_manager(self) -> TextBlockManager:
         session = self._active_session()
-        return session.block_manager if session else self._legacy_block_manager
+        manager = session.block_manager if session else self._legacy_block_manager
+        # Every manager is reached through here (default, legacy, imported).
+        settings = getattr(self, "_text_commit_settings", None)
+        if settings is not None and settings.paragraph_grouping:
+            manager.paragraph_grouping = True
+        return manager
 
     @block_manager.setter
     def block_manager(self, value: TextBlockManager) -> None:
@@ -6962,6 +6968,17 @@ class PDFModel:
 
     def _resolve_effective_target_mode(self, *args, **kwargs):
         return pdf_text_edit._resolve_effective_target_mode(self, *args, **kwargs)
+
+    def paragraph_line_spacing(self, page_num: int, run_id: str) -> LineSpacing | None:
+        """Line spacing of the visual paragraph of ``run_id`` (read-only)."""
+        return line_spacing(self, page_num, run_id)
+
+    def set_paragraph_line_spacing(
+        self, page_num: int, run_id: str, multiple: float, *, connected: bool = False
+    ) -> EditTextResult:
+        """Move the lines of a paragraph apart or together; the text, its fonts
+        and its line breaks stay (Tier 2R, plan part E)."""
+        return set_line_spacing(self, page_num, run_id, multiple, connected=connected)
 
     def edit_text(self, page_num: int, rect: fitz.Rect, new_text: str,
                   font: str = "helv", size: float = 12.0,

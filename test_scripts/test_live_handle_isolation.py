@@ -353,6 +353,17 @@ def _pruned_copy(model: PDFModel, tmp_path: Path) -> None:
     assert dest.stat().st_size > 0
 
 
+def _line_spacing(model: PDFModel, tmp_path: Path) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    model.text_commit_settings = replace(model.text_commit_settings, paragraph_grouping=True)
+    model.block_manager.rebuild_page(0, model.doc)
+    runs = model.block_manager.get_runs(0)
+    assert runs
+    for run in runs:
+        model.paragraph_line_spacing(1, run.span_id)
+
+
 # Reader entry points, keyed by their PDFModel name: the inventory (write_gate.NOT_A_WRITE_ENTRY
 # and every PDFModel.capture_* method) is READERS | EXEMPT_READERS exactly
 # (test_reader_matrix_covers_the_reader_inventory).
@@ -367,6 +378,7 @@ READERS = {
     "capture_print_snapshot_bytes": _print_snapshot_bytes,
     "capture_page_state": _page_state,
     "get_object_info_at_point": _hit_test,
+    "paragraph_line_spacing": _line_spacing,
     "refresh_structural_indexes": _refresh_indexes,
     "write_pruned_live_copy": _pruned_copy,
 }
