@@ -48,6 +48,8 @@ from typing import Any
 
 import fitz
 
+from model.unrotated_page import unrotated
+
 _DEFAULT_FLAGS: dict[str, int] = {
     "text": fitz.TEXTFLAGS_TEXT,
     "dict": fitz.TEXTFLAGS_DICT,
@@ -70,11 +72,10 @@ def content_textpage(
     widgets.  A display list is NOT used: replaying one regroups text objects
     and changes line/space segmentation on real documents (probe: three pages
     of ``hvac-dwg.pdf`` extract differently), so index geometry would drift.
+    A rotated page is read without touching its ``/Rotate``
+    (:mod:`model.unrotated_page`).
     """
-    old_rotation = page.rotation
-    if old_rotation != 0:
-        page.set_rotation(0)
-    try:
+    with unrotated(page):
         fz_page = page.this
         if isinstance(fz_page, fitz.mupdf.PdfPage):
             fz_page = fz_page.super()
@@ -87,9 +88,6 @@ def content_textpage(
             )
         finally:
             fitz.mupdf.fz_close_device(device)
-    finally:
-        if old_rotation != 0:
-            page.set_rotation(old_rotation)
     textpage = fitz.TextPage(raw_page)
     textpage.parent = weakref.proxy(page)
     return textpage
@@ -132,8 +130,17 @@ def visible_text(page: fitz.Page, option: str) -> Any:
     option = option.lower()
     if option not in _DEFAULT_FLAGS:
         raise ValueError(f"unsupported visible text option: {option!r}")
-    textpage = page.get_textpage(flags=_DEFAULT_FLAGS[option])
+    with unrotated(page):
+        textpage = page.get_textpage(flags=_DEFAULT_FLAGS[option])
     return upright_glyph_boxes(option, page.get_text(option, textpage=textpage), textpage)
+
+
+def visible_clip_text(
+    page: fitz.Page, clip: fitz.Rect | tuple[float, float, float, float], *, sort: bool = False
+) -> str:
+    """``page.get_text("text", clip=clip, sort=sort)`` that never writes a rotated page."""
+    with unrotated(page):
+        return page.get_text("text", clip=clip, sort=sort)
 
 
 _SEARCH_FLAGS = (
@@ -146,7 +153,8 @@ _SEARCH_FLAGS = (
 
 def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
     """``page.search_for(needle)`` with hit rects on the ink of upside-down text."""
-    textpage = page.get_textpage(flags=_SEARCH_FLAGS)
+    with unrotated(page):
+        textpage = page.get_textpage(flags=_SEARCH_FLAGS)
     hits = [fitz.Rect(hit) for hit in page.search_for(needle, textpage=textpage)]
     if not hits:
         return hits

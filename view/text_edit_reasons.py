@@ -81,6 +81,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "這段文字所在的圖層結構不支援原位修改",
         (
             "mc_wrapper_not_pure_layer",
+            "mc_properties_unresolved",
             "mc_layer_not_default_visible",
             "mc_malformed_pairing",
             "mc_splice_crosses_wrapper_boundary",
@@ -108,6 +109,8 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tj_multi_item_array",
             "tj_leading_kern_unproven",
             "tj_kern_in_tier1_range",
+            "tj_run_alignment_unproven",
+            "tj_kern_sum_unproven",
             "stroke_bound_unproven",
             "stroke_bound_too_large",
         ),

@@ -518,15 +518,15 @@ def test_preview_relabels_reconstruction_no_match_same_as_commit_path() -> None:
     shadow-mode reason counts both paths feed (TODOS.md:433).
 
     Fixture mirrors ``test_reconstruction_failure_is_distinguishable_from_
-    absent_target``: ``[(Price is) -500 (100)] TJ`` extracts as
-    ``'Price is 100'`` (a MuPDF-synthesized kern-advance space) while the
-    stream decodes to ``b'Price is100'`` -- no show operator carries that
-    exact byte string, so a plain ``bind_source_text`` refuses NO_MATCH.
+    absent_target``: ``(Price is) Tj 45.4 0 Td (100) Tj`` extracts as
+    ``'Price is 100'`` (a MuPDF-synthesized space between two shows) -- no
+    show operator carries that text, so a plain ``bind_source_text`` refuses
+    NO_MATCH.  (One show with the same gap as a kern binds since T16-4X S4.)
     The commit path already knows to blame the reconstruction; the preview
     path must reach the same verdict when told the target was
     reconstructed.
     """
-    doc = _stream_doc(b"BT /F1 12 Tf 72 700 Td [(Price is) -500 (100)] TJ ET")
+    doc = _stream_doc(b"BT /F1 12 Tf 72 700 Td (Price is) Tj 45.4 0 Td (100) Tj ET")
     try:
         session = open_preview_session(doc, 0, "preview-reconstruction", max_tier=0)
         assert session is not None
@@ -588,7 +588,7 @@ def test_preview_leaves_genuine_no_match_unrelabeled() -> None:
 
 
 def test_derived_preview_target_and_render_agree_with_commit_classification() -> None:
-    """End-to-end: the REAL ``derive_tier0_preview_target`` on the kern-space
+    """End-to-end: the REAL ``derive_tier0_preview_target`` on the two-show
     fixture must (a) mark the target reconstructed and (b) drive
     ``PlanPreviewRenderer`` to the identical reason ``_classify_tier0_
     candidate`` (the commit path) returns for the same page/line -- no
@@ -597,7 +597,7 @@ def test_derived_preview_target_and_render_agree_with_commit_classification() ->
     target reproduces the pre-fix asymmetry (plain NO_MATCH) instead of the
     commit path's verdict.
     """
-    doc = _stream_doc(b"BT /F1 12 Tf 72 700 Td [(Price is) -500 (100)] TJ ET")
+    doc = _stream_doc(b"BT /F1 12 Tf 72 700 Td (Price is) Tj 45.4 0 Td (100) Tj ET")
     model = PDFModel()
     try:
         model.doc = doc

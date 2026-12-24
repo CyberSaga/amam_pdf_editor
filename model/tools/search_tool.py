@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import fitz
 
-from model.page_content_text import visible_search
+from model.page_content_text import visible_clip_text, visible_search
 
 from .base import ToolExtension
 
@@ -31,7 +31,7 @@ class SearchTool(ToolExtension):
         # GATE16-1: hit rects of upside-down (180-degree) text stay on their ink.
         for inst in visible_search(page, query):
             context_rect = inst + (-10, -5, 10, 5)
-            context = page.get_text("text", clip=context_rect, sort=True).strip().replace("\n", " ")
+            context = visible_clip_text(page, context_rect, sort=True).strip().replace("\n", " ")
             results.append((page_num, context, inst))
         return results
 

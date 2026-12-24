@@ -56,7 +56,7 @@ from model.joined_edit_runs import (
     JoinedEditRun,
     prove_joined_group,
 )
-from model.page_content_text import content_text
+from model.page_content_text import content_text, visible_clip_text
 from model.rtl_text import contains_rtl
 from model.selection_text import clip_directions, order_run_glyphs, whitespace_between_runs, whitespace_chars
 from model.page_snapshot import (
@@ -2288,9 +2288,10 @@ class PDFModel:
 
         Notes:
         - `page_num` is 1-based to match public UI-facing APIs.
-        - Returns False when the build has to wait: the page is ROTATED, whose text page is read by writing /Rotate on
-          the live page and putting it back (`content_textpage`), and a vector transaction is comparing the published
-          document between two pumps (B7 step 7, D62).  The page keeps its state; a background batch asks again.
+        - Returns False when the build has to wait: the page is ROTATED and a vector transaction is comparing the
+          published document between two pumps (B7 step 7, D62).  The read no longer writes the live page (it reads a
+          detached /Rotate 0 copy, `unrotated_page`); the wait is kept until the vector lane drops it.  The page keeps
+          its state; a background batch asks again.
         """
         page_idx = page_num - 1
         if page_idx < 0 or not self.doc or page_idx >= len(self.doc):
@@ -3892,7 +3893,7 @@ class PDFModel:
 
         spans = self.block_manager.get_runs(page_idx)
         if not spans:
-            text = (page.get_text("text", clip=clipped_unrotated, sort=True) or "").strip()
+            text = (visible_clip_text(page, clipped_unrotated, sort=True) or "").strip()
             return text, (fitz.Rect(clipped) if text else None)
 
         selected_keys: set[tuple[int, int]] = set()

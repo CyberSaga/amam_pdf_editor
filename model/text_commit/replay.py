@@ -218,6 +218,9 @@ class McWrapper:
     open_op_end: int = 0
     close_stream_xref: int | None = None
     close_op_start: int | None = None
+    # The inline dict's /MCID when it is one integer (structure lookup needs
+    # it); None otherwise.  The only property VALUE this record keeps.
+    props_mcid: int | None = None
 
 
 @dataclass
@@ -237,6 +240,7 @@ class _McRecord:
     open_op_end: int = 0
     close_stream_xref: int | None = None
     close_op_start: int | None = None
+    props_mcid: int | None = None
 
     def freeze(self) -> McWrapper:
         return McWrapper(
@@ -253,6 +257,7 @@ class _McRecord:
             open_op_end=self.open_op_end,
             close_stream_xref=self.close_stream_xref,
             close_op_start=self.close_op_start,
+            props_mcid=self.props_mcid,
         )
 
 
@@ -407,6 +412,33 @@ def _inline_dict_keys(
     return tuple(keys)
 
 
+def _inline_mcid(items: list[_Operand], data: bytes) -> int | None:
+    """The top-level ``/MCID`` integer of a body :func:`_inline_dict_keys`
+    accepted; ``None`` when it is absent, repeated or not an integer."""
+    found: list[int | None] = []
+    depth = 1
+    at_key = True
+    wanted = False
+    for item in items:
+        raw = data[item.start : item.end]
+        if item.kind == "other":
+            depth += 1 if raw == b"<<" else -1
+            if depth == 1:
+                at_key, wanted = True, False
+            elif wanted and depth == 2:
+                found.append(None)
+                wanted = False
+            continue
+        if depth > 1:
+            continue
+        if at_key:
+            wanted = item.value == "MCID"
+        elif wanted:
+            found.append(int(raw) if item.kind == "number" and raw.isdigit() else None)
+        at_key = not at_key
+    return found[0] if len(found) == 1 else None
+
+
 def _parse_mc_operands(
     op: bytes, operands: list[_Operand], data: bytes, record: _McRecord
 ) -> None:
@@ -462,6 +494,7 @@ def _parse_mc_operands(
         record.tag = str(operands[0].value)
         record.props_kind = "dict"
         record.props_dict_keys = keys
+        record.props_mcid = _inline_mcid(operands[2:-1], data)
 
 
 def _decode_operand_string(op: _Operand) -> bytes:

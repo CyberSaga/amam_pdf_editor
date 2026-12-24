@@ -19,14 +19,14 @@ What a file must show, per class (brief v13 sections 3.1 and 3.3):
   non-symbolic (an absent FontDescriptor counts as non-symbolic), /Encoding absent or one of the three names;
   a non-embedded font outside the Standard 14 belongs to no F30 class;
 * the F2K shape is the TJ items (:func:`f2k_trailing_kern`): exactly one string followed by one kern; a zero kern
-  is the shape, the product reaches the fence on it, so it is probed and flagged ``zero_kern`` but is never
+  is the shape, the product admits it, so it is probed and flagged ``zero_kern`` but is never
   ``reach_clean`` (it cannot show compensation of a non-zero border kern);
 * per show: ``Tr 0``, outside marked content, ``origin_reliable`` (``untracked_advance`` otherwise), on a page the
   widget gate admits, a printable-ASCII target of two or more bytes without the quote operators, and not a
   palindrome (the F30 probe is the reversed target: equal advance by construction, so Tier 0);
 * the verdict: F30 reaches when the reversed target PREPARES at Tier 0; F2K reaches when the grown target (one more
-  glyph the font already draws) meets the Tier 1 fence ``tj_kern_in_tier1_range`` (``plan.py`` ~2495-2508), which is
-  the code the F2K experiments are built around; ``reach_clean`` adds the independent glyph leg (F30B, F30N) or a
+  glyph the font already draws) PREPARES at Tier 1 through the ``tj_run`` splice that keeps the border kern (until
+  2026-12-24 this shape met the fence ``tj_kern_in_tier1_range`` instead); ``reach_clean`` adds the independent glyph leg (F30B, F30N) or a
   blank growth strip (F2K, counted with the product's ``count_growth_zone_glyphs`` on the product's grown box).
 
 Cost.  ``prepare_plan`` is 1-15 ms per show; probing every show of the public trees would take hours, so every file
@@ -73,7 +73,6 @@ if str(ROOT) not in sys.path:
 import fitz  # noqa: E402
 
 from model.text_commit.cid_fonts import CidCapabilityFailure  # noqa: E402
-from model.text_commit.dto import RejectReason  # noqa: E402
 from model.text_commit.fonts import _BASE14_ALIASES, DocumentFontRegistry, FontCapability, _is_symbolic  # noqa: E402
 from model.text_commit.glyph_boxes import TjItem, tj_items  # noqa: E402
 from model.text_commit.inspect import _origin_in_page_space, page_has_widgets_or_signatures, read_page_streams  # noqa: E402
@@ -343,7 +342,7 @@ def screen_document(doc: fitz.Document, *, page_cap: int, probe_cap: int, reach_
                 t1 = _code(_probe(doc, page, registry, text, replacement, origin, 1))
                 t_probe += time.perf_counter() - t
                 n_probe += 2
-                reach = t1 == RejectReason.TJ_KERN_IN_TIER1_RANGE
+                reach = t1 == "PREPARED"
                 example.update(t1=t1, kern=kern,
                                kern_pt=round(-kern / 1000.0 * show.font_size * show.hscale / 100.0, 3))
                 if kern == 0.0:
@@ -469,7 +468,7 @@ def summary_text(summary: Mapping[str, dict], records: Iterable[Mapping[str, obj
                     f"p{e['page']} s{e['seq']} n={e['n']}" + (f" K={e['kern']}" if "kern" in e else "")
                     + (f" gz={e['gz_glyphs']}" if "gz_glyphs" in e else "")
                     + (f" leg={e['leg']}{'' if e.get('leg_ok') else '!'}" if "leg" in e else "")
-                    for e in b["examples"] if (e.get("t1") == RejectReason.TJ_KERN_IN_TIER1_RANGE) or e.get("t0") == "PREPARED")
+                    for e in b["examples"] if "PREPARED" in (e.get("t0"), e.get("t1")))
                 tag = " (no producer)" if fam == "<none>" else " (new series)" if fam in entry["new_families"] else ""
                 lines.append(f"| {fam}{tag} | {sha} | {rec['path']} | "
                              f"{entry['registered'].get(sha, '-')} | {b['qualifying']} | {b['probed']} | {b['reach']} | "

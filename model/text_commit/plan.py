@@ -37,6 +37,7 @@ from model.text_commit.cid_fonts import (
 )
 from model.text_commit.dto import (
     SPLICE_KIND_STRING_TOKEN,
+    SPLICE_KIND_TJ_RUN,
     SPLICE_KIND_WHOLE_OPERATOR,
     CommitTier,
     RejectReason,
@@ -66,13 +67,18 @@ from model.text_commit.inspect import (
     require_indirect_annotations,
 )
 from model.text_commit.marked_content import admit_show_wrappers
-from model.text_commit.patch import build_kern_compensated_transplant, kern_for_displacement
+from model.text_commit.patch import (
+    build_kern_compensated_transplant,
+    build_tj_run_replacement,
+    kern_for_displacement,
+)
 from model.text_commit.pdf_lexer import (
     TokenKind,
     encode_hex_string,
     encode_literal_string,
 )
 from model.text_commit.replay import McWrapper, ShowOp
+from model.text_commit.tj_run import TjRunFailure, TjRunPlan, plan_tj_run, split_gapped_edit
 from model.text_commit.transforms import (
     PageVisualFrame,
     UnsupportedPageGeometryError,
@@ -221,15 +227,15 @@ class ShowGateAdmission:
     land (the render-mode ladder's proven mode) -- construct it by keyword
     and read it by name, never by position or unpacking.
 
-    ``item_span`` is the admitted single-item ``TJ``'s INNER string item,
-    with absolute offsets into its own stream; ``None`` for a ``Tj``, whose
-    splice covers the whole string operand.  It is carried here so
-    :func:`_build_tier0` reads the proven range instead of re-lexing the
-    array and possibly disagreeing with the gate that admitted it.
+    ``item_spans`` are the admitted ``TJ`` array's items in order (strings
+    and kerns), with absolute offsets into its own stream; ``None`` for a
+    ``Tj``, whose splice covers the whole string operand.  Carried here so
+    the run planner reads the proven ranges instead of re-lexing the array
+    and possibly disagreeing with the gate that admitted it.
 
     ``pen`` is the PROVEN stroke pen of an admitted ``render_mode == 2``
     show (tandem plan D8) and ``None`` for the fill mode, which strokes
-    nothing.  Carried for the same reason as ``item_span``: the pen is
+    nothing.  Carried for the same reason as ``item_spans``: the pen is
     resolved ONCE, here, against the page's ``/Resources /ExtGState``, and
     every consumer (the honest fallback ``target_bbox`` outset today; the
     duplicate-painter gate's conservative core outset next) reads that one
@@ -237,7 +243,7 @@ class ShowGateAdmission:
     """
 
     capability: FontCapability
-    item_span: TjSpan | None = None
+    item_spans: tuple[TjSpan, ...] | None = None
     pen: StrokePen | None = None
 
 
@@ -268,11 +274,12 @@ class _ClassifiedTarget:
     # "literal" (simple fonts) or "hex" (Identity-H CID operands): decides
     # how ``replacement_encoded`` is serialized into the spliced operator.
     operand_kind: str
-    # T16-4X S1: the admitted single-item ``TJ``'s inner string item, with
-    # absolute offsets into ``stream_bytes``; ``None`` for a ``Tj``, whose
-    # splice covers the whole string operand.  Proven ONCE, by
-    # ``tier0_show_gate``, and carried rather than re-lexed.
-    show_item_span: TjSpan | None = None
+    # T16-4X S4: which items of the target ``TJ`` array this edit rewrites;
+    # ``None`` for a ``Tj``, whose splice covers the whole string operand.
+    # ``source_advance``/``replacement_advance`` above are then the array's
+    # EXTENTS: string advances minus the kerns between its strings (the kerns
+    # after the last string are not part of the text's width).
+    run: TjRunPlan | None = None
     # Task 13 P2: the admitted show's cardinal visual baseline direction
     # (transforms.admission_verdict) — the ONE direction every growth
     # probe shares.
@@ -712,6 +719,7 @@ def _painter_glyph_ink(
     streams: Mapping[int, bytes] | None,
     frame: PageVisualFrame | None,
     cids: tuple[int, ...] | None = None,
+    replacement_items: tuple[TjItem, ...] | None = None,
 ) -> list[_Rect] | None:
     """Per-glyph ink boxes for one show, in visual space.
 
@@ -721,7 +729,8 @@ def _painter_glyph_ink(
 
     ``cids`` replaces the shown string with an arbitrary CID sequence placed
     by THIS show's own cursor — how the target's replacement ink is bounded
-    before it exists on the page.
+    before it exists on the page.  ``replacement_items`` is the same with the
+    kerns an edited ``TJ`` array keeps between its strings.
     """
     if (
         not show.origin_reliable
@@ -743,7 +752,9 @@ def _painter_glyph_ink(
     if units_per_em is None:
         return None
     items = (
-        _show_items(show, streams)
+        replacement_items
+        if replacement_items is not None
+        else _show_items(show, streams)
         if cids is None
         else (TjItem("string", capability.encode_cids(cids)),)
     )
@@ -880,6 +891,7 @@ def duplicate_source_painter_detail(
     capabilities: dict[str, FontCapability] | None = None,
     streams: Mapping[int, bytes] | None = None,
     replacement_cids: tuple[int, ...] | None = None,
+    replacement_items: tuple[TjItem, ...] | None = None,
     glyph_boxes: GlyphBoxCache | None = None,
     frame: PageVisualFrame | None = None,
     pen: StrokePen | None = None,
@@ -1046,6 +1058,7 @@ def duplicate_source_painter_detail(
                     streams=streams,
                     frame=frame,
                     cids=replacement_cids,
+                    replacement_items=replacement_items,
                 )
                 if source_ink is not None and after_ink is not None:
                     target_ink = source_ink + after_ink
@@ -1259,20 +1272,19 @@ def _read_one_stream(doc: fitz.Document, xref: int) -> bytes | None:
         return None
 
 
-def _tj_inner_item_span(
+def _tj_array_spans(
     show: ShowOp, stream: bytes | None
-) -> TjSpan | PlanRejection:
-    """The single inner string item of an admissible ``TJ``, or a refusal.
+) -> tuple[TjSpan, ...] | PlanRejection:
+    """The items of an admissible ``TJ`` array, or a refusal.
 
-    Three independent verdicts, three codes (T16-4X S1): the operand range
-    must re-lex to the recorded operand (``TJ_ITEM_RELEX_FAILED``), it must
-    carry exactly one string item (``TJ_MULTI_ITEM_ARRAY`` -- kerns BETWEEN
-    items are S4's problem), and no kern may PRECEDE that item
+    The operand range must re-lex to the recorded operand
+    (``TJ_ITEM_RELEX_FAILED``) and no kern may PRECEDE the first string
     (``TJ_LEADING_KERN_UNPROVEN``: a leading kern displaces the ink from
-    ``origin_user``, which :func:`_painter_core_quad` and the
-    ``target_bbox`` fallback both take as the ink origin).  Kerns AFTER the
-    item are admitted -- their bytes lie outside the spliced range and stay
-    byte-identical, so the advance they contribute is unchanged.
+    ``origin_user``, which binding, :func:`_painter_core_quad` and the
+    ``target_bbox`` fallback all take as the ink origin; 0.1 % of kerned
+    arrays in the local corpus).  Any number of strings is admitted since S4:
+    :func:`~model.text_commit.tj_run.plan_tj_run` decides what an edit may
+    rewrite.
     """
     spans = tj_item_spans(stream, show) if stream is not None else None
     if spans is None:
@@ -1280,21 +1292,13 @@ def _tj_inner_item_span(
             RejectReason.TJ_ITEM_RELEX_FAILED,
             "TJ operand byte range does not re-lex to the recorded operand",
         )
-    strings = [span for span in spans if span.kind == "string"]
-    if len(strings) != 1:
-        return PlanRejection(
-            RejectReason.TJ_MULTI_ITEM_ARRAY,
-            f"TJ array carries {len(strings)} string items; Tier 0 splices "
-            "exactly one",
-        )
-    item = strings[0]
-    if any(span.kind == "kern" and span.start < item.start for span in spans):
+    if spans and spans[0].kind == "kern":
         return PlanRejection(
             RejectReason.TJ_LEADING_KERN_UNPROVEN,
-            "a kern precedes the TJ array's only string item, displacing its "
+            "a kern precedes the TJ array's first string item, displacing its "
             "ink from the recorded show origin",
         )
-    return item
+    return spans
 
 
 # The bounded ``/Parent`` walk for an INHERITED ``/Resources`` dict.  Four
@@ -1659,8 +1663,7 @@ def tier0_show_gate(
     ``test_text_commit_structural_gates.py``.  In order:
 
     1. operator/``string_kind`` is a complete single-string ``Tj``, or a
-       ``TJ`` whose array holds exactly one string item with no kern
-       before it (T16-4X S1)
+       ``TJ`` array with no kern before its first string (T16-4X S1, S4)
     2. ``rise``, then the render-mode ladder: mode 0 admitted, mode 2
        admitted with a PROVEN stroke pen, every other mode refused by name
        (T16-4 Steps 7-8)
@@ -1698,11 +1701,11 @@ def tier0_show_gate(
     # A hex operand is admitted alongside a literal one: the two encode the
     # same bytes, and the patch below replaces the operand token
     # (delimiters included) with a freshly encoded one, so nothing of the
-    # source string's spelling survives to matter.  T16-4X S1 admits ``TJ``
-    # as well, but ONLY the single-string-item shape, and the splice then
-    # covers that inner item alone -- ``[``, ``]``, every kern and the
-    # operator keyword stay byte-identical (tandem plan D3).
-    item_span: TjSpan | None = None
+    # source string's spelling survives to matter.  A ``TJ`` array is admitted
+    # too (one string since T16-4X S1, any number since S4); the splice then
+    # covers only the items the edit rewrites -- ``[``, ``]``, every other
+    # item and the operator keyword stay byte-identical (tandem plan D3).
+    item_spans: tuple[TjSpan, ...] | None = None
     if show.operator == "TJ":
         if show.string_kind != "array":
             return PlanRejection(
@@ -1713,10 +1716,10 @@ def tier0_show_gate(
         stream = None if streams is None else streams.get(show.stream_xref)
         if stream is None:
             stream = _read_one_stream(doc, show.stream_xref)
-        proven = _tj_inner_item_span(show, stream)
+        proven = _tj_array_spans(show, stream)
         if isinstance(proven, PlanRejection):
             return proven
-        item_span = proven
+        item_spans = proven
     elif show.operator != "Tj" or show.string_kind not in ("literal", "hex"):
         return PlanRejection(
             RejectReason.NOT_SINGLE_LITERAL_TJ,
@@ -1828,14 +1831,18 @@ def tier0_show_gate(
     # of that block is replacement-dependent and stayed behind in
     # ``_classify_common``) — same position in the ladder, same detail.
     #
-    # T16-4X S1: an ``array`` operand is admitted here too, but only when
-    # the ONE inner item proven above is itself a hex string -- a literal
-    # inner item is exactly the spelling the hex-only scope refuses, and
-    # the second emission site must not mask the first (PITFALLS.md:1997).
+    # T16-4X S1/S4: an ``array`` operand is admitted here too, but only when
+    # EVERY string item is itself a hex string -- a literal inner item is
+    # exactly the spelling the hex-only scope refuses, and the second
+    # emission site must not mask the first (PITFALLS.md:1997).
     if capability.cid is not None:
         hex_operand = (
-            item_span.token_kind is TokenKind.HEXSTRING
-            if item_span is not None
+            all(
+                span.token_kind is TokenKind.HEXSTRING
+                for span in item_spans
+                if span.kind == "string"
+            )
+            if item_spans is not None
             else show.string_kind == "hex"
         )
         if not hex_operand:
@@ -1844,7 +1851,7 @@ def tier0_show_gate(
                 "type0 v1 scope admits only single HEX-string Tj operands",
             )
 
-    return ShowGateAdmission(capability=capability, item_span=item_span, pen=pen)
+    return ShowGateAdmission(capability=capability, item_spans=item_spans, pen=pen)
 
 
 def _classify_common(
@@ -2020,6 +2027,24 @@ def _classify_common(
         return admission
     capability = admission.capability
 
+    # T16-4X S4: when the show draws spaces of the page text as kern gaps, its
+    # codes spell a shorter text.  Everything measured or encoded below uses
+    # that text; the plan keeps the page's own (what V0c must find again).
+    shown_text, shown_replacement = target_text, replacement_text
+    window: tuple[int, int] | None = None
+    if binding.gaps:
+        assert admission.item_spans is not None  # only a TJ array has gaps
+        mapped = split_gapped_edit(
+            target_text,
+            replacement_text,
+            binding.gaps,
+            sum(span.kind == "string" for span in admission.item_spans),
+        )
+        if isinstance(mapped, TjRunFailure):
+            return PlanRejection(mapped.reason, mapped.detail)
+        target_text, replacement_text = mapped.source_text, mapped.replacement_text
+        window = mapped.window
+
     # The CIDs this edit will PAINT, for the duplicate-painter gate's exact
     # arm; ``None`` on the simple-font path, where that arm never runs.
     replacement_cids: tuple[int, ...] | None = None
@@ -2133,6 +2158,32 @@ def _classify_common(
             tolerance = max(_ADVANCE_TOL_PER_PT * show.font_size, 1e-4)
         operand_kind = "literal"
 
+    # T16-4X S4: for an array, decide which items this edit rewrites and turn
+    # both advances into EXTENTS.  A kern between two strings is part of the
+    # text's width; a kern after the last one is not (folding Tier 1's own
+    # trailing ``K`` in would understate the growth and skip the blank proof).
+    run: TjRunPlan | None = None
+    if admission.item_spans is not None:
+        planned = plan_tj_run(
+            streams[show.stream_xref],
+            admission.item_spans,
+            replacement_encoded,
+            code_bytes=2 if capability.cid is not None else 1,
+            window=window,
+        )
+        if isinstance(planned, TjRunFailure):
+            return PlanRejection(planned.reason, planned.detail)
+        run = planned
+        if run.source_kern or run.result_kern:
+            old_advance -= run.source_kern / 1000.0 * show.font_size
+            new_advance -= run.result_kern / 1000.0 * show.font_size
+            if old_advance <= 0.0 or new_advance <= 0.0:
+                return PlanRejection(
+                    RejectReason.TJ_RUN_ALIGNMENT_UNPROVEN,
+                    "the TJ array's kerns move its end back to its start, so "
+                    "its text has no provable extent",
+                )
+
     # Task 13 P2: the show's cardinal visual baseline direction — it is
     # recomputed (cheap, pure) rather than threaded through the binding.
     # Usually an admission (binding proved it); the exception is a bound
@@ -2192,6 +2243,7 @@ def _classify_common(
         shows=resolved.replay.shows,
         streams=streams,
         replacement_cids=replacement_cids,
+        replacement_items=run.result_items if run is not None else None,
         glyph_boxes=registry.glyph_boxes,
         frame=frame,
         # T16-4 Step 9: the pen the show gate PROVED for this target, or
@@ -2265,8 +2317,8 @@ def _classify_common(
         show=show,
         capability=capability,
         stream_bytes=stream_bytes,
-        target_text=target_text,
-        replacement_text=replacement_text,
+        target_text=shown_text,
+        replacement_text=shown_replacement,
         source_encoded=source_encoded,
         replacement_encoded=replacement_encoded,
         source_advance=old_advance,
@@ -2281,7 +2333,7 @@ def _classify_common(
             else None
         ),
         operand_kind=operand_kind,
-        show_item_span=admission.item_span,
+        run=run,
         trm_direction=trm_direction,
         trm_reflected=trm_reflected,
         frame=frame,
@@ -2299,9 +2351,15 @@ def _build_tier0(
     # Raw-vs-raw advance equality is scale-invariant: the same positive Th
     # multiplies both sides, so the existing tolerance floors stay meaningful.
     advance_delta = classified.replacement_advance - classified.source_advance
-    if classified.trm_reflected and abs(advance_delta) > (
-        classified.advance_tolerance
-    ):
+    # Rewriting several items is more than one string token can say, whatever
+    # the total advance does; Tier 1's ``tj_run`` grammar can.
+    run = classified.run
+    several_items = run is not None and not run.single_item
+    needs_kern = abs(advance_delta) > classified.advance_tolerance or several_items
+    change = f"consumed advance would change by {advance_delta:+.3f}pt"
+    if several_items:
+        change += " and the edit rewrites more than one string of the TJ array"
+    if classified.trm_reflected and needs_kern:
         # Plan section 2.C: checked BEFORE the ADVANCE_MISMATCH refusal,
         # because that code escalates to Tier 1 -- a whole-operator
         # transplant verified through a grown box no mirrored show has been
@@ -2309,26 +2367,24 @@ def _build_tier0(
         return PlanRejection(
             RejectReason.TRM_REFLECTED_ADVANCE_CHANGE,
             "reflected text is admitted only as an exactly equal-advance "
-            f"splice; consumed advance would change by {advance_delta:+.3f}pt",
+            f"splice; {change}",
         )
-    if abs(advance_delta) > classified.advance_tolerance:
+    if needs_kern:
         return PlanRejection(
             RejectReason.ADVANCE_MISMATCH,
-            "consumed advance would change by "
-            f"{classified.replacement_advance - classified.source_advance:+.3f}pt; "
-            "Tier 0 must preserve it exactly",
+            f"{change}; Tier 0 must preserve it exactly in one string",
         )
 
-    # T16-4X S1: a single-item ``TJ`` splices the INNER item alone, so
-    # ``[``, ``]``, every kern and the ``TJ`` keyword are byte-identical
-    # pre/post and the operand still lexes as exactly one string token
-    # (tandem plan D3).  A ``Tj`` splices its whole string operand, as
-    # before -- the range is the gate's, never re-derived here.
-    item_span = classified.show_item_span
-    if item_span is None:
+    # A ``TJ`` splices ONE inner item, so ``[``, ``]``, every other item,
+    # every kern and the ``TJ`` keyword are byte-identical pre/post and the
+    # range still lexes as exactly one string token (tandem plan D3).  A
+    # ``Tj`` splices its whole string operand, as before.
+    if run is None:
         splice_start, splice_end = show.string_start, show.string_end
+        encoded = classified.replacement_encoded
     else:
-        splice_start, splice_end = item_span.start, item_span.end
+        splice_start, splice_end = run.item_start, run.item_end
+        encoded = run.pieces[0]  # one item: ``needs_kern`` refused the rest
     expected = classified.stream_bytes[splice_start:splice_end]
     replacement = StreamReplacement(
         stream_xref=show.stream_xref,
@@ -2336,9 +2392,9 @@ def _build_tier0(
         end=splice_end,
         expected_bytes=expected,
         replacement_bytes=(
-            encode_hex_string(classified.replacement_encoded)
+            encode_hex_string(encoded)
             if classified.operand_kind == "hex"
-            else encode_literal_string(classified.replacement_encoded)
+            else encode_literal_string(encoded)
         ),
         expected_stream_digest=classified.binding.stream_digest,
     )
@@ -2493,31 +2549,15 @@ def _build_tier1(
     # _classify_common already refused a None font_resource
     # (FONT_FACE_UNAVAILABLE); this is a type narrowing, not a new check.
     assert show.font_resource is not None
-    # T16-4X S1 fence.  Tier 0 splices a single-item ``TJ``'s INNER item, so
-    # the array's own kerns are byte-identical pre/post; Tier 1 replaces the
-    # WHOLE operator with ``[(new) K] TJ`` (``patch.
-    # build_kern_compensated_transplant``), which DELETES those kerns while
-    # ``K`` compensates only the string advance -- every downstream show on
-    # the line moves.  MEASURED before this fence existed: such a commit
-    # succeeded and verification did not catch it (a page whose only show is
-    # the target has no neighbour to move), so this is a real fail-closed
-    # gate, not belt and braces.  Re-lexed here rather than carried on the
-    # classification: this is the tier that needs the fact.  Kern-sum
-    # arithmetic (admitting these under a ``"tj_run"`` splice) is S4.
-    if show.operator == "TJ":
-        spans = tj_item_spans(classified.stream_bytes, show)
-        if spans is None:
-            return PlanRejection(
-                RejectReason.TJ_ITEM_RELEX_FAILED,
-                "target TJ operand range does not re-lex to the recorded "
-                "array, so a whole-op transplant cannot be proven safe",
-            )
-        if any(span.kind == "kern" for span in spans):
-            return PlanRejection(
-                RejectReason.TJ_KERN_IN_TIER1_RANGE,
-                "target TJ array carries kern numbers inside the operator "
-                "range that a whole-op Tier 1 transplant would delete",
-            )
+    # A whole-operator transplant of a ``TJ`` would DELETE the array's own
+    # kerns while ``K`` compensates only the string advance, moving every
+    # downstream show (measured: such a commit once succeeded).  So any array
+    # with a kern or a second string -- Tier 1's own ``[(new) K] TJ`` output
+    # included, which is what made a second edit impossible until 2026-12-24
+    # -- takes the ``"tj_run"`` splice instead.
+    run = classified.run
+    if run is not None and run.single_item and len(run.result_items) == 1:
+        run = None  # ``[(old)] TJ``: the plain whole-operator transplant
     th = show.hscale / 100.0
     growth = max(
         0.0, classified.replacement_advance - classified.source_advance
@@ -2574,14 +2614,28 @@ def _build_tier1(
         # the numeric boundary is a PLAN outcome, so it becomes a stable
         # reason code here instead of an exception escaping ``prepare``.
         return PlanRejection(RejectReason.UNSUPPORTED_TEXT_STATE, str(exc))
-    replacement = build_kern_compensated_transplant(
-        classified.stream_bytes,
-        show,
-        replacement_encoded=classified.replacement_encoded,
-        source_advance=classified.source_advance,
-        replacement_advance=classified.replacement_advance,
-        string_kind=classified.operand_kind,
-    )
+    # T16-4X S1 review L1: the label must SAY which grammar was spliced -- it
+    # is in the token preimage and ``verify._target_operator_failure``
+    # dispatches on it.
+    if run is not None:
+        splice_kind = SPLICE_KIND_TJ_RUN
+        replacement = build_tj_run_replacement(
+            classified.stream_bytes,
+            show,
+            run,
+            kern=kern,
+            string_kind=classified.operand_kind,
+        )
+    else:
+        splice_kind = SPLICE_KIND_WHOLE_OPERATOR
+        replacement = build_kern_compensated_transplant(
+            classified.stream_bytes,
+            show,
+            replacement_encoded=classified.replacement_encoded,
+            source_advance=classified.source_advance,
+            replacement_advance=classified.replacement_advance,
+            string_kind=classified.operand_kind,
+        )
     token = _content_token(
         classified.fingerprint,
         replacement,
@@ -2595,11 +2649,7 @@ def _build_tier1(
         style_overrides=classified.style_overrides,
         geometry_intent=classified.geometry_intent,
         growth_direction=classified.trm_direction,
-        # T16-4X S1 review L1: this tier transplants the WHOLE operator, so
-        # it must SAY so -- both in the token preimage (a Tier 1 candidate
-        # can never collide with a Tier 0 one over the same range) and on
-        # the dataclass ``verify._target_operator_failure`` dispatches on.
-        splice_kind=SPLICE_KIND_WHOLE_OPERATOR,
+        splice_kind=splice_kind,
     )
     return PreparedEdit(
         token=token,
@@ -2615,7 +2665,7 @@ def _build_tier1(
         target_bbox_page=classified.target_bbox_page,
         page_fingerprint=classified.fingerprint,
         tier=CommitTier.TIER1_REBUILD_WITH_VALIDATED_FACE,
-        splice_kind=SPLICE_KIND_WHOLE_OPERATOR,
+        splice_kind=splice_kind,
         verify_bbox_page=verify_bbox_page,
         background_bbox_page=background_bbox_page,
         source_advance=classified.source_advance,

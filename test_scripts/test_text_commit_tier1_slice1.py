@@ -1378,7 +1378,7 @@ def test_non_escalating_rejections_stay_terminal_and_max_tier_zero_never_reaches
     doc.close()
 
     mc_doc = _stream_doc(
-        b"/P <</MCID 0>> BDC BT /F1 12 Tf 72 700 Td ("
+        b"/P <</MCID 0/ActualText (x)>> BDC BT /F1 12 Tf 72 700 Td ("
         + TARGET.encode()
         + b") Tj ET EMC"
     )
@@ -1397,10 +1397,10 @@ def test_non_escalating_rejections_stay_terminal_and_max_tier_zero_never_reaches
     )
     assert isinstance(mc_rejection, PlanRejection)
     # Task 13 P1: the blanket UNSUPPORTED_TEXT_STATE became the taxonomy
-    # admission — this /P <</MCID 0>> wrapper is structure content, still
-    # terminal at max_tier=1 (the MC_* gates are tier-independent).
+    # admission — a wrapper that replaces its text is terminal at
+    # max_tier=1 too (the MC_* gates are tier-independent).
     assert mc_rejection.reason == RejectReason.MC_WRAPPER_NOT_PURE_LAYER
-    assert "struct_content" in mc_rejection.detail
+    assert "actual_text" in mc_rejection.detail
     assert page_fingerprint(mc_doc, mc_page) == mc_fp_before
     mc_doc.close()
 

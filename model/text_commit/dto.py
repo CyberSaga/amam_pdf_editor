@@ -104,9 +104,15 @@ class RejectReason:
     # independent gate, adopted VERBATIM from the red contract in
     # test_scripts/test_text_commit_mc_admission.py (which keeps its own
     # literal constants on purpose).  The blanket "inside a marked-content
-    # sequence" UNSUPPORTED_TEXT_STATE rejection is replaced by these:
-    # only a default-visible pure /OC layer stack is admitted.
+    # sequence" UNSUPPORTED_TEXT_STATE rejection is replaced by these.
+    # Admitted since T16-4X S2 besides a default-visible /OC layer: tagged
+    # content (/MCID), artifacts and bare BMC wrappers whose property keys are
+    # all inert.  "Not pure layer" now reads "carries more than that"; the
+    # code string is telemetry and stays.
     MC_WRAPPER_NOT_PURE_LAYER = "mc_wrapper_not_pure_layer"
+    # A named /Properties target of a non-/OC wrapper that is missing,
+    # unreadable or not a dictionary.
+    MC_PROPERTIES_UNRESOLVED = "mc_properties_unresolved"
     MC_LAYER_NOT_DEFAULT_VISIBLE = "mc_layer_not_default_visible"
     MC_MALFORMED_PAIRING = "mc_malformed_pairing"
     MC_SPLICE_CROSSES_WRAPPER_BOUNDARY = "mc_splice_crosses_wrapper_boundary"
@@ -154,22 +160,24 @@ class RejectReason:
     # single ``NOT_SINGLE_LITERAL_TJ`` code covered three independent
     # verdicts and reusing it would let any of these gates be deleted
     # without a test noticing (the Task 11 note above).
-    #   * TJ_MULTI_ITEM_ARRAY -- a second string item means kerns BETWEEN
-    #     items, which a single-item splice cannot compensate.  Emitted here
-    #     UNTIL S4 (kerned run binding) replaces this emission site; the code
-    #     then stays declared with a retirement note, never renamed.
+    #   * TJ_MULTI_ITEM_ARRAY -- RETIRED 2026-12-24 by S4 (``tj_run.py`` edits
+    #     multi-item arrays); no emission site.  Kept declared so recorded
+    #     evidence still parses; never rename or reuse it.
     #   * TJ_LEADING_KERN_UNPROVEN -- a kern before the item displaces the
     #     ink from ``ShowOp.origin_user``, which the painter core quad and
     #     the ``target_bbox`` fallback both assume is where the ink starts.
     #   * TJ_ITEM_RELEX_FAILED -- the operand byte range does not re-lex to
     #     the recorded operand: an integrity failure, distinct from the
     #     operand-scope refusal, and never papered over as one.
-    #   * TJ_KERN_IN_TIER1_RANGE -- Tier 0 splices the inner item and leaves
-    #     the array's kerns alone, but Tier 1 replaces the WHOLE operator
-    #     and would delete them (measured: it committed, moving downstream
-    #     ink).  Emitted only by the Tier 1 fence, and retired by S4, whose
-    #     "tj_run" grammar re-emits the kern sum; the name then stays
-    #     declared with a retirement note, never renamed or reused.
+    #   * TJ_KERN_IN_TIER1_RANGE -- RETIRED 2026-12-24 by S4: Tier 1 used to
+    #     replace the whole operator and would have deleted the array's kerns;
+    #     the "tj_run" grammar keeps them.  Kept declared, as above.
+    #   * TJ_RUN_ALIGNMENT_UNPROVEN (S4) -- the edit would swallow a kern wide
+    #     enough to be a visible gap, or an item boundary splits a code.
+    #   * TJ_KERN_SUM_UNPROVEN (S4) -- the array's kerns, or their sum, are not
+    #     finite, so no compensation can be computed.
+    TJ_RUN_ALIGNMENT_UNPROVEN = "tj_run_alignment_unproven"
+    TJ_KERN_SUM_UNPROVEN = "tj_kern_sum_unproven"
     TJ_MULTI_ITEM_ARRAY = "tj_multi_item_array"
     TJ_LEADING_KERN_UNPROVEN = "tj_leading_kern_unproven"
     TJ_ITEM_RELEX_FAILED = "tj_item_relex_failed"
@@ -220,6 +228,13 @@ SPLICE_KIND_STRING_TOKEN = "string_token"
 # a Tier 1 candidate can never collide with a string-token one in the plan
 # token (which folds this value).
 SPLICE_KIND_WHOLE_OPERATOR = "whole_operator"
+# T16-4X S4 (lane A3, 2026-12-24): a run of string items of a ``TJ`` array
+# replaced by ``STRING <kept items, verbatim> NUMBER`` (``tj_run.py``).  The
+# brackets, every kept item and every kern outside the rewritten run stay
+# byte-identical, and the NUMBER is exactly the displacement the replaced bytes
+# lost.  A second Tier 1 edit of the ``[(new) K] TJ`` Tier 1 itself writes is
+# the one-item case.
+SPLICE_KIND_TJ_RUN = "tj_run"
 
 
 class CommitStatus(str, Enum):

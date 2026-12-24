@@ -17,15 +17,16 @@ exactly one show, and only then groups them:
    (PARSER order -- ``origin.x`` reverses a mirrored show);
 2. exactly one RELIABLE-origin show has its origin within
    :data:`ORIGIN_TOL_PT` of the first member's origin;
-3. that show is ONE string item painted with zero character spacing
-   (VERIFY F2, 2026-09-30): MuPDF synthesizes page-text spaces from TJ
-   kern gaps and from ``Tc`` gaps (helv 12 pt: kern -100 no space, -150 a
-   space; Tc 1.5 none, Tc 2.0 'B u f f e r'), and those spaces are not in
-   the decoded show.  Where MuPDF inserts one is its own gap heuristic,
-   which stream bytes cannot prove, so such shows never group (the editor
-   must show what the page shows, plan section 3).  With one string item
-   and ``Tc == 0`` consecutive glyphs abut exactly, so the only page-text
-   whitespace is the show's own; ``Tw`` only widens a real space, and a
+3. that show is painted with zero character spacing, and is ONE string item
+   or (S4, 2026-12-24) several whose gaps are each certainly nothing or
+   certainly one space (:func:`_shown_array_text`).  VERIFY F2, 2026-09-30:
+   MuPDF synthesizes page-text spaces from TJ kern gaps and from ``Tc``
+   gaps (helv 12 pt: kern -100 no space, -150 a space; Tc 1.5 none, Tc 2.0
+   'B u f f e r'), and those spaces are not in the decoded show.  The editor
+   must show what the page shows (plan section 3), so a gap near MuPDF's
+   threshold never groups, a gap clear of it reads as a space only if the
+   index cut the line there too (:func:`_cut_at_every_space`), and the
+   group's text carries that space.  ``Tw`` only widens a real space, and a
    gap big enough to break the line fails step 5;
 4. that show decodes (Type0 Identity-H through its ToUnicode evidence,
    simple fonts through latin-1, the same two legs as binding);
@@ -68,16 +69,19 @@ import logging
 import math
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from itertools import accumulate
 
 import fitz
 
 from model.edit_requests import SourceShowRef
 from model.text_commit.evidence import ReplayEvidenceKey, compute_evidence_key
 from model.text_commit.fonts import DocumentFontRegistry, FontCapability
+from model.text_commit.glyph_boxes import tj_item_spans
 from model.text_commit.inspect import read_page_streams
 from model.text_commit.replay import ShowOp, replay_page_streams
+from model.text_commit.tj_run import MAX_DROPPED_KERN, item_bytes, kerns_between
 from model.text_commit.transforms import page_visual_frame_or_none
 
 logger = logging.getLogger(__name__)
@@ -96,6 +100,11 @@ _INTERIOR_EPS_PT = 0.01
 UNTRACKED_BAND_EM = 3.0
 # |det| below this is a singular text matrix (rule 7 fails closed).
 _SINGULAR_DET = 1e-12
+# A gap this wide (em) certainly shows as one space on the same line.  Measured
+# 2026-12-24 with Helvetica 12 pt: 0.15 none, 0.16 a space, 0.8 a space, 0.9 a
+# new line.  Between two CJK characters MuPDF adds none, hence Latin only.
+SURE_GAP_EM = (0.2, 0.8)
+_LAST_LATIN = 0x24F
 
 
 # Reopen-anchor key namespace for a multi-member group (UI step 3): the
@@ -126,7 +135,7 @@ def group_anchor_first_member(key: str) -> str | None:
 class SourceRunGroup:
     """One proven show-equals-line group, in the index's (dict) space."""
 
-    text: str  # the decoded show text, verbatim (spaces included)
+    text: str  # what the page shows: the decoded show, plus its gap spaces
     member_span_ids: tuple[str, ...]  # parser (span_idx) order
     bbox: tuple[float, float, float, float]  # union of the member bboxes
     origin: tuple[float, float]  # first member's origin
@@ -355,6 +364,7 @@ def group_page_runs(
         if not s.origin_reliable
     ]
     origin_index = _OriginIndex(base_origins)
+    stream_by_xref = dict(streams)
     proven: list[SourceRunGroup] = []
     for members in lines.values():
         members.sort(key=lambda r: int(r.span_idx))
@@ -368,6 +378,7 @@ def group_page_runs(
             visual,
             untracked,
             origin_index=origin_index,
+            streams=stream_by_xref,
         )
         if group is not None:
             proven.append(group)
@@ -383,6 +394,62 @@ def group_page_runs(
     return groups
 
 
+def _shown_array_text(
+    page: fitz.Page,
+    show: ShowOp,
+    streams: Mapping[int, bytes] | None,
+    registry: DocumentFontRegistry,
+    resolved: dict[str, FontCapability | None],
+) -> str | None:
+    """What the page shows for a multi-item ``TJ``, or ``None`` when unsure.
+
+    Kerning up to :data:`~model.text_commit.tj_run.MAX_DROPPED_KERN` shows
+    nothing.  A rightward gap of :data:`SURE_GAP_EM` shows one space between
+    two Latin characters (none is added after a real space).  Everything
+    between, beyond or beside those is MuPDF's own judgement: ``None``.
+    ``Tz`` scales a kern on the page, so both readings must agree.
+    """
+    stream = streams.get(show.stream_xref) if streams is not None else None
+    spans = tj_item_spans(stream, show) if stream is not None else None
+    if stream is None or not spans or spans[0].kind == "kern":
+        return None
+    items: list[str] = []
+    for span in spans:
+        if span.kind == "string":
+            decoded = _decode_show(
+                page, replace(show, decoded_bytes=item_bytes(stream, span)), registry, resolved
+            )
+            if decoded is None:
+                return None
+            if not decoded[0]:
+                return None  # paints nothing: the kerns on its two sides are one gap
+            if min(decoded[0]) < " ":
+                return None  # a raw control code (a tab) shows as something else
+            items.append(decoded[0])
+    th = show.hscale / 100.0
+    text = items[0]
+    for item, kern in zip(items[1:], kerns_between(spans), strict=True):
+        if max(abs(kern), abs(kern * th)) > MAX_DROPPED_KERN:
+            low, high = sorted((-kern / 1000.0, -kern * th / 1000.0))
+            if low < SURE_GAP_EM[0] or high > SURE_GAP_EM[1]:
+                return None
+            if item[0].isspace() or ord(item[0]) > _LAST_LATIN or ord(text[-1]) > _LAST_LATIN:
+                return None
+            if text[-1] != " ":
+                if text[-1].isspace():
+                    return None  # a no-break space: MuPDF adds one or not, by font
+                text += " "
+        text += item
+    return text
+
+
+def _cut_at_every_space(shown: str, members: Sequence[str]) -> bool:
+    """The index cuts a line at every space the page shows: a space of ``shown``
+    with no cut at the same place means the page shows none there."""
+    cuts = set(accumulate(len(_strip(member)) for member in members))
+    return set(accumulate(len(word) for word in shown.split())) <= cuts
+
+
 def _prove_line(
     page: fitz.Page,
     members: list,
@@ -394,6 +461,7 @@ def _prove_line(
     untracked: Sequence[_UntrackedBand | None] = (),
     *,
     origin_index: _OriginIndex | None = None,
+    streams: Mapping[int, bytes] | None = None,
 ) -> SourceRunGroup | None:
     first = members[0]
     first_origin = fitz.Point(first.origin)
@@ -412,13 +480,18 @@ def _prove_line(
         return None
     seq = candidates[0]
     show = shows[seq]
-    # Rule 3: no MuPDF-synthesized page-text space can exist inside the show.
-    if show.array_item_count != 1 or show.char_spacing != 0.0:
+    # Rule 3: every space MuPDF synthesizes inside the show is accounted for.
+    if show.char_spacing != 0.0:
         return None
     decoded = _decode_show(page, show, registry, resolved)
     if decoded is None:
         return None
     text, glyph_codes = decoded
+    if show.array_item_count != 1:
+        shown = _shown_array_text(page, show, streams, registry, resolved)
+        if shown is None or not _cut_at_every_space(shown, [r.text for r in members]):
+            return None
+        text = shown
     member_text = "".join(_strip(r.text) for r in members)
     if not member_text or _strip(text) != member_text:
         return None
