@@ -3,7 +3,10 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import fitz
 
@@ -61,11 +64,11 @@ class PageIndexEntry:
     fallback_rows: tuple[FallbackRow, ...]
 
 
-def _build_fallback_rows(blocks_raw: list[dict]) -> list[FallbackRow]:
+def _build_fallback_rows(blocks_raw: list[dict], indexes: list[int] | None = None) -> list[FallbackRow]:
     # The index dict is content_textpage(page, 0) + "dict": the very
     # extraction the miss fallback used to redo per lookup.
     rows: list[FallbackRow] = []
-    for block_idx, block in enumerate(blocks_raw):
+    for block_idx, block in zip(indexes if indexes is not None else range(len(blocks_raw)), blocks_raw):
         if block.get("type") != 0:
             continue
         font_name = "helv"
@@ -94,8 +97,19 @@ def _build_fallback_rows(blocks_raw: list[dict]) -> list[FallbackRow]:
     return rows
 
 
-def extract_page_entry(page_num: int, page: fitz.Page) -> PageIndexEntry:
-    """Pure half of the index build: interpret ``page`` and return its entry."""
+def _block_number(block: TextBlock) -> int:
+    tail = block.block_id.rpartition("_")[2]
+    return int(tail) if tail.isdigit() else 0
+
+
+def extract_page_entry(
+    page_num: int, page: fitz.Page, *, paragraph_grouping: bool = False
+) -> PageIndexEntry:
+    """Pure half of the index build: interpret ``page`` and return its entry.
+
+    ``paragraph_grouping`` (``TextCommitSettings``) regroups the paragraphs by
+    the visual line; blocks, runs and everything else stay the same.
+    """
     # Content only (F11-ANN-4): an annotation's appearance text is not an
     # editable block.  One interpretation serves both extractions.
     textpage = content_textpage(page, 0)
@@ -104,12 +118,13 @@ def extract_page_entry(page_num: int, page: fitz.Page) -> PageIndexEntry:
     plain_lines = _tbp._extract_plain_text_lines(page)
     page_blocks: list[TextBlock] = []
     page_spans: list[EditableSpan] = []
+    numbered = _tbp.numbered_blocks(page, textpage, blocks_raw)
 
-    for block_idx, block in enumerate(blocks_raw):
+    for position, block_idx, block in numbered:
         tb = _tbp._parse_block(page_num, block_idx, block)
         if tb is not None:
             page_blocks.append(tb)
-        raw_block = raw_blocks[block_idx] if block_idx < len(raw_blocks) else None
+        raw_block = raw_blocks[position] if position < len(raw_blocks) else None
         if raw_block and raw_block.get("type") == 0:
             runs = _tbp._parse_runs_from_raw_block(page_num, block_idx, raw_block, plain_lines=plain_lines)
             if runs:
@@ -117,7 +132,19 @@ def extract_page_entry(page_num: int, page: fitz.Page) -> PageIndexEntry:
                 continue
         page_spans.extend(_tbp._parse_spans(page_num, block_idx, block))
 
-    paragraphs = _tbp._build_paragraphs(page_num, page_spans)
+    native = [s for s in page_spans if not is_ocr_block(s.block_idx)]
+    paragraphs = _tbp._build_paragraphs(page_num, native)
+    if paragraph_grouping:
+        from model.paragraph_evidence import page_evidence
+        from model.paragraph_grouping import regroup
+
+        native_blocks = [raw_blocks[pos] for pos, idx, _ in numbered
+                         if not is_ocr_block(idx) and pos < len(raw_blocks)]
+        paragraphs = regroup(paragraphs, native, page_evidence(page, native_blocks))
+    paragraphs += [
+        dataclasses.replace(p, paragraph_id=f"{p.paragraph_id}_ocr")  # a merged vertical paragraph is numbered per call
+        for p in _tbp._build_paragraphs(page_num, [s for s in page_spans if is_ocr_block(s.block_idx)])
+    ]
     run_map: dict[str, str] = {}
     for para in paragraphs:
         for run_id in para.run_ids:
@@ -128,7 +155,9 @@ def extract_page_entry(page_num: int, page: fitz.Page) -> PageIndexEntry:
         paragraphs=tuple(paragraphs),
         run_map=run_map,
         plain_lines=tuple(plain_lines),
-        fallback_rows=tuple(_build_fallback_rows(blocks_raw)),
+        fallback_rows=tuple(
+            _build_fallback_rows([b for _pos, _idx, b in numbered], [idx for _pos, idx, _b in numbered])
+        ),
     )
 
 
@@ -368,8 +397,14 @@ def _check_entry(page_num: int, entry: PageIndexEntry) -> None:
         raise ValueError("entry run_map does not match the paragraphs' run_ids")
 
 
+OCR_BLOCK_BASE = _tbp.OCR_BLOCK_BASE
+is_ocr_block = _tbp.is_ocr_block
+
+
 class TextBlockManager:
     def __init__(self):
+        #: ``TextCommitSettings.paragraph_grouping``; the model keeps it current.
+        self.paragraph_grouping = False
         self._index: dict[int, list[TextBlock]] = {}
         self._span_index: dict[int, list[EditableSpan]] = {}
         self._paragraph_index: dict[int, list[EditableParagraph]] = {}
@@ -390,6 +425,10 @@ class TextBlockManager:
         # - "clean"  : cache matches the current doc snapshot for this page_idx
         # - "stale"  : cache exists but the page index was shifted by a structural op; must rebuild before use
         self._page_state: dict[int, str] = {}
+        self._hide_ocr = False  # see ``without_ocr``
+        # (store, page) -> (the page's stored list, the same without OCR entries).  Kept, because a cache may know a page's
+        # answer by the identity of its run list (``source_run.SourceRunResolver``).
+        self._own_lists: dict[tuple[str, int], tuple[list, list]] = {}
 
     def build_index(self, doc: fitz.Document) -> None:
         self._index.clear()
@@ -506,7 +545,10 @@ class TextBlockManager:
         self._page_state.update(remapped_state)
 
     def _build_page_index(self, page_num: int, page: fitz.Page) -> None:
-        self.install_page_entry(page_num, extract_page_entry(page_num, page))
+        self.install_page_entry(
+            page_num,
+            extract_page_entry(page_num, page, paragraph_grouping=self.paragraph_grouping),
+        )
 
     def install_page_entry(self, page_num: int, entry: PageIndexEntry) -> None:
         """Install half of the index build: write every per-page store and mark the page clean.
@@ -537,30 +579,50 @@ class TextBlockManager:
     def _build_fallback_rows(blocks_raw: list[dict]) -> list[FallbackRow]:
         return _build_fallback_rows(blocks_raw)
 
+    @contextmanager
+    def without_ocr(self) -> Iterator[None]:
+        """Inside the block every lookup answers for the page's own text only: what an edit may target."""
+        before, self._hide_ocr = self._hide_ocr, True
+        try:
+            yield
+        finally:
+            self._hide_ocr = before
+
+    def _shown(self, store: str, page_num: int, items: list, number: Callable[[Any], int]) -> list:
+        """``items``, or inside :meth:`without_ocr` its own-text part: ``items`` itself when nothing is OCR, else one
+        list per stored list."""
+        if not self._hide_ocr or not items:
+            return items
+        known = self._own_lists.get((store, page_num))
+        if known is None or known[0] is not items:
+            own = [item for item in items if not is_ocr_block(number(item))]
+            known = self._own_lists[store, page_num] = (items, own if len(own) < len(items) else items)
+        return known[1]
+
     def get_fallback_rows(self, page_num: int) -> list[FallbackRow]:
-        return self._fallback_rows.get(page_num, [])
+        return self._shown("rows", page_num, self._fallback_rows.get(page_num, []), lambda row: row.block_idx)
 
     def get_blocks(self, page_num: int) -> list[TextBlock]:
-        return self._index.get(page_num, [])
+        return self._shown("blocks", page_num, self._index.get(page_num, []), _block_number)
 
     def get_spans(self, page_num: int) -> list[EditableSpan]:
-        return self._span_index.get(page_num, [])
+        return self._shown("spans", page_num, self._span_index.get(page_num, []), lambda span: span.block_idx)
 
     # Run-level aliases: reconstructed runs are stored in _span_index for compatibility.
     def get_runs(self, page_num: int) -> list[EditableSpan]:
         return self.get_spans(page_num)
 
     def get_paragraphs(self, page_num: int) -> list[EditableParagraph]:
-        return self._paragraph_index.get(page_num, [])
+        return self._shown("paragraphs", page_num, self._paragraph_index.get(page_num, []), lambda para: para.block_idx)
 
     def find_by_id(self, page_num: int, block_id: str) -> TextBlock | None:
-        for block in self._index.get(page_num, []):
+        for block in self.get_blocks(page_num):
             if block.block_id == block_id:
                 return block
         return None
 
     def find_span_by_id(self, page_num: int, span_id: str) -> EditableSpan | None:
-        for span in self._span_index.get(page_num, []):
+        for span in self.get_spans(page_num):
             if span.span_id == span_id:
                 return span
         return None
@@ -569,7 +631,7 @@ class TextBlockManager:
         return self.find_span_by_id(page_num, run_id)
 
     def find_paragraph_by_id(self, page_num: int, paragraph_id: str) -> EditableParagraph | None:
-        for para in self._paragraph_index.get(page_num, []):
+        for para in self.get_paragraphs(page_num):
             if para.paragraph_id == paragraph_id:
                 return para
         return None
@@ -589,7 +651,7 @@ class TextBlockManager:
         expanded = fitz.Rect(rect.x0 - tol, rect.y0 - tol, rect.x1 + tol, rect.y1 + tol)
         return [
             span
-            for span in self._span_index.get(page_num, [])
+            for span in self.get_spans(page_num)
             if fitz.Rect(span.bbox).intersects(expanded)
         ]
 
@@ -610,7 +672,7 @@ class TextBlockManager:
         expanded = fitz.Rect(rect.x0 - tol, rect.y0 - tol, rect.x1 + tol, rect.y1 + tol)
         return [
             para
-            for para in self._paragraph_index.get(page_num, [])
+            for para in self.get_paragraphs(page_num)
             if fitz.Rect(para.bbox).intersects(expanded)
         ]
 
@@ -622,7 +684,7 @@ class TextBlockManager:
         doc: fitz.Document | None = None,
     ) -> TextBlock | None:
         candidates = [
-            b for b in self._index.get(page_num, []) if fitz.Rect(b.layout_rect).intersects(rect)
+            b for b in self.get_blocks(page_num) if fitz.Rect(b.layout_rect).intersects(rect)
         ]
 
         if not candidates:

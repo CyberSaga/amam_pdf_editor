@@ -4,8 +4,8 @@
 never reads a document.  One compiled alternation claims comments, strings, hex strings, dictionary
 openers, names, brackets and words at C level; a Python loop keeps the ``q``/``Q`` stack, the CTM
 (``affine_concat``, Python floats), the flags (H11) and the rows.  Text objects are lexed, not skipped.
-Every inline image stops the scan at its ``BI`` (H13); the payload scanner of the text-commit lexer is
-never called.  Geometry is stored in unrotated page space (user space through ``frame``); the ``ctm``
+An inline image is stepped over when ``model.inline_image_boundary`` proves its end from the bytes; any other one stops
+the scan at its ``BI`` (H13).  Geometry is stored in unrotated page space (user space through ``frame``); the ``ctm``
 column keeps the user-space CTM without the frame.
 
 Review fixes (Astra + Opus on B2, 2026-11-23): operands carry their stream; every interpreted operator
@@ -35,6 +35,7 @@ from typing import Any
 
 import numpy as np
 
+from model.inline_image_boundary import inline_image_end
 from model.pdf_content_ops import affine_concat
 from model.vector_paths.extgstate import (
     EMPTY_DIGEST,
@@ -78,6 +79,7 @@ _DEVICE_SPACES = frozenset({b"/DeviceGray", b"/DeviceRGB", b"/DeviceCMYK"})
 _NUM_START = frozenset(b"0123456789+-.")
 _FL_EDITABLE, _FL_DEGENERATE, _FL_SETS_CLIP, _FL_CLIPPED = 1, 2, 4, 8  # plain ints in the paint hot path (IntFlag `|` is slow)
 _FL_IMPURE, _FL_SPANS_STREAMS, _FL_IN_OC, _FL_CTM_SINGULAR, _FL_PAGE_ANCHORED = 16, 32, 64, 128, 256
+_FL_COLOUR_SPACE = 512  # PAGE_ANCHORED through a colour space or a pattern name, not (only) a gs
 _SHOW_OPS = frozenset({b"Tj", b"TJ", b"'", b'"'})
 
 
@@ -163,8 +165,10 @@ class PathFlag(enum.IntFlag):
     IN_OC = 64
     CTM_SINGULAR = 128
     PAGE_ANCHORED = 256
+    COLOUR_SPACE = 512
 
 
+assert PathFlag.COLOUR_SPACE == _FL_COLOUR_SPACE
 assert [int(f) for f in (PathFlag.EDITABLE, PathFlag.DEGENERATE, PathFlag.SETS_CLIP, PathFlag.CLIPPED, PathFlag.IMPURE, PathFlag.SPANS_STREAMS, PathFlag.IN_OC, PathFlag.CTM_SINGULAR, PathFlag.PAGE_ANCHORED)] == [
     _FL_EDITABLE, _FL_DEGENERATE, _FL_SETS_CLIP, _FL_CLIPPED, _FL_IMPURE, _FL_SPANS_STREAMS, _FL_IN_OC, _FL_CTM_SINGULAR, _FL_PAGE_ANCHORED
 ]
@@ -301,6 +305,14 @@ _PEN_ID_DT = np.dtype("<i4")
 # order with no pre-seeded default, and one int32 paint id per path row (every row has one).  NaN = unknown alpha.
 _PAINT_DT = np.dtype([("fill_alpha", "<f4"), ("stroke_alpha", "<f4")])
 _PAINT_ID_DT = np.dtype("<i4")
+# Lane A5 (index schema 5, plans/a5-clipped-design.md): one row per path painted under a clip, sorted by path.  ``by`` is the
+# path whose W last changed the clip in force, or CLIP_UNKNOWN when no recorded path did (a text clip, ``W n`` without a
+# path); the setter's own row carries the clip before it.  ``spike``: how far the ink may reach from the centre line, in
+# half line widths (0 without a stroke, inf for a pen the scanner does not know).
+_CLIP_DT = np.dtype([("path", "<i4"), ("by", "<i4"), ("spike", "<f8")])
+CLIP_UNKNOWN = -2
+_NO_CLIP = -1
+_SQRT2 = math.sqrt(2.0)
 _NAN32_BITS = 0x7FC00000  # the one NaN bit pattern both scanners store
 _NAN32 = struct.pack("<I", _NAN32_BITS)
 _DEFAULT_DASH: tuple[tuple[float, ...], float] = ((), 0.0)
@@ -337,6 +349,7 @@ class VectorIndex:
     # a factory: Python 3.11 refuses a mappingproxy default (hashable only from 3.12); the one shared EMPTY object stays
     extgstate: ExtGStateTable = field(default_factory=lambda: EMPTY_EXTGSTATE)
     extgstate_digest: bytes = EMPTY_DIGEST
+    clips: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=_CLIP_DT))  # lane A5 (index schema 5)
 
 
 # ----------------------------------------------------------------------------- lexing
@@ -432,7 +445,7 @@ class _Scanner:
         # graphics state (restored by Q)
         self.ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
         self.tot = affine_concat(self.ctm, frame)
-        self.clipped = False
+        self.clip_by = _NO_CLIP  # the path row that last set the clip in force, or CLIP_UNKNOWN
         self.gs = False
         self.unknown_stroke = False
         self.dashed = False
@@ -504,6 +517,7 @@ class _Scanner:
         self.pen_ids: list[int] = []
         self.pen_keys: dict[tuple, int] = {}
         self.paint_ids: list[int] = []
+        self.clip_rows: list[tuple[int, int, float]] = []
         self.paint_keys: dict[bytes, int] = {}
         self.c_ctm: list[tuple[float, ...]] = []
         self.c_sstart: list[int] = []
@@ -622,7 +636,16 @@ class _Scanner:
                     self.last_end = base + e
                     continue
                 if word == b"BI":
-                    return base + s
+                    image = None if ops else inline_image_end(buf, e)
+                    if image is None:
+                        return base + s
+                    self._poll()
+                    if self.open:
+                        self.impure = True
+                    if self.blk is not None:
+                        self.blk[4] = False  # an image is not on the inert allowlist
+                    pos = image.ei_start + 2
+                    continue
                 if word == b"true" or word == b"false" or word == b"null":
                     self._add_operand(_OTHER, base + s, i, base + e)
                     continue
@@ -923,7 +946,7 @@ class _Scanner:
         elif op == b"ET":
             self.in_text = False
             if self.text_clip:
-                self.clipped = True
+                self.clip_by = CLIP_UNKNOWN
                 self.text_clip = False
         elif op == b"BDC":
             is_oc = _decode_name(ops[0]) == b"/OC"  # type: ignore[arg-type]
@@ -940,7 +963,7 @@ class _Scanner:
         if self.blk is not None:
             self.blk[2] = True  # the parent is no longer a leaf
         self.stack.append((
-            self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
+            self.ctm, self.tot, self.clip_by, self.gs, self.cs_fill, self.cs_stroke,
             self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.join, self.miter,
             self.dash, self.literal_cap, self.fill_alpha, self.stroke_alpha, self.soft_unknown,
         ))
@@ -964,7 +987,7 @@ class _Scanner:
             for pid in blk[9]:
                 self.c_block[pid] = index
         (
-            self.ctm, self.tot, self.clipped, self.gs, self.cs_fill, self.cs_stroke,
+            self.ctm, self.tot, self.clip_by, self.gs, self.cs_fill, self.cs_stroke,
             self.width, self.tr, self.blk, self.cap, self.unknown_stroke, self.dashed, self.join, self.miter,
             self.dash, self.literal_cap, self.fill_alpha, self.stroke_alpha, self.soft_unknown,
         ) = self.stack.pop()  # type: ignore[assignment]
@@ -1060,7 +1083,7 @@ class _Scanner:
             blk[3] += 1
         if not self.open:
             if self.pending_w:  # W n with no path: the clip still takes effect (nothing is drawn, no record)
-                self.clipped = True
+                self.clip_by = CLIP_UNKNOWN
                 self.pending_w = False
             return  # a paint with no path under construction draws nothing and makes no record
         if op in _CLOSE_PAINTS:
@@ -1123,8 +1146,9 @@ class _Scanner:
         sigma = math.hypot((a + d) / 2, (b - c) / 2) + math.hypot((a - d) / 2, (b + c) / 2)
         width = abs(self.width) * sigma
         stroking = op in _STROKE_PAINTS
+        clipped = self.clip_by != _NO_CLIP
         visible = (
-            stroking and not (self.clipped or self.cs_stroke or self.unknown_stroke)
+            stroking and not (clipped or self.cs_stroke or self.unknown_stroke)
             and abs(a * d - b * c) > _SINGULAR_DET * max(1.0, sigma * sigma)
         )
         # Keep dots already known from J. A cap recovered by the table needs proof of a solid, visible stroke.
@@ -1143,8 +1167,9 @@ class _Scanner:
             flags |= _FL_IMPURE
         if self.has_w:
             flags |= _FL_SETS_CLIP
-        if self.clipped:
+        if clipped:
             flags |= _FL_CLIPPED
+            self.clip_rows.append((pid, self.clip_by, self._spike() if stroking else 0.0))
         if self.p_stream != self.stream:
             flags |= _FL_SPANS_STREAMS
         if self.oc_count > 0 or self.oc_start:
@@ -1153,6 +1178,8 @@ class _Scanner:
             flags |= _FL_CTM_SINGULAR
         if self.gs or self.cs_fill or self.cs_stroke:
             flags |= _FL_PAGE_ANCHORED
+            if self.cs_fill or self.cs_stroke:
+                flags |= _FL_COLOUR_SPACE
         if not self.prims:
             flags |= _FL_DEGENERATE
             x, y = self.pt0 if self.pt0 is not None else (0.0, 0.0)  # keep the transformed point (11)
@@ -1194,8 +1221,17 @@ class _Scanner:
         self.open = False
         self.prims = []
         if self.has_w:
-            self.clipped = True  # the clip takes effect after the paint operator
+            self.clip_by = pid  # the clip takes effect after the paint operator
         self.has_w = False
+
+    def _spike(self) -> float:
+        """The reach of the pen in force from the centre line, in half line widths (``_CLIP_DT``); inf when unknown."""
+        if self.unknown_stroke or self.width - self.width != 0.0 or self.cap not in (0.0, 1.0, 2.0) or self.join not in (0.0, 1.0, 2.0):
+            return math.inf
+        reach = _SQRT2 if self.cap == 2.0 else 1.0
+        if self.join != 0.0:
+            return reach
+        return max(reach, self.miter) if self.miter - self.miter == 0.0 else math.inf
 
     def _chords(self, pr: tuple[float, ...], pid: int, sp: int) -> None:
         """Flatten one cubic (page space) into equal-parameter chords: n = ceil(sqrt(0.75 M / eps))."""
@@ -1296,6 +1332,7 @@ class _Scanner:
             pens=_pen_table(list(self.pen_keys)), pen_id=np.array(self.pen_ids, dtype=_PEN_ID_DT),
             paints=_paint_table(list(self.paint_keys)), paint_id=np.array(self.paint_ids, dtype=_PAINT_ID_DT),
             extgstate=self.extgstate, extgstate_digest=table_digest(self.extgstate),
+            clips=np.array(self.clip_rows, dtype=_CLIP_DT),
         )
 
 

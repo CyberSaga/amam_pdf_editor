@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import fitz
 
+from model import ocr_history
 from model.edit_commands import EditTextResult, MaintenanceBook
 from model.edit_requests import RebuildConsent, SourceShowRef, StyleOverrides, UnkeepableGlyph
 from model.font_stream_compaction import font_compaction_scope, insert_htmlbox_tracked
@@ -47,6 +48,8 @@ from model.page_content_text import content_text, content_textpage
 from model.pdf_object_ops import sync_textbox_markers_after_text_edit, textbox_page_words
 from model.rtl_text import contains_rtl, grows_right_to_left
 from model.text_block import EditableSpan, TextBlock, rotation_degrees_from_dir
+from model.text_block_parsing import indexed_blocks, is_ocr_block
+from model.text_commit import tier2r
 from model.text_commit.dto import (
     CommitOutcome,
     CommitStatus,
@@ -56,6 +59,7 @@ from model.text_commit.dto import (
 )
 from model.text_commit.fonts import DocumentFontRegistry
 from model.text_commit.inspect import find_pages_sharing_content_stream
+from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.plan import PreparedEdit, PlanRejection, prepare_tier0_plan
 from model.text_commit.source_run import SourceRunGroup, SourceRunResolver
 from model.text_commit.transforms import (
@@ -1636,13 +1640,9 @@ def _push_down_overlapping_text(
     # only read it -- so a second extraction would return the same dict.
     _glyphs_before = _glyphs_from_rawdict(raw_glyphs)
     _pushed_blocks = {block_idx for _bbox, block_idx, _block, _dy in plan}
-    _redaction = _redact_owned_glyphs(
-        page,
-        _glyphs_before,
-        [g for g in _glyphs_before if g.block_idx in _pushed_blocks],
-        redact_rects,
-        _pd_flags,
-    )
+    _owned = [g for g in _glyphs_before if g.block_idx in _pushed_blocks]
+    _redaction = _redact_owned_glyphs(page, _glyphs_before, _owned, redact_rects, _pd_flags)
+    ocr_history.revoke(model, page.number, [g.bbox for g in _owned if g.inked])
     if _redaction.survivors:
         raise TextEditRefused(
             TextEditRefusal.REDACTION_LEFT_SOURCE,
@@ -3188,14 +3188,16 @@ def _apply_redact_insert_body(
     _cluster_rects = [
         fitz.Rect(s.bbox) for s in resolve_result.overlap_cluster if not fitz.Rect(s.bbox).is_empty
     ]
+    _owned = _glyphs_owned_by_runs(
+        _glyphs_before, resolve_result.overlap_cluster, resolve_result.redact_rect
+    )
     _redaction = _redact_owned_glyphs(
         page,
         _glyphs_before,
-        _glyphs_owned_by_runs(
-            _glyphs_before, resolve_result.overlap_cluster, resolve_result.redact_rect
-        ),
+        _owned,
         _cluster_rects or [fitz.Rect(resolve_result.redact_rect)],
     )
+    ocr_history.revoke(model, page_idx, [g.bbox for g in _owned if g.inked])
     _survivors = _redaction.survivors
     if _survivors:
         logger.warning(
@@ -4368,7 +4370,7 @@ def _dict_line_for_runs(
     blocks = (
         dict_blocks
         if dict_blocks is not None
-        else content_text(page, "dict", flags=0).get("blocks", [])
+        else [block for index, block in indexed_blocks(page).items() if not is_ocr_block(index)]
     )
     if not (0 <= first.block_idx < len(blocks)):
         return None  # P3: index may be stale/shifted
@@ -4616,6 +4618,117 @@ def derive_tier0_preview_target(
     to compare (it used to feed helv/12/black into that gate and escaped a
     false NO_CHANGE only because 'Helvetica' and 'helv' resolve apart).
     """
+    resolve_result = _resolve_for_preview(
+        model,
+        page_num=page_num,
+        rect=rect,
+        original_text=original_text,
+        target_span_id=target_span_id,
+        target_mode=target_mode,
+        source_ref=source_ref,
+    )
+    if resolve_result is None:
+        return None
+    return _tier0_target_from_resolve(model, page_num - 1, resolve_result)
+
+
+def derive_paragraph_preview_target(
+    model: PDFModel,
+    *,
+    page_num: int,
+    rect: fitz.Rect,
+    original_text: str | None,
+    target_span_id: str | None,
+    target_mode: str | None,
+    source_ref: SourceShowRef | None = None,
+) -> ParagraphBindTarget | None:
+    """The Tier 2R twin of :func:`derive_tier0_preview_target`."""
+    resolve_result = _resolve_for_preview(
+        model,
+        page_num=page_num,
+        rect=rect,
+        original_text=original_text,
+        target_span_id=target_span_id,
+        target_mode=target_mode,
+        source_ref=source_ref,
+    )
+    if resolve_result is None:
+        return None
+    # The commit runs on the base page. OCR must not enter the list of paragraphs to move.
+    with model.block_manager.without_ocr():
+        return _paragraph_target_from_resolve(model, page_num - 1, resolve_result)
+
+
+def _paragraph_target_from_resolve(
+    model: PDFModel, page_idx: int, resolve_result: _EditTextResolveResult
+) -> ParagraphBindTarget | None:
+    """The visual paragraph the edit is on, or ``None`` when Tier 2R is off or
+    the target is not exactly one indexed paragraph."""
+    settings = getattr(model, "text_commit_settings", None)
+    if getattr(settings, "paragraph_grouping", False) is not True:
+        return None
+    if resolve_result.effective_target_mode != "paragraph":
+        return None
+    manager = model.block_manager
+    paragraph = manager.find_paragraph_for_run(page_idx, resolve_result.resolved_target_span_id)
+    if paragraph is None or set(paragraph.run_ids) != resolve_result.target_member_span_ids:
+        return None
+    target = tier2r.paragraph_target(
+        page_idx, paragraph, manager.get_paragraphs(page_idx), manager.get_runs(page_idx)
+    )
+    if target is not None and target.below and textbox_page_words(model, page_idx + 1):
+        # A text box of ours keeps its own record of where its words are, so
+        # its paragraphs may not be moved from here.
+        return dataclasses_replace(target, below=())
+    return target
+
+
+def _attempt_paragraph_commit(
+    model: PDFModel,
+    page: fitz.Page,
+    page_idx: int,
+    new_text: str,
+    resolve_result: _EditTextResolveResult,
+    style_overrides: StyleOverrides | None,
+    new_rect: fitz.Rect | None,
+    plan_token: str | None,
+) -> CommitOutcome | tier2r.Refusal | None:
+    """Tier 2R's answer to the edit; ``None`` = it was not asked.
+
+    A token decides who may answer: Tier 2R's own only here, any other never
+    here.  Without a token this tier is asked first.
+    """
+    if plan_token is not None and not tier2r.is_token(plan_token):
+        return None
+    if not tier2r.takes(style_overrides, new_rect):
+        return None
+    target = _paragraph_target_from_resolve(model, page_idx, resolve_result)
+    if target is None:
+        if plan_token is not None:
+            return tier2r.Refusal(RejectReason.PREVIEW_STALE, terminal=True)
+        return None
+    engine = model.get_tiered_commit_engine()
+    answer = tier2r.commit(
+        model.doc, page, target, new_text, snapshot=engine.scratch_copy, token=plan_token
+    )
+    if isinstance(answer, CommitOutcome):
+        engine.registry.bump_generation()
+    else:
+        logger.info("text_commit tier2r refused page=%s reason=%s", page_idx + 1, answer.reason)
+    return answer
+
+
+def _resolve_for_preview(
+    model: PDFModel,
+    *,
+    page_num: int,
+    rect: fitz.Rect,
+    original_text: str | None,
+    target_span_id: str | None,
+    target_mode: str | None,
+    source_ref: SourceShowRef | None,
+) -> _EditTextResolveResult | None:
+    """``edit_text``'s resolve sequence, read-only."""
     doc = model.doc
     if doc is None:
         return None
@@ -4627,36 +4740,34 @@ def derive_tier0_preview_target(
     # Same boundary rule as ``edit_text``: displayed-space rect in, index space
     # for the resolve pipeline.
     rect = visual_to_unrotated_rect(page, fitz.Rect(rect))
-    effective_target_mode = model._resolve_effective_target_mode(
-        target_mode=target_mode,
-        target_span_id=target_span_id,
-        new_rect=None,
-        page_idx=page_idx,
-        rect=rect,
-        original_text=original_text,
-    )
-    resolve_status, resolve_result = model._resolve_edit_target(
-        page_num=page_num,
-        page_idx=page_idx,
-        page=page,
-        rect=rect,
-        new_text=original_text or "",
-        font="helv",
-        size=12.0,
-        color=(0.0, 0.0, 0.0),
-        original_text=original_text,
-        new_rect=None,
-        resolved_target_span_id=target_span_id,
-        effective_target_mode=effective_target_mode,
-        source_ref=source_ref,
-        check_no_change=False,
-    )
-    if resolve_status is not EditTextResult.SUCCESS or resolve_result is None:
-        return None
-    target = _tier0_target_from_resolve(model, page_idx, resolve_result)
-    if target is None:
-        return None
-    return target
+    with model.block_manager.without_ocr():  # the commit resolves on the page without its OCR layer (A4)
+        effective_target_mode = model._resolve_effective_target_mode(
+            target_mode=target_mode,
+            target_span_id=target_span_id,
+            new_rect=None,
+            page_idx=page_idx,
+            rect=rect,
+            original_text=original_text,
+        )
+        resolve_status, resolve_result = model._resolve_edit_target(
+            page_num=page_num,
+            page_idx=page_idx,
+            page=page,
+            rect=rect,
+            new_text=original_text or "",
+            font="helv",
+            size=12.0,
+            color=(0.0, 0.0, 0.0),
+            original_text=original_text,
+            new_rect=None,
+            resolved_target_span_id=target_span_id,
+            effective_target_mode=effective_target_mode,
+            source_ref=source_ref,
+            check_no_change=False,
+        )
+        if resolve_status is not EditTextResult.SUCCESS or resolve_result is None:
+            return None
+        return resolve_result
 
 
 def _classify_tier0_candidate(
@@ -5021,10 +5132,33 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
         # defaults (fail-closed, like the cross-page consent gate) -- never a
         # silent skip of the tiered branch into legacy.
         settings = getattr(model, "text_commit_settings", None) or TextCommitSettings()
-        tier0_outcome, tier0_fallback_reason = _attempt_tiered_commit(
+        tier0_outcome: CommitOutcome | None = None
+        paragraph_answer = _attempt_paragraph_commit(
             model, page, page_idx, new_text, resolve_result,
-            style_overrides, new_rect, plan_token=plan_token,
+            style_overrides, new_rect, plan_token,
         )
+        if isinstance(paragraph_answer, CommitOutcome):
+            tier0_outcome = paragraph_answer
+        elif paragraph_answer is not None and paragraph_answer.terminal:
+            # No other tier may answer in its place (part C): the rebuild
+            # would overprint the same neighbours, or the token is spent.
+            if paragraph_answer.reason == RejectReason.PREVIEW_STALE:
+                model.last_commit_outcome = _tier0_rejected_outcome(RejectReason.PREVIEW_STALE)
+                logger.info("text_commit_preview_stale page=%s", page_num)
+                return EditTextResult.PREVIEW_STALE
+            if paragraph_answer.reason == RejectReason.NO_CHANGE:
+                logger.info("text_commit_no_change page=%s", page_num)
+                return EditTextResult.NO_CHANGE
+            model.last_commit_outcome = dataclasses_replace(
+                _tier0_rejected_outcome(paragraph_answer.reason),
+                fallback_chain=(f"tier2r:{paragraph_answer.reason}",),
+            )
+            return EditTextResult.REJECTED
+        else:
+            tier0_outcome, tier0_fallback_reason = _attempt_tiered_commit(
+                model, page, page_idx, new_text, resolve_result,
+                style_overrides, new_rect, plan_token=plan_token,
+            )
         if tier0_outcome is not None:
             # Lossless commit succeeded: no redaction happened, so no
             # pending cleanup; the page is now fidelity-protected.

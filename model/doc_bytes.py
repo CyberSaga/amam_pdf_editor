@@ -32,7 +32,9 @@ overwrote an author's ``/UseOutlines`` and changed the live Catalog inside a tex
 commit's ``prepare()``.  :func:`embedded_clean_keeping_page_mode` is that prelude
 without the ``/PageMode`` write, so every save path, both sinks here and ``tobytes``
 alike, keeps the key as it was (or absent) and the sinks stay byte-identical to
-``tobytes``.
+``tobytes``.  ``Document.save`` itself is wrapped the same way
+(:func:`install_spaced_empty_names`): a document that holds an empty PDF name is
+written with the options that keep it.
 
 No Qt.
 """
@@ -40,19 +42,28 @@ No Qt.
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
+import inspect
 import logging
 import os
 import re
 import tempfile
 import threading
+import types
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import fitz
 
-from utils.pdf_object_source import MuPdfObjectError
+from utils.pdf_object_source import (
+    MuPdfObjectError,
+    empty_name_was_written,
+    printed_objects,
+    text_holds_empty_name,
+    written_bytes_hold_empty_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +209,147 @@ def install_page_mode_preserving_prelude() -> bool:
 install_page_mode_preserving_prelude()
 
 
+# An empty name (``/`` alone) followed by a number, a reference or a keyword.  MuPDF's tight writer glues the two:
+# ``/XObject << / 7 0 R >>`` becomes ``/XObject<</7 0 R>>``, which reads back as a name ``7`` with no object, so an
+# image or font is lost on a save without a single edit (U1 F-C; 3 of 4,419 corpus files).
+_NAME_SCAN = "_pdf_editor_empty_name_scan"  # per handle: (slots looked at, an empty name was found)
+# A bigger table is not searched for a plain write (about 2 us per object, on every new handle): it is written spaced
+# without looking, see ``_spaced_options``.
+MAX_NAME_SCAN_SLOTS = 200_000
+
+
+def holds_empty_name(
+    doc: fitz.Document, *, however_large: bool = False, between: Callable[[], None] | None = None,
+) -> bool | None:
+    """Whether an object of ``doc`` holds an empty name the tight writer would glue to the next token.
+
+    ``None``: more than ``MAX_NAME_SCAN_SLOTS`` slots are still to be searched and were not (``however_large`` searches
+    them anyway; ``between`` runs every few hundred objects, for a caller that lets the window repaint).
+    The answer is kept on the handle.  A later call reads only the slots added since (a graft always adds objects); object
+    text put back into an older slot is checked as it is written (``note_written_text``, called by the restore functions
+    and ``xref_set_key_exact``), and a write that renumbers starts the search again.  A found name stays found.
+    """
+    if empty_name_was_written(doc):
+        return True
+    length = doc.xref_length()
+    done, found = getattr(doc, _NAME_SCAN, (1, False))
+    if done > length:  # the table was rebuilt or renumbered
+        done = 1
+    if not found and done < length:
+        if length - done > MAX_NAME_SCAN_SLOTS and not however_large:
+            return None
+        repaired = doc.is_repaired
+        found = _search_objects(doc, done, between)
+        if not found and doc.is_repaired != repaired:  # MuPDF rebuilt the table on the way: these are other slots now
+            length = doc.xref_length()
+            found = _search_objects(doc, 1, between)
+    setattr(doc, _NAME_SCAN, (length, found))
+    return found or empty_name_was_written(doc)  # ``between`` may have let a write in
+
+
+def _search_objects(doc: fitz.Document, start: int, between: Callable[[], None] | None) -> bool:
+    for text in printed_objects(doc, start):
+        if text_holds_empty_name(text):
+            return True
+        if between is not None:
+            between()
+    return False
+
+
+def carry_name_search(source: fitz.Document, copy: fitz.Document) -> None:
+    """``copy`` was opened from a whole write of ``source``: what is known about ``source`` holds for it too, so a large
+    table is searched once and not once per copy.  Call it before anything else is written to either."""
+    if source.is_closed or source.is_encrypted or not source.is_pdf:
+        return
+    found = holds_empty_name(source)
+    if found is not None:
+        setattr(copy, _NAME_SCAN, (copy.xref_length(), found))
+
+
+def pack_written_copy(
+    doc: fitz.Document, write: Callable[[], None], written: str | Path, reopen: Callable[[], fitz.Document]
+) -> fitz.Document:
+    """Run ``write`` (a whole write of ``doc`` to the file ``written``) and return ``reopen()``, the copy that will be
+    packed into object streams.  Packing must know whether there is an empty name (``_spaced_options``).  The copy is
+    not searched object by object for it when ``doc`` was searched, or else when the written bytes can be: a table too
+    large to search is written spaced.  An encrypted file hides its strings from that, so its copy is searched."""
+    searchable = not (doc.is_closed or doc.is_encrypted) and doc.is_pdf
+    found = holds_empty_name(doc) if searchable else True  # before the write: it may renumber ``doc``
+    write()
+    copy = reopen()
+    try:
+        if found is None and not source_is_encrypted(copy):
+            found = written_bytes_hold_empty_name(Path(written).read_bytes())
+        if found is False:
+            setattr(copy, _NAME_SCAN, (copy.xref_length(), False))
+    except BaseException:
+        copy.close()
+        raise
+    return copy
+
+
+def _spaced_options(doc: fitz.Document, *, pretty: int = 0, packs: bool = False) -> dict[str, int]:
+    """The ``Document.save`` options that keep an empty name of ``doc``: ``{}`` when the caller's own do.
+
+    Only the pretty writer puts a space after the name; objects inside object streams are always written tight, and
+    the ``clean`` pass drops the resource (``packs``: the caller asked for either).  So a caller that writes spaced and
+    does not pack needs no search.  A table too large to search is written spaced; one that will be packed is searched
+    whatever its size, because spacing does not help there and dropping the object streams can double a large file.
+    """
+    if doc.is_closed or doc.is_encrypted or not doc.is_pdf:
+        return {}  # the save itself raises
+    if pretty and not packs:
+        return {}
+    found = holds_empty_name(doc, however_large=packs)
+    if found is None:
+        return {"pretty": 1}
+    return {"pretty": 1, "use_objstms": 0, "clean": 0} if found else {}
+
+
+def _after_write(doc: fitz.Document, garbage: int) -> None:
+    """``garbage`` 2 and above renumbers the handle that is written, so the slots searched before are other slots."""
+    if garbage >= 2 and not doc.is_closed:
+        setattr(doc, _NAME_SCAN, (1, getattr(doc, _NAME_SCAN, (1, False))[1]))
+
+
+def install_spaced_empty_names() -> bool:
+    """Make every PyMuPDF save in this process apply :func:`_spaced_options`.
+
+    ``saveIncr``, ``ez_save``, ``write`` and ``tobytes`` all end in ``Document.save``, so wrapping it covers them;
+    :func:`serialize_in_memory` asks for itself.  The wrapper is built on ``save``'s own global namespace, because
+    :func:`install_page_mode_preserving_prelude` and its test read the prelude from ``Document.save.__globals__``.
+    Idempotent.  Like the prelude it only reaches a process that imports this module.
+    """
+    stock = fitz.Document.save
+    if getattr(stock, _NAME_SCAN, False):
+        return True
+    signature = inspect.signature(stock)
+    if not {"garbage", "pretty", "use_objstms", "clean"} <= set(signature.parameters):
+        logger.warning("PyMuPDF's save changed its options; an empty PDF name is not protected")
+        return False
+    spaced_options, after_write = _spaced_options, _after_write
+
+    # Only closure variables below: the globals of the installed function are PyMuPDF's, not this module's.
+    def save(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        bound = signature.bind(self, *args, **kwargs)
+        asked = bound.arguments
+        packs = bool(asked.get("use_objstms") or asked.get("clean"))
+        asked.update(spaced_options(self, pretty=asked.get("pretty", 0), packs=packs))
+        try:
+            return stock(*bound.args, **bound.kwargs)
+        finally:
+            after_write(self, asked.get("garbage", 0))
+
+    wrapper = types.FunctionType(save.__code__, stock.__globals__, "save", None, save.__closure__)
+    functools.update_wrapper(wrapper, stock)
+    setattr(wrapper, _NAME_SCAN, True)
+    fitz.Document.save = wrapper
+    return True
+
+
+install_spaced_empty_names()
+
+
 def source_is_encrypted(doc: fitz.Document) -> bool:
     """``True`` when ``doc``'s file is encrypted on disk (any scheme, owner-only too).
 
@@ -216,7 +368,7 @@ def serialize_doc(
     *,
     encryption: int,
     garbage: int = 0,
-    no_new_id: int = 0,
+    no_new_id: int = 1,
     deflate: int = 0,
     scratch_dir: str | Path | None = None,
     in_memory: bool = False,
@@ -224,7 +376,10 @@ def serialize_doc(
     """``doc.tobytes(garbage=, no_new_id=, deflate=, encryption=)``, byte-identical.
 
     ``encryption`` has no default: KEEP preserves the source encryption, anything
-    else decrypts.  ``scratch_dir`` is where the temp file goes (``None``: the
+    else decrypts.  ``no_new_id`` defaults to 1, unlike ``tobytes``: 0 makes MuPDF put
+    a new ``/ID`` into the trailer of ``doc`` itself (P5), so a snapshot of a live
+    handle would change what it reads; a caller that wants a new id says so.
+    ``scratch_dir`` is where the temp file goes (``None``: the
     system temp dir).  A file sink that fails for a disk reason (``OSError``, or the
     ``FzErrorBase`` MuPDF raises for a failed open/write) is retried through the
     in-memory sink; an error of the document itself (zero pages, ...) is raised by
@@ -305,6 +460,7 @@ def open_isolated_copy_with_bytes(
     try:
         if copy.needs_pass and (password is None or copy.authenticate(password) == 0):
             raise RuntimeError("isolated copy: the session password does not unlock the document")
+        carry_name_search(doc, copy)
     except BaseException:
         copy.close()
         raise
@@ -362,7 +518,7 @@ def serialize_via_file(
     *,
     encryption: int,
     garbage: int = 0,
-    no_new_id: int = 0,
+    no_new_id: int = 1,
     deflate: int = 0,
 ) -> bytes:
     """The bytes ``doc.save(<temp file>, ...)`` writes; the temp file is removed."""
@@ -505,8 +661,9 @@ def serialize_in_memory(
     *,
     encryption: int,
     garbage: int = 0,
-    no_new_id: int = 0,
+    no_new_id: int = 1,
     deflate: int = 0,
+    pretty: int = 0,
 ) -> bytes:
     """The bytes ``doc.tobytes(...)`` returns, written by MuPDF into an ``fz_buffer``.
 
@@ -522,7 +679,7 @@ def serialize_in_memory(
     if as_pdf is None or ensure_identity is None:
         logger.debug("native in-memory sink unavailable; serializing through tobytes")
         return doc.tobytes(
-            garbage=garbage, no_new_id=no_new_id, deflate=deflate, encryption=encryption
+            garbage=garbage, no_new_id=no_new_id, deflate=deflate, encryption=encryption, pretty=pretty
         )
     if doc.is_closed or doc.is_encrypted:
         raise ValueError("document closed or encrypted")
@@ -537,7 +694,7 @@ def serialize_in_memory(
     opts.do_compress_fonts = 0
     opts.do_decompress = 0
     opts.do_garbage = garbage
-    opts.do_pretty = 0
+    opts.do_pretty = _spaced_options(doc, pretty=pretty).get("pretty", pretty)
     opts.do_linear = 0
     opts.do_clean = 0
     opts.do_sanitize = 0
@@ -554,6 +711,9 @@ def serialize_in_memory(
         ensure_identity(pdf)
     buffer = mupdf.FzBuffer(1 << 16)
     out = mupdf.FzOutput(buffer)
-    mupdf.pdf_write_document(pdf, out, opts)
+    try:
+        mupdf.pdf_write_document(pdf, out, opts)
+    finally:
+        _after_write(doc, garbage)
     out.fz_close_output()
     return bytes(buffer.fz_buffer_extract())

@@ -87,12 +87,9 @@ def _tier0_stream() -> bytes:
 
 
 def _tj_array_stream() -> bytes:
-    """Multi-item array ``TJ``: structurally refused by Tier 0."""
-    head, tail = TARGET[:5], TARGET[5:]
-    return (
-        b"BT /F1 12 Tf 72 700 Td [(" + head.encode() + b") (" + tail.encode()
-        + b")] TJ ET"
-    )
+    """Array ``TJ`` with a (zero) kern BEFORE its text: refused by every tier
+    (``tj_leading_kern_unproven``).  A second string item did it until T16-4X S4."""
+    return b"BT /F1 12 Tf 72 700 Td [0 (" + TARGET.encode() + b")] TJ ET"
 
 
 def _write_pdf(path: Path, *streams: bytes) -> Path:

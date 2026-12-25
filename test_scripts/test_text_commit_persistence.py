@@ -835,8 +835,9 @@ def _mutate_add_annot(model: PDFModel) -> None:
 
 
 def _mutate_ocr_stream(model: PDFModel) -> None:
-    span = SimpleNamespace(bbox=(72, 100, 200, 120), text="ocr", confidence=0.9)
-    assert model.apply_ocr_spans(1, [span]) == 1
+    """Invisible text WITHOUT the app's marker, as another program writes it: page content like any other.  The app's
+    own managed layer is no change of the page (A4, the test after this group)."""
+    model.doc[0].insert_text((72, 118), "ocr", fontsize=18, render_mode=3)
 
 
 def _mutate_rotate(model: PDFModel) -> None:
@@ -941,6 +942,28 @@ def test_undo_refuses_when_anything_but_a_renumbering_changed_the_page(
         assert _content_stream_bytes(model) == page_bytes
         assert command._tier0_active
         assert _patchsets(command) == patchsets
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("renumber", [False, True], ids=["plain", "after_renumber"])
+def test_undo_and_redo_go_through_when_only_the_managed_ocr_layer_changed(tmp_path, renumber):
+    """A4: the fingerprint is taken without the app's OCR layer, before and after a renumbering save."""
+    pdf_path = tmp_path / "managed_ocr.pdf"
+    _write_renumberable_pdf(pdf_path)
+    model = _open(pdf_path, TextCommitSettings(engine="tiered"))
+    try:
+        original = model.doc[0].get_text()
+        command = _edit_cmd(model, TARGET, REPLACEMENT)
+        assert command._tier0_active
+        edited = model.doc[0].get_text()
+        span = SimpleNamespace(bbox=(72, 100, 200, 120), text="ocr", confidence=0.9)
+        assert model.apply_ocr_spans(1, [span]) == 1
+        if renumber:
+            _renumbering_full_save(model, pdf_path)
+        for step, text in (("undo", original), ("redo", edited), ("undo", original)):
+            assert getattr(model.command_manager, step)() is True, command.result
+            assert model.doc[0].get_text() == "ocr\n" + text
     finally:
         model.close()
 

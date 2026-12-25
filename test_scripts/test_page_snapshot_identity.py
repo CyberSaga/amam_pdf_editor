@@ -80,7 +80,8 @@ def _layered_pdf(path: Path, *, junk: int = 0) -> Path:
         xref = doc.get_new_xref()
         doc.update_object(xref, "<< /Junk 1 >>")
     ocg = doc.add_ocg("Layer A", on=True)
-    stream = b"/OC /oc1 BDC BT /F1 12 Tf 72 700 Td [(Price) ( 2024)] TJ ET EMC"
+    # The leading kern (0) keeps the true-text engine out, so an edit here goes through the legacy rebuild.
+    stream = b"/OC /oc1 BDC BT /F1 12 Tf 72 700 Td [0 (Price) ( 2024)] TJ ET EMC"
     page = nsl._add_raw_page(doc, stream)
     resources = doc.xref_get_key(page.xref, "Resources")[1].strip()
     doc.xref_set_key(

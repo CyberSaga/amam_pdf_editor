@@ -13,6 +13,8 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
+from model.inline_image_boundary import InlineImage, ProofWork, inline_image_end
+
 _DELIM_BYTES = b"()<>[]{}/%"
 _WHITESPACE_BYTES = b" \t\r\n\x0c\x00"
 _CONTENT_OPERATORS = {
@@ -39,6 +41,8 @@ def iter_token_spans(stream: bytes) -> Iterator[tuple[int, int]]:
     """``(start, end)`` of each token ``tokenize_content_stream`` returns, in order."""
     i = 0
     n = len(stream)
+    image: InlineImage | None = None  # the proved inline image whose ID is still ahead
+    work = ProofWork(n)  # shared by every BI: this scan reads on behind a refused one
     while i < n:
         current = stream[i]
         if current in _WHITESPACE_BYTES:
@@ -94,10 +98,18 @@ def iter_token_spans(stream: bytes) -> Iterator[tuple[int, int]]:
             i += 1
             continue
         start = i
+        if image is not None and start == image.id_start:
+            # one token from ID to the last payload byte: image data is never read as operators
+            i = image.ei_start
+            image = None
+            yield start, i
+            continue
         i += 1
         while i < n and stream[i] not in _WHITESPACE_BYTES and stream[i] not in _DELIM_BYTES:
             i += 1
         yield start, i
+        if i - start == 2 and stream[start:i] == b"BI":
+            image = inline_image_end(stream, i, work)
 
 
 @dataclass(frozen=True)
@@ -648,7 +660,7 @@ def from_json(obj: dict) -> StreamScan:
     return StreamScan(length=length, operator_count=operator_count, dos=tuple(dos))
 
 
-_NUMBER_TOKEN = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
+_NUMBER_TOKEN = re.compile(rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
 
 
 def verify_cm_span(stream: bytes, span: Span) -> CmValues | None:

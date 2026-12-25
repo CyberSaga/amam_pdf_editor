@@ -519,11 +519,12 @@ def test_untracked_show_under_a_singular_text_matrix_refuses(tmp_path: Path) -> 
 # 'BufferTank' for a page that reads 'Buffer Tank'.  Where MuPDF inserts
 # that space is its own gap heuristic (helv 12 pt: kern -100 no space,
 # -150 space; Tc 1.5 no space, 2.0 spaces), which stream bytes cannot
-# prove -- so these shows are never grouped.
+# prove near the threshold.  Since T16-4X S4 (2026-12-24) a gap well clear of
+# it groups WITH its space (more shapes: test_a3_tj_run.py); Tc never groups.
 
 
 @pytest.mark.parametrize("font_kind", ["helv", "type0"])
-def test_kerned_tj_array_is_not_grouped(tmp_path: Path, font_kind: str) -> None:
+def test_kerned_tj_array_groups_with_the_space_the_page_shows(tmp_path: Path, font_kind: str) -> None:
     if font_kind == "helv":
         model = _helv_body_model(
             tmp_path,
@@ -543,6 +544,22 @@ def test_kerned_tj_array_is_not_grouped(tmp_path: Path, font_kind: str) -> None:
     try:
         assert model.doc[0].get_text().strip() == "Buffer Tank"
         assert [r.text for r in _runs(model)] == ["Buffer", "Tank"]
+        for run in _runs(model):
+            hit = _hit_on(model, run)
+            assert _source_ref(hit) is not None
+            assert hit.target_text == "Buffer Tank"
+    finally:
+        model.close()
+
+
+def test_tj_array_whose_gap_is_near_the_space_threshold_is_not_grouped(tmp_path: Path) -> None:
+    model = _helv_body_model(
+        tmp_path,
+        "BT /{F} 12 Tf 1 0 0 1 72 700 Tm [(Buffer) -160 (Tank)] TJ ET",
+        "tj_near",
+    )
+    try:
+        assert model.doc[0].get_text().strip() == "Buffer Tank"
         assert _grouped_lines(model) == {}
         for run in _runs(model):
             hit = _hit_on(model, run)
@@ -552,7 +569,7 @@ def test_kerned_tj_array_is_not_grouped(tmp_path: Path, font_kind: str) -> None:
         model.close()
 
 
-def test_tj_array_repeating_its_text_is_not_grouped(tmp_path: Path) -> None:
+def test_tj_array_repeating_its_text_groups_as_the_whole_line(tmp_path: Path) -> None:
     """'[(Buffer Tank) -500 (Buffer Tank)] TJ' reads 'Buffer Tank Buffer Tank'."""
     model = _helv_body_model(
         tmp_path,
@@ -561,10 +578,9 @@ def test_tj_array_repeating_its_text_is_not_grouped(tmp_path: Path) -> None:
     )
     try:
         assert model.doc[0].get_text().strip() == "Buffer Tank Buffer Tank"
-        assert _grouped_lines(model) == {}
         hit = _hit_on(model, _run_by_text(model, "Tank", nth=1))
-        assert _source_ref(hit) is None
-        assert hit.target_text == "Tank"
+        assert _source_ref(hit) is not None
+        assert hit.target_text == "Buffer Tank Buffer Tank"
     finally:
         model.close()
 

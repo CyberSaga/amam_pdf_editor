@@ -27,6 +27,7 @@ shared with Undo/Redo; a DISK refusal clears it.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import sys
@@ -39,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 import fitz
 
-from model import doc_bytes
+from model import doc_bytes, ocr_history
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
 from model.vector_paths import commit_state as cs
 from model.vector_paths.edit import VectorPlan
@@ -126,6 +127,11 @@ def trailer_entries(doc: fitz.Document) -> dict[str, str]:
 _STORAGE_TYPE = re.compile(r"/Type\s*/(?:ObjStm|XRef)(?![A-Za-z0-9])")
 
 
+# The outcome check asks for an object of the published handle and then for the same object of the draft: the text is
+# mostly the same, and then its canonical form (much of the check's time) is made once for the pair.
+_canon_of_last = functools.lru_cache(maxsize=1)(cs._canon)
+
+
 def _read(doc: fitz.Document, xref: int) -> tuple[str, bytes] | None:
     """(canonical text, raw stream) of a slot; ``None`` for a slot that holds no object: free, unlisted, ``null``, or
     one that cannot be loaded (both D22 cases; T0/T1 already compare load errors on the draft).  Canonical =
@@ -139,7 +145,7 @@ def _read(doc: fitz.Document, xref: int) -> tuple[str, bytes] | None:
         if doc_bytes.is_out_of_memory(exc):  # exhaustion is no fact about the slot (6a Carbon slice review 1)
             raise
         return None
-    return None if text.strip() == "null" and not raw else (cs._canon(text), raw)
+    return None if text.strip() == "null" and not raw else (_canon_of_last(text), raw)
 
 
 def _is_storage(entry: tuple[str, bytes] | None) -> bool:
@@ -531,7 +537,8 @@ def _run(
     latch is the session's one flag, shared with Undo/Redo (``model.vector_paths.history``)."""
     from model.vector_paths.history import _RESTART, _Baseline
 
-    gate = _gate(model, plan, token)
+    _prepare_source(model, on_yield)
+    gate = _gate(model, plan, token)  # after the last yield of the preparation
     if gate is None:
         return None
     manager = model.command_manager
@@ -566,6 +573,23 @@ def _run(
         return None
 
 
+def _prepare_source(model: PDFModel, on_yield: Callable[[int, int], None] | None) -> None:
+    """What a delete needs from a very large table before anything is copied, in steps so that the window repaints:
+    every object loaded (``write_gate.begin(holder_prepares=True)``: the lease did not do it), and the table searched
+    for an empty name.  Without the search the two undo images would be written spaced, 7 MiB larger each on the
+    334k-slot sample.  A smaller table was read at open, and the first write searches it."""
+    pace = cs.Pacer(_handlers_apart(on_yield))
+    model._settle_table_before_write(pace.step)
+    source = model.doc
+    if source and source.xref_length() > doc_bytes.MAX_NAME_SCAN_SLOTS:
+        try:
+            doc_bytes.holds_empty_name(source, however_large=True, between=pace.step)
+        except Exception as exc:
+            if not doc_bytes.is_out_of_memory(exc):
+                raise
+            logger.info("vector delete: no memory to search for an empty name; the undo images are written spaced")
+
+
 def _ram_rung(
     model: PDFModel, plan: VectorPlan, token: int, on_yield: Callable[[int, int], None] | None, lease: Any,
     record: bool, gate: _Gate, baseline: Any,
@@ -587,6 +611,10 @@ def _ram_rung(
     return _RESTART
 
 
+#: plan kind -> (command type, the undo label); a kind that is not here has no commit
+_COMMANDS = {"delete": ("vector_delete", "刪除向量物件"), "move": ("vector_move", "移動向量物件")}
+
+
 def _gate(model: PDFModel, plan: VectorPlan, token: int) -> _Gate | None:
     """Bind (token, session, index) and gate (decoded digests, frame, page object, ExtGState capture, encryption) on
     the published handle, which is only read; ``None`` after a recorded refusal."""
@@ -597,7 +625,7 @@ def _gate(model: PDFModel, plan: VectorPlan, token: int) -> _Gate | None:
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
     page_num = int(state.page_num)
-    if model.vector_editing_blocked is not None or plan.kind != "delete" or not model.doc:
+    if model.vector_editing_blocked is not None or plan.kind not in _COMMANDS or not model.doc:
         _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
         return None
     if model._live_vector_selection() is not state:  # revision, session and installed index (D32)
@@ -720,6 +748,7 @@ def _attempt(
                 # its own copy, never the history file (design 2.5 step 3); the source is not encrypted (the gate and
                 # file_rung_allowed), so the copy needs no password
                 draft = _open_by_path(live)
+                doc_bytes.carry_name_search(source, draft)
                 pace.step()
                 exact = _match_source(source, draft, pace)
             else:
@@ -878,7 +907,7 @@ def _attempt(
                 pace.step()
                 digest_after = cs.pack_table(t1)
                 command = VectorDeleteCommand(
-                    model, "vector_delete", [page_num], before, after, "刪除向量物件",
+                    model, _COMMANDS[plan.kind][0], [page_num], before, after, _COMMANDS[plan.kind][1],
                     digest_before=digest_before, digest_after=digest_after,
                     exact_before=replace(exact, xref_length=t0.xref_length),
                     exact_after=replace(exact, xref_length=t1.xref_length),
@@ -891,6 +920,10 @@ def _attempt(
             if mismatches or _repaired(source) != gate.repaired_at_start:
                 logger.warning("vector commit rejected: the draft differs from the published document: %s", mismatches[:20])
                 raise _Refused(ObjectOpRefusal.VECTOR_COMMIT_REJECTED)
+
+            # A4: verified as written; only now the page's OCR layer lets go of the streams the delete replaced (it
+            # names the base content, so they would stay in the saved file).  The record keeps the verified image.
+            ocr_history.settle_draft(model, doc, page_num - 1)
 
             # ---- prepare history and index privately, then the one swap: nothing below yields
             if command is not None:

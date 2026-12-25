@@ -14,9 +14,10 @@ from scripts import pytest_write_guard as guard
 
 # The allowlist may only shrink: lower these numbers when a path is routed, never raise them.  Keyed on (site, entry)
 # since B7 step 7 (F4): the 18 sites of before plus the two the guard could not see until it knew ``xref_set_key_exact``
-# (F3: ``_translate_annot``, ``_remove_native_image_invocation``), one key per recorded way in.
-KNOWN_UNGATED_SITES_CEILING = 20
-KNOWN_UNGATED_PATHS_CEILING = 42
+# (F3: ``_translate_annot``, ``_remove_native_image_invocation``), one key per recorded way in.  2026-12-24: 20 -> 18
+# sites and 42 -> 27 paths, the rotated-page reads no longer write (model/unrotated_page.py).
+KNOWN_UNGATED_SITES_CEILING = 18
+KNOWN_UNGATED_PATHS_CEILING = 27
 
 
 @pytest.fixture
@@ -97,20 +98,25 @@ def _rotated_model(tmp_path: Path) -> PDFModel:
     return rotated
 
 
-def test_a_read_that_writes_the_live_handle_is_a_finding_and_flips_is_dirty(tmp_path: Path) -> None:
-    """The guard can fail, on a REAL read path: ``content_textpage`` sets a rotated live page to 0 and back, so the
-    page object reads the same afterwards but ``doc.is_dirty`` has flipped (found 2026-12-19).  When that is fixed
-    (the owner decides: it is text-fidelity code), this test flips: drop the pin and the allowlist entry."""
+def test_indexing_a_rotated_live_page_is_not_a_write_but_the_old_recipe_still_is_a_finding(tmp_path: Path) -> None:
+    """The index used to set a rotated live page to 0 and back, which flipped ``doc.is_dirty`` (found 2026-12-19, fixed
+    2026-12-24 by ``model.unrotated_page``).  The same recipe written by production code is still caught."""
     rotated = _rotated_model(tmp_path)
     try:
         live = rotated.doc
         page_object = live.xref_object(live[0].xref, compressed=False)
-        assert live.is_dirty is False
         rotated.ensure_page_index_built(1)
-        found = guard.take_findings()
-        assert any(site == "model/page_content_text.py:content_textpage" and entry.endswith("ensure_page_index_built") for _m, site, _t, entry in found)
+        assert guard.take_findings() == []
+        assert live.is_dirty is False
+        assert live.xref_object(live[0].xref, compressed=False) == page_object
+
+        read = _production(
+            "def read(page):\n    old = page.rotation\n    page.set_rotation(0)\n    page.set_rotation(old)\n", "read"
+        )
+        read(live[0])
+        assert {site for _m, site, _t, _entry in guard.take_findings()} == {"model/write_guard_probe.py:read"}
         assert live.xref_object(live[0].xref, compressed=False) == page_object, "the content is restored"
-        assert live.is_dirty is True, "the read left the live handle dirty"
+        assert live.is_dirty is True, "and still the live handle is dirty"
     finally:
         rotated.close_all_sessions()
 

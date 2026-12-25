@@ -12,9 +12,10 @@ Three responsibilities, one module, fail-closed throughout:
   unprovable classifies as not admissible.
 - **Admission** — :func:`admit_show_wrappers` folds a show's whole
   wrapper stack into one verdict: admitted only when EVERY enclosing
-  wrapper is a default-visible pure ``/OC`` layer, the page's BDC/EMC
+  wrapper is a default-visible pure ``/OC`` layer or render-inert (tagged
+  content, artifact, bare BMC; T16-4X S2), the page's BDC/EMC
   pairing is clean, and the splice range lies strictly inside every
-  wrapper's span (proof obligation 4).  Rejections carry one of the four
+  wrapper's span (proof obligation 4).  Rejections carry one of the
   ``RejectReason.MC_*`` codes with class-slug details only — never
   property names, labels, or values (plan §10).
 - **Fingerprint closure** — :func:`update_marked_content_dependencies`
@@ -32,7 +33,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import fitz
 
@@ -48,6 +49,7 @@ from model.text_commit.cid_fonts import (
 )
 from model.text_commit.dto import RejectReason
 from model.text_commit.replay import McWrapper, PageReplay, ShowOp
+from model.text_commit.struct_overrides import struct_text_overrides
 from utils.pdf_object_source import xref_object_exact
 
 logger = logging.getLogger(__name__)
@@ -352,6 +354,44 @@ def classify_wrappers(
 # -------------------------------------------------------------- admission
 
 
+# Property keys that change neither rendering nor extraction, per admissible
+# class (T16-4X S2; the census of 2026-12-24 found no other key on tagged
+# Office text).  A class absent here is never admitted by its keys.
+_INERT_KEYS: dict[str, frozenset[str]] = {
+    CLASS_STRUCT_CONTENT: frozenset({"MCID", "Lang"}),
+    CLASS_ARTIFACT: frozenset({"Type", "Subtype", "BBox", "Attached"}),
+    CLASS_BMC_BARE: frozenset(),
+}
+_UNREAD = object()
+
+
+def _named_target(
+    doc: fitz.Document, wrapper: McWrapper, mapping: dict[str, object] | None
+) -> dict[str, object] | None:
+    target = _deref(doc, (mapping or {}).get(wrapper.props_name or ""))
+    return target if isinstance(target, dict) else None
+
+
+def _property_keys(
+    doc: fitz.Document, wrapper: McWrapper, mapping: dict[str, object] | None
+) -> frozenset[str] | None:
+    """EVERY top-level key of the wrapper's property list; ``None`` when a
+    named list cannot be resolved to a dictionary."""
+    if wrapper.props_kind == "name":
+        target = _named_target(doc, wrapper, mapping)
+        return None if target is None else frozenset(target)
+    return frozenset(wrapper.props_dict_keys)
+
+
+def _wrapper_mcid(
+    doc: fitz.Document, wrapper: McWrapper, mapping: dict[str, object] | None
+) -> int | None:
+    if wrapper.props_kind != "name":
+        return wrapper.props_mcid
+    value = _deref(doc, (_named_target(doc, wrapper, mapping) or {}).get("MCID"))
+    return value if isinstance(value, int) else None
+
+
 def splice_range_within_wrapper(
     wrapper: McWrapper, *, stream_xref: int, start: int, end: int
 ) -> bool:
@@ -378,7 +418,8 @@ def admit_show_wrappers(
 
     ``None`` means admissible: the show is either outside every wrapper,
     or every enclosing wrapper (outermost-first) is a default-visible
-    pure ``/OC`` layer AND the show's whole-operator byte range lies
+    pure ``/OC`` layer or render-inert (``_INERT_KEYS``, and no replacement
+    text on its structure element) AND the show's whole-operator byte range lies
     strictly inside every wrapper's BDC..EMC span in the show's own
     stream.  ``wrappers`` is the show's ``mc_stack`` resolved against
     ``PageReplay.mc_wrappers``; ``emc_underflows`` is the page total.
@@ -401,6 +442,7 @@ def admit_show_wrappers(
         )
     visibility = resolve_default_visibility(doc)
     mapping = resolve_properties_mapping(doc, page)
+    overrides: Any = _UNREAD
     for wrapper in wrappers:
         wrapper_class = classify_wrapper(
             doc, page, wrapper, visibility, mapping=mapping
@@ -415,11 +457,36 @@ def admit_show_wrappers(
                 RejectReason.MC_LAYER_NOT_DEFAULT_VISIBLE,
                 f"wrapper class: {wrapper_class}",
             )
-        if wrapper_class != CLASS_OC_LAYER_VISIBLE:
+        if wrapper_class == CLASS_OC_LAYER_VISIBLE:
+            continue
+        inert_keys = _INERT_KEYS.get(wrapper_class)
+        keys = _property_keys(doc, wrapper, mapping)
+        if keys is None and wrapper.tag != "OC":
+            return McRejection(
+                RejectReason.MC_PROPERTIES_UNRESOLVED,
+                f"wrapper class: {wrapper_class}",
+            )
+        # An /OC tag asks for layer semantics; without a proven layer it is
+        # never inert, whatever its keys are.
+        if inert_keys is None or keys is None or wrapper.tag == "OC":
             return McRejection(
                 RejectReason.MC_WRAPPER_NOT_PURE_LAYER,
                 f"wrapper class: {wrapper_class}",
             )
+        if not keys <= inert_keys:
+            return McRejection(
+                RejectReason.MC_WRAPPER_NOT_PURE_LAYER,
+                f"wrapper class: {wrapper_class}, key_outside_inert_set",
+            )
+        if wrapper_class == CLASS_STRUCT_CONTENT:
+            if overrides is _UNREAD:
+                overrides = struct_text_overrides(doc, page)
+            mcid = _wrapper_mcid(doc, wrapper, mapping)
+            if overrides is None or (overrides and (mcid is None or mcid in overrides)):
+                return McRejection(
+                    RejectReason.MC_WRAPPER_NOT_PURE_LAYER,
+                    f"wrapper class: {wrapper_class}, structure_text_override",
+                )
     for wrapper in wrappers:
         if not splice_range_within_wrapper(
             wrapper,
@@ -499,12 +566,16 @@ def update_marked_content_dependencies(
       :func:`resolve_default_visibility` — the same source admission
       reads), so a flip via /ON, /OFF or /BaseState goes stale
       regardless of serialized form;
-    - inline (direct-dict) entries canonically.
+    - inline (direct-dict) entries canonically;
+    - the page's marked-content ids whose structure element carries
+      replacement text (:func:`struct_text_overrides`).
 
     The BDC/BMC operands themselves live in the content streams, which
     the fingerprint already folds byte-for-byte.
     """
     digest.update(b"\x07mc")
+    overrides = struct_text_overrides(doc, page)
+    digest.update(b"<unreadable>" if overrides is None else repr(sorted(overrides)).encode("ascii"))
     mapping = resolve_properties_mapping(doc, page)
     if mapping is None:
         digest.update(b"<no-properties>")

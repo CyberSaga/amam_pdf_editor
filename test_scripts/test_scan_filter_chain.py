@@ -126,3 +126,46 @@ def test_a_truncated_flate_stream_never_decodes_past_the_room(monkeypatch):
         calls = _spy_decodes(monkeypatch)
         assert pdf_content_ops._bounded_stream(doc, xref, 4_000_000) is None
         assert xref not in calls
+
+
+def _spy_mupdf(monkeypatch) -> list[int]:
+    """Only MuPDF's own decodes (``_spy_decodes`` counts the bounded inflate's too)."""
+    calls: list[int] = []
+    original = fitz.Document.xref_stream
+    monkeypatch.setattr(fitz.Document, "xref_stream", lambda self, xref: (calls.append(int(xref)), original(self, xref))[1])
+    return calls
+
+
+@pytest.mark.parametrize("spelling", ["/FlateDecode", "[/FlateDecode]", "/Fl"])
+def test_a_complete_flate_stream_is_inflated_once(monkeypatch, spelling):
+    # every walk of a heavy page paid the inflate twice: once for the bound, once more in MuPDF (lane A5)
+    doc, xref = _stream_doc(zlib.compress(PLAIN * 5000), spelling)
+    with doc:
+        want = doc.xref_stream(xref)
+        calls = _spy_mupdf(monkeypatch)
+        assert pdf_content_ops._bounded_stream(doc, xref, ROOM) == want == PLAIN * 5000
+        assert xref not in calls
+
+
+@pytest.mark.parametrize("shape", ["no_checksum", "truncated", "trailing", "two_members", "predictor", "short_name", "two_stages"])
+def test_what_zlib_alone_cannot_settle_is_still_read_by_mupdf(monkeypatch, shape):
+    body = PLAIN * 50
+    good = zlib.compress(body)
+    payloads = {
+        "no_checksum": good[:-4],
+        "truncated": good[: len(good) // 2],
+        "trailing": good + b"junk",
+        "two_members": good + good,
+        "predictor": zlib.compress(b"".join(b"\x02" + bytes([i]) * 4 for i in range(9))),
+        "two_stages": zlib.compress(good),
+    }
+    payloads["short_name"] = payloads["predictor"]  # the same parameters under /DP, which MuPDF reads too
+    payload = payloads[shape]
+    doc, xref = _stream_doc(payload, "[/FlateDecode/FlateDecode]" if shape == "two_stages" else "/FlateDecode")
+    with doc:
+        if shape in ("predictor", "short_name"):
+            doc.xref_set_key(xref, "DP" if shape == "short_name" else "DecodeParms", "<</Predictor 12/Columns 4>>")
+        want = doc.xref_stream(xref)
+        calls = _spy_mupdf(monkeypatch)
+        assert pdf_content_ops._bounded_stream(doc, xref, ROOM) == want
+        assert xref in calls

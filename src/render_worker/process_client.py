@@ -62,6 +62,7 @@ class RenderJob:
     kind: str = 'page'
     foreground_intent: str | None = None
     promotion_allowed: bool = True
+    view: tuple[int, int, int, int] | None = None  # device px: this part alone will do (U3 region first)
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class JobOutcome:
     status: str
     image: QImage | None = None
     reason: str = ''
+    region: tuple[int, int, int, int] | None = None  # the box ``image`` covers; None = the full page
 
 
 def count_fallback(metrics, outcome):
@@ -434,6 +436,8 @@ class RenderProcessClient(QObject):
                     'promotion_allowed': job.promotion_allowed and job.kind == 'page'}
         if job.foreground_intent is not None:
             header['foreground_intent'] = job.foreground_intent
+        if job.view is not None:
+            header['view'] = list(job.view)
         self._send(header)
 
     @Slot()
@@ -490,10 +494,15 @@ class RenderProcessClient(QObject):
                         self._finish(JobOutcome('cancelled'))
                         continue
                     if kind == 'image':
+                        region, view = header.get('region'), self._active.view
+                        if region is not None and (
+                                view is None or region[0] < view[0] or region[1] < view[1]
+                                or region[2] > view[2] or region[3] > view[3]):
+                            raise ProtocolError('unexpected image region')
                         image = qimage_from_samples(frame.body, header['w'], header['h'],
                                                     header['stride'], header['alpha'])
                         self.metrics['images'] += 1
-                        self._finish(JobOutcome('image', image))
+                        self._finish(JobOutcome('image', image, region=None if region is None else tuple(region)))
                     else:
                         self._finish(JobOutcome('oversize' if header['reason'] == 'oversize' else 'error'))
                 else:

@@ -95,36 +95,7 @@ _SNAPSHOT = _TEST_DRIVEN.format(
 )
 _IMAGE_DELETE_ENTRY = "model/pdf_object_ops.py:_remove_native_image_invocation"
 _IMAGE_DELETE = _TEST_DRIVEN.format(entry="_remove_native_image_invocation", callers="_delete_object_impl (gated delete_object)")
-_ROTATED_READ = (
-    "REAL READ PATH, open defect (text-fidelity code, the owner decides): on a rotated page content_textpage sets "
-    "/Rotate to 0 and back on the LIVE page, which flips doc.is_dirty and can leave an inherited or odd /Rotate "
-    "rewritten (pinned by test_write_guard.py).  Kept out of an unpublished vector transaction by "
-    "ensure_page_index_built's deferral (D62); there it is always a finding"
-)
 _KNOWN_UNGATED: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("model/page_content_text.py:content_textpage", _ROTATED_READ, (
-        "controller/pdf_controller.py:PDFController._schedule_index_batch.<locals>.<lambda>",
-        "model/pdf_model.py:PDFModel.ensure_page_index_built",
-        "model/pdf_model.py:PDFModel.get_char_context_at_point",
-        "model/pdf_model.py:PDFModel.get_text_in_rect",
-        "model/pdf_model.py:PDFModel.get_text_selection_lines",
-        "model/pdf_model.py:PDFModel.get_text_selection_snapshot",
-        "model/pdf_text_edit.py:derive_tier0_preview_target",
-        "view/pdf_view.py:PDFView._prewarm_step.<locals>.<lambda>",
-        "view/text_editing.py:PreviewBackedInlineTextEditor._regenerate_preview",
-        "view/text_inline_action_bar.py:EditorMoveGrip.mouseReleaseEvent",
-        # no production caller, or below the entries above; a test calls them directly
-        "model/pdf_model.py:PDFModel.get_chars_in_run",
-        "model/page_content_text.py:content_text",
-        "model/text_block.py:TextBlockManager.rebuild_page",
-        "model/text_block.py:extract_page_entry",
-    )),
-    (
-        "model/text_commit/interpretation.py:interpret_page",
-        "the same transient Page.set_rotation; a test calls it on the live page, production (verify.py, preview.py) was "
-        "not seen writing outside the gate",
-        ("model/text_commit/interpretation.py:interpret_page",),
-    ),
     ("model/annot_geometry.py:set_annot_page_rect", _RESTORE_ANNOTS, (_RESTORE_ANNOTS_ENTRY,)),
     ("model/tools/annotation_tool.py:AnnotationTool._copy_annot_info", _RESTORE_ANNOTS, (_RESTORE_ANNOTS_ENTRY,)),
     ("model/tools/annotation_tool.py:AnnotationTool._restore_annot_entries", _RESTORE_ANNOTS, (_RESTORE_ANNOTS_ENTRY,)),

@@ -428,17 +428,18 @@ def test_finished_thread_releases_slot_and_starts_the_pending_request(qapp) -> N
 
 
 def test_no_coordinator_connects_a_lambda_to_its_own_child_thread() -> None:
-    """GATE15-3 class guard: a ``QThread(self)`` child's signals must reach bound slots, never lambdas.
+    """GATE15-3 class guard: the signals of a QObject coordinator's worker thread must reach bound slots, never lambdas.
 
-    A lambda connected to a child thread's signal captures its owner, keeps the owner's Python wrapper alive until the
-    thread dies and then frees the owner from inside the thread's own destruction."""
+    A lambda connected to the thread's signal captures the coordinator and keeps its Python wrapper alive until the
+    thread dies.  While the thread was the coordinator's child, that freed the coordinator from inside the thread's own
+    destruction; since U3 it has no parent (``test_u3_worker_thread_ownership.py``) and the rule stays.  The files are
+    named: they were found by the text ``QThread(self)``, which none of them contains any more."""
     controller_dir = Path(__file__).resolve().parents[1] / "controller"
     offenders: list[str] = []
-    for path in sorted(controller_dir.glob("*.py")):
-        text = path.read_text(encoding="utf-8")
-        if "QThread(self)" not in text:
-            continue
+    for name in ("page_render_coordinator.py", "text_commit_coordinator.py", "thumbnail_coordinator.py"):
+        text = (controller_dir / name).read_text(encoding="utf-8")
+        assert "thread = QThread()" in text, name
         for match in re.finditer(r"\bthread\.\w+\.connect\(\s*lambda\b", text):
             line = text.count("\n", 0, match.start()) + 1
-            offenders.append(f"{path.name}:{line}")
+            offenders.append(f"{name}:{line}")
     assert offenders == []

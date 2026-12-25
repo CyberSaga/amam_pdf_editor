@@ -31,6 +31,7 @@ from model.text_commit.dto import (  # noqa: E402
 )
 from model.text_commit.engine import TieredCommitEngine  # noqa: E402
 from model.text_commit import plan as plan_module  # noqa: E402
+from model.text_commit import verify as verify_module  # noqa: E402
 from model.text_commit.plan import (  # noqa: E402
     PlanRejection,
     PreparedEdit,
@@ -367,57 +368,57 @@ def test_inner_item_splice_survives_undo_and_redo_byte_identically():
 def test_tj_trailing_kern_escalated_to_tier1_cannot_silently_lose_the_kern():
     """The hazard the ``TJ`` admission opens at the tier ABOVE it, pinned.
 
-    Tier 1 replaces the WHOLE operator with ``[(new) K] TJ``, so a source
-    array's trailing kern is not carried over and its displacement is not
-    in ``K`` -- downstream shows would move.  Kerned-array arithmetic is
-    S4's work; this test pins that until then the outcome is FAIL-CLOSED
-    (verification catches the moved neighbours and reverts), not a silent
-    commit.  Lives here beside the other ``TJ`` operand tests, since the
-    admission that reaches Tier 1 is the one this slice added.
+    A whole-operator transplant would drop a source array's trailing kern and
+    move downstream shows; it was refused (``tj_kern_in_tier1_range``) until
+    2026-12-24.  Now the item alone is spliced: the edit commits and the old
+    kern is byte-identical behind the new compensation.
     """
     doc = _tj_array_tier0_doc(b"(" + TARGET.encode() + b") -3000")
     engine = TieredCommitEngine(doc, max_tier=1)
     page = doc[0]
     stream_xref = page.get_contents()[0]
-    stream_before = doc.xref_stream(stream_xref)
 
-    rejection = _prepare(doc, engine, replacement_text="Price 20244")
-    assert isinstance(rejection, PlanRejection), (
-        "MEASURED without the Tier 1 fence: this COMMITTED, dropping the "
-        "trailing kern's 36 pt displacement, and verification did not catch "
-        "it (this page has no downstream show to move)"
-    )
-    assert rejection.reason == RejectReason.TJ_KERN_IN_TIER1_RANGE
-    assert "kern numbers" in rejection.detail
-    assert doc.xref_stream(stream_xref) == stream_before
+    prepared = _prepare(doc, engine, replacement_text="Price 20244")
+    assert isinstance(prepared, PreparedEdit), prepared
+    assert prepared.splice_kind == "tj_run"
+    assert engine.commit(prepared).status is CommitStatus.COMMITTED
+    written = prepared.replacement.replacement_bytes
+    assert written.startswith(b"(Price 20244) ")
+    assert b"[" + written + b" -3000] TJ" in doc.xref_stream(stream_xref)
     doc.close()
 
 
-def test_tier1_fence_refuses_a_tj_array_it_cannot_re_lex(monkeypatch):
-    """The fence's other arm: integrity failure, not a kern verdict.
+@pytest.mark.parametrize("max_tier", [0, 1])
+def test_a_tj_array_that_does_not_re_lex_is_refused_at_every_tier(monkeypatch, max_tier):
+    """Integrity failure, not a kern verdict, and one code for both tiers.
 
-    Unreachable by construction today, and MEASURED so: blinding
-    ``tj_item_spans`` outright is refused by ``tier0_show_gate`` first, with
-    this same code, so Tier 1 never runs.  The arm is therefore pinned by
-    blinding the re-lex only once Tier 1 has been entered.  It exists
-    because the gate and the fence read the range at different moments from
-    different byte sources, and collapsing an "I could not read it" into the
-    kern code would report a kern that is not there.  Honest red without the
-    arm: ``TypeError`` iterating ``None``.
+    Tier 1 used to re-lex the array a second time; since T16-4X S4 it reads
+    the item ranges the show gate proved, so the gate is the only planner-side
+    reader and it must refuse before either tier runs.
     """
-    doc = _tj_array_tier0_doc(b"(" + TARGET.encode() + b")")
-    engine = TieredCommitEngine(doc, max_tier=1)
-    real_build_tier1 = plan_module._build_tier1
-
-    def blinded_tier1(*args, **kwargs):
-        monkeypatch.setattr(plan_module, "tj_item_spans", lambda *_a: None)
-        return real_build_tier1(*args, **kwargs)
-
-    monkeypatch.setattr(plan_module, "_build_tier1", blinded_tier1)
+    doc = _tj_array_tier0_doc(b"(" + TARGET.encode() + b") -120")
+    engine = TieredCommitEngine(doc, max_tier=max_tier)
+    monkeypatch.setattr(plan_module, "tj_item_spans", lambda *_a: None)
     rejection = _prepare(doc, engine, replacement_text="Price 20244")
     assert isinstance(rejection, PlanRejection), rejection
     assert rejection.reason == RejectReason.TJ_ITEM_RELEX_FAILED
     assert "re-lex" in rejection.detail
+    doc.close()
+
+
+def test_tier1_commit_refuses_a_tj_array_its_own_proof_cannot_re_lex(monkeypatch):
+    """The second, independent reader is the commit's operator proof: blind it
+    alone and the planned Tier 1 edit is rolled back byte for byte."""
+    doc = _tj_array_tier0_doc(b"(" + TARGET.encode() + b") -120")
+    engine = TieredCommitEngine(doc, max_tier=1)
+    prepared = _prepare(doc, engine, replacement_text="Price 20244")
+    assert isinstance(prepared, PreparedEdit), prepared
+    assert prepared.splice_kind == "tj_run"
+    before = doc.xref_stream(doc[0].get_contents()[0])
+    monkeypatch.setattr(verify_module, "tj_item_spans", lambda *_a: None)
+    outcome = engine.commit(prepared)
+    assert outcome.status is not CommitStatus.COMMITTED, outcome
+    assert doc.xref_stream(doc[0].get_contents()[0]) == before
     doc.close()
 
 

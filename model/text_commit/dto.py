@@ -9,6 +9,10 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, IntEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from model.text_commit.donor_fonts import DonorRecord
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +108,15 @@ class RejectReason:
     # independent gate, adopted VERBATIM from the red contract in
     # test_scripts/test_text_commit_mc_admission.py (which keeps its own
     # literal constants on purpose).  The blanket "inside a marked-content
-    # sequence" UNSUPPORTED_TEXT_STATE rejection is replaced by these:
-    # only a default-visible pure /OC layer stack is admitted.
+    # sequence" UNSUPPORTED_TEXT_STATE rejection is replaced by these.
+    # Admitted since T16-4X S2 besides a default-visible /OC layer: tagged
+    # content (/MCID), artifacts and bare BMC wrappers whose property keys are
+    # all inert.  "Not pure layer" now reads "carries more than that"; the
+    # code string is telemetry and stays.
     MC_WRAPPER_NOT_PURE_LAYER = "mc_wrapper_not_pure_layer"
+    # A named /Properties target of a non-/OC wrapper that is missing,
+    # unreadable or not a dictionary.
+    MC_PROPERTIES_UNRESOLVED = "mc_properties_unresolved"
     MC_LAYER_NOT_DEFAULT_VISIBLE = "mc_layer_not_default_visible"
     MC_MALFORMED_PAIRING = "mc_malformed_pairing"
     MC_SPLICE_CROSSES_WRAPPER_BOUNDARY = "mc_splice_crosses_wrapper_boundary"
@@ -154,22 +164,24 @@ class RejectReason:
     # single ``NOT_SINGLE_LITERAL_TJ`` code covered three independent
     # verdicts and reusing it would let any of these gates be deleted
     # without a test noticing (the Task 11 note above).
-    #   * TJ_MULTI_ITEM_ARRAY -- a second string item means kerns BETWEEN
-    #     items, which a single-item splice cannot compensate.  Emitted here
-    #     UNTIL S4 (kerned run binding) replaces this emission site; the code
-    #     then stays declared with a retirement note, never renamed.
+    #   * TJ_MULTI_ITEM_ARRAY -- RETIRED 2026-12-24 by S4 (``tj_run.py`` edits
+    #     multi-item arrays); no emission site.  Kept declared so recorded
+    #     evidence still parses; never rename or reuse it.
     #   * TJ_LEADING_KERN_UNPROVEN -- a kern before the item displaces the
     #     ink from ``ShowOp.origin_user``, which the painter core quad and
     #     the ``target_bbox`` fallback both assume is where the ink starts.
     #   * TJ_ITEM_RELEX_FAILED -- the operand byte range does not re-lex to
     #     the recorded operand: an integrity failure, distinct from the
     #     operand-scope refusal, and never papered over as one.
-    #   * TJ_KERN_IN_TIER1_RANGE -- Tier 0 splices the inner item and leaves
-    #     the array's kerns alone, but Tier 1 replaces the WHOLE operator
-    #     and would delete them (measured: it committed, moving downstream
-    #     ink).  Emitted only by the Tier 1 fence, and retired by S4, whose
-    #     "tj_run" grammar re-emits the kern sum; the name then stays
-    #     declared with a retirement note, never renamed or reused.
+    #   * TJ_KERN_IN_TIER1_RANGE -- RETIRED 2026-12-24 by S4: Tier 1 used to
+    #     replace the whole operator and would have deleted the array's kerns;
+    #     the "tj_run" grammar keeps them.  Kept declared, as above.
+    #   * TJ_RUN_ALIGNMENT_UNPROVEN (S4) -- the edit would swallow a kern wide
+    #     enough to be a visible gap, or an item boundary splits a code.
+    #   * TJ_KERN_SUM_UNPROVEN (S4) -- the array's kerns, or their sum, are not
+    #     finite, so no compensation can be computed.
+    TJ_RUN_ALIGNMENT_UNPROVEN = "tj_run_alignment_unproven"
+    TJ_KERN_SUM_UNPROVEN = "tj_kern_sum_unproven"
     TJ_MULTI_ITEM_ARRAY = "tj_multi_item_array"
     TJ_LEADING_KERN_UNPROVEN = "tj_leading_kern_unproven"
     TJ_ITEM_RELEX_FAILED = "tj_item_relex_failed"
@@ -201,6 +213,13 @@ class RejectReason:
     # would claim a candidate was tried and refuted.
     ANNOTATIONS_NOT_INDIRECT = "annotations_not_indirect"
 
+    # Tier 2R (plans/paragraph-grouping-reflow.md part C): the re-set
+    # paragraph would run into what lies below it, or its commit was refuted
+    # and taken back.  Both are terminal: no other tier may answer instead.
+    REFLOW_DOES_NOT_FIT = "reflow_does_not_fit"
+    LINE_PITCH_DOES_NOT_FIT = "line_pitch_does_not_fit"
+    TIER2R_COMMIT_FAILED = "tier2r_commit_failed"
+
 
 # T16-4X S1 (X3, "one splice primitive, three grammars, one proof
 # dispatch"): the grammar a ``PreparedEdit``'s byte range obeys.  Declared
@@ -220,6 +239,13 @@ SPLICE_KIND_STRING_TOKEN = "string_token"
 # a Tier 1 candidate can never collide with a string-token one in the plan
 # token (which folds this value).
 SPLICE_KIND_WHOLE_OPERATOR = "whole_operator"
+# T16-4X S4 (lane A3, 2026-12-24): a run of string items of a ``TJ`` array
+# replaced by ``STRING <kept items, verbatim> NUMBER`` (``tj_run.py``).  The
+# brackets, every kept item and every kern outside the rewritten run stay
+# byte-identical, and the NUMBER is exactly the displacement the replaced bytes
+# lost.  A second Tier 1 edit of the ``[(new) K] TJ`` Tier 1 itself writes is
+# the one-item case.
+SPLICE_KIND_TJ_RUN = "tj_run"
 
 
 class CommitStatus(str, Enum):
@@ -234,6 +260,8 @@ class CommitTier(IntEnum):
     TIER0_LOSSLESS_STREAM_PATCH = 0
     TIER1_REBUILD_WITH_VALIDATED_FACE = 1
     TIER2_LEGACY = 2
+    # Tried before every other tier; the number is a name, not a rank.
+    TIER2R_PARAGRAPH_RESET = 3
 
 
 # The tiers whose commit is byte-provable and undo-reversible via a single
@@ -244,6 +272,7 @@ class CommitTier(IntEnum):
 HIGH_FIDELITY_TIERS: tuple[CommitTier, ...] = (
     CommitTier.TIER0_LOSSLESS_STREAM_PATCH,
     CommitTier.TIER1_REBUILD_WITH_VALIDATED_FACE,
+    CommitTier.TIER2R_PARAGRAPH_RESET,
 )
 
 
@@ -288,6 +317,9 @@ class CommitOutcome:
     # attribution stays in fallback_chain, which remains reserved for true
     # fidelity degrades (Task 12 Step 7 cleanup).
     decision_chain: tuple[str, ...] = ()
+    #: Tier 2R: the fonts this commit added to the page (plain data), for the
+    #: undo that takes them out again and the redo that puts them back.
+    donors: DonorRecord | None = None
 
 
 _ENGINE_VALUES = ("tiered",)
@@ -349,6 +381,10 @@ class TextCommitSettings:
     max_tier: int = 1
     strict: bool = False
     preview: str = "plan"
+    # Paragraphs by the visual line in the text index, and Tier 2R for edits of
+    # them (plans/paragraph-grouping-reflow.md).  ``TEXT_COMMIT_PARAGRAPH=1``.
+    # Off: the index and every edit are byte-for-byte what they were.
+    paragraph_grouping: bool = False
     # ``confirm_degrade`` (the P0-C consent opt-in) was retired in UI step 7:
     # a tiered refusal is now final unless the REQUEST carries the explicit
     # rebuild consent (``EditTextRequest.allow_rebuild``); the Controller
@@ -424,6 +460,7 @@ class TextCommitSettings:
             max_tier=int(max_tier_raw),
             strict=_flag("TEXT_COMMIT_STRICT"),
             preview=preview,
+            paragraph_grouping=_flag("TEXT_COMMIT_PARAGRAPH"),
         )
 
 

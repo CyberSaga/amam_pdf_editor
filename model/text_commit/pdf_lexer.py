@@ -18,6 +18,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 
+from model.inline_image_boundary import InlineImage, inline_image_end
 from model.text_commit.dto import StreamReplacement
 
 logger = logging.getLogger(__name__)
@@ -101,22 +102,6 @@ def _scan_hex_string(data: bytes, pos: int) -> StreamToken:
             malformed = True
         i += 1
     return StreamToken(TokenKind.MALFORMED, pos, length)
-
-
-def _scan_inline_image_payload(data: bytes, pos: int) -> StreamToken:
-    """Payload after ``ID``: ends before an ``EI`` bounded by whitespace."""
-    length = len(data)
-    search = pos
-    while True:
-        idx = data.find(b"EI", search)
-        if idx == -1:
-            return StreamToken(TokenKind.MALFORMED, pos, length)
-        prev_ok = idx > 0 and data[idx - 1] in _WHITESPACE
-        nxt = idx + 2
-        next_ok = nxt >= length or data[nxt] in _WHITESPACE or data[nxt] in _DELIMITERS
-        if prev_ok and next_ok and idx >= pos:
-            return StreamToken(TokenKind.INLINE_IMAGE_DATA, pos, idx)
-        search = idx + 1
 
 
 # --------------------------------------------------------------------------
@@ -283,6 +268,7 @@ def lex_content_stream(
     """
     scanner = _InertSpanScanner(data) if coalesce_inert else None
     attempt = scanner is not None
+    image: InlineImage | None = None  # the last proved inline image
     pos = 0
     length = len(data)
     while pos < length:
@@ -340,17 +326,19 @@ def lex_content_stream(
             if _NUMBER_RE.match(raw):
                 token = StreamToken(TokenKind.NUMBER, pos, end)
             else:
+                if raw == b"BI":
+                    # The whole image is proved from its dictionary and structure, or nothing from BI on is accounted
+                    # for: a guessed EI lets payload bytes act as operators, and MuPDF reads past a BI without an ID.
+                    image = inline_image_end(data, end)
+                at_id = image is not None and image.id_start == pos
+                if (raw == b"BI" and image is None) or (raw == b"ID" and not at_id):
+                    yield StreamToken(TokenKind.MALFORMED, pos, length)
+                    return
                 yield StreamToken(TokenKind.OPERATOR, pos, end)
-                if raw == b"ID":
-                    # One whitespace byte separates ID from the payload.
-                    if end < length and data[end] in _WHITESPACE:
-                        yield StreamToken(TokenKind.WHITESPACE, end, end + 1)
-                        end += 1
-                    if end < length:
-                        payload = _scan_inline_image_payload(data, end)
-                        if payload.end > payload.start:
-                            yield payload
-                        end = payload.end
+                if image is not None and at_id:
+                    yield StreamToken(TokenKind.WHITESPACE, end, image.data_start)
+                    yield StreamToken(TokenKind.INLINE_IMAGE_DATA, image.data_start, image.ei_start)
+                    end = image.ei_start
                 pos = end
                 attempt = scanner is not None
                 continue

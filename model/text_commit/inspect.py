@@ -14,11 +14,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 import fitz
 
+from model.inline_image_resources import device_space_redefined
 from model.text_commit.cid_fonts import (
     CidCapabilityFailure,
     PdfParseError,
@@ -34,6 +35,7 @@ from model.text_commit.evidence import (
     compute_evidence_key,
 )
 from model.text_commit.fonts import DocumentFontRegistry, FontCapability
+from model.text_commit.glyph_boxes import tj_item_spans
 from model.text_commit.marked_content import (
     resolve_default_visibility,
     update_marked_content_dependencies,
@@ -49,7 +51,8 @@ from model.text_commit.replay import (
     ShowOp,
     replay_page_streams,
 )
-from utils.pdf_object_source import xref_object_exact
+from model.text_commit.tj_run import align_gaps, item_bytes, kerns_between, without_gaps
+from utils.pdf_object_source import note_written_text, xref_object_exact
 from utils.pymupdf_refs import forget_walked_annot
 
 logger = logging.getLogger(__name__)
@@ -105,6 +108,10 @@ class SourceSpanBinding:
     # underflow count -- the evidence ``plan.py``'s admission gate folds.
     mc_wrappers: tuple[McWrapper, ...] = ()
     mc_emc_underflows: int = 0
+    # The spaces of the target text this ``TJ`` draws as kern gaps
+    # (:func:`model.text_commit.tj_run.align_gaps`); the show holds no code
+    # for them.  Empty when it holds the target text literally.
+    gaps: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1087,6 +1094,7 @@ def restore_annotation_parent_refs(
     """
     for xref, object_str in backup:
         if xref_object_exact(doc, xref) != object_str:
+            note_written_text(doc, object_str)
             doc.update_object(xref, object_str)
 
 
@@ -1174,6 +1182,7 @@ def restore_stream_storage(doc: fitz.Document, storage: StreamStorage) -> bool:
         ):
             return True
         doc.update_stream(xref, storage.raw, compress=False)
+        note_written_text(doc, storage.obj)
         doc.update_object(xref, storage.obj)
         exact_ok = (
             doc.xref_stream_raw(xref) == storage.raw
@@ -1660,6 +1669,8 @@ def _cid_show_candidates(
     replay: PageReplay,
     target_text: str,
     registry: DocumentFontRegistry,
+    streams: dict[int, bytes],
+    gapped: dict[int, tuple[tuple[int, int], ...]],
 ) -> tuple[list[ShowOp], BindingFailure | None]:
     """Type0 leg of binding: decode each CID show and match the target.
 
@@ -1667,6 +1678,9 @@ def _cid_show_candidates(
     show is only REMEMBERED (first one wins) and surfaces solely when no
     show matches at all — a broken, unrelated Type0 font never blocks a
     target that another show satisfies.
+
+    A show that matches with kern gaps for spaces is recorded in ``gapped``
+    (by ``id``) as well.
     """
     matches: list[ShowOp] = []
     remembered: BindingFailure | None = None
@@ -1699,7 +1713,38 @@ def _cid_show_candidates(
             continue
         if decoded == target_text:
             matches.append(show)
+            continue
+        gaps = _gap_alignment(show, streams, decoded, target_text, capability.cid.decode_show_bytes)
+        if gaps:
+            matches.append(show)
+            gapped[id(show)] = gaps
     return matches, remembered
+
+
+def _gap_alignment(
+    show: ShowOp,
+    streams: dict[int, bytes],
+    decoded: str,
+    target_text: str,
+    decode: Callable[[bytes], object],
+) -> tuple[tuple[int, int], ...]:
+    """The kern gaps that make this ``TJ`` read ``target_text``, or ``()``."""
+    if (
+        show.operator != "TJ"
+        or show.array_item_count < 2
+        or len(decoded) >= len(target_text)
+        or decoded.replace(" ", "") != target_text.replace(" ", "")
+    ):
+        return ()
+    stream = streams.get(show.stream_xref)
+    spans = tj_item_spans(stream, show) if stream is not None else None
+    if stream is None or spans is None:
+        return ()
+    items = [decode(item_bytes(stream, span)) for span in spans if span.kind == "string"]
+    texts = [item for item in items if isinstance(item, str)]
+    if len(texts) != len(items):
+        return ()
+    return align_gaps(texts, kerns_between(spans), target_text) or ()
 
 
 def trm_bind_rejection(
@@ -1809,6 +1854,11 @@ def bind_source_text(
             RejectReason.MALFORMED_STREAM,
             "content stream contains constructs the replay cannot account for",
         )
+    if device_space_redefined(doc, page, (data for _, data in streams)):
+        return BindingFailure(
+            RejectReason.MALFORMED_STREAM,
+            "the page redefines a device colour space, so the end of its inline image is not proven",
+        )
 
     target_bytes: bytes | None
     try:
@@ -1827,6 +1877,24 @@ def bind_source_text(
         if target_bytes is not None
         else []
     )
+    # T16-4X S4: the page shows a space where a ``TJ`` only moves the pen.
+    # Same byte-level reading as the leg above, for the same simple fonts.
+    stream_by_xref = dict(streams)
+    gapped: dict[int, tuple[tuple[int, int], ...]] = {}
+    if target_bytes is not None and b" " in target_bytes:
+        for s in replay.shows:
+            if s.operator != "TJ" or s.array_item_count < 2:
+                continue
+            gaps = _gap_alignment(
+                s,
+                stream_by_xref,
+                s.decoded_bytes.decode("latin-1"),
+                target_text,
+                lambda data: data.decode("latin-1"),
+            )
+            if gaps:
+                candidates.append(s)
+                gapped[id(s)] = gaps
     cid_candidate_ids: frozenset[int] = frozenset()
     cid_failure: BindingFailure | None = None
     if registry is not None:
@@ -1836,7 +1904,7 @@ def bind_source_text(
         # origin, and duplicates across the two legs must trip the same
         # ambiguity contract as duplicates within one leg.
         cid_candidates, cid_failure = _cid_show_candidates(
-            page, replay, target_text, registry
+            page, replay, target_text, registry, stream_by_xref, gapped
         )
         seen = {id(s) for s in candidates}
         candidates = candidates + [
@@ -1950,7 +2018,9 @@ def bind_source_text(
                 RejectReason.FONT_FACE_UNAVAILABLE,
                 "type0 capability vanished between decode and reproduction",
             )
-        reproduced = cid.encode_first_wins(target_text)
+        reproduced = cid.encode_first_wins(
+            without_gaps(target_text, gapped.get(id(show), ()))
+        )
         if isinstance(reproduced, CidCapabilityFailure):
             return BindingFailure(reproduced.reason, reproduced.detail)
         if reproduced != show.decoded_bytes:
@@ -1960,7 +2030,7 @@ def bind_source_text(
                 "source show operand bytes",
             )
 
-    stream_bytes = dict(streams)[show.stream_xref]
+    stream_bytes = stream_by_xref[show.stream_xref]
     origin_page = _origin_in_page_space(page, show, frame=page_frame)
     assert origin_page is not None  # page_frame was proven above
     return SourceSpanBinding(
@@ -1971,4 +2041,5 @@ def bind_source_text(
         origin_page=origin_page,
         mc_wrappers=replay.wrappers_for(show),
         mc_emc_underflows=replay.mc_emc_underflows,
+        gaps=gapped.get(id(show), ()),
     )

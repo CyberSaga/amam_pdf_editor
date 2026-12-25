@@ -46,6 +46,10 @@ _STRIPPABLE_OPERATORS = frozenset({
     b"g", b"G", b"rg", b"RG", b"k", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN",
 })
 _SKIPPED_TOKENS = frozenset({TokenKind.WHITESPACE, TokenKind.COMMENT})
+# Where a marked block may start, with the ``q`` it may sit in: used only behind an inline image whose end is unproved.
+_MARK_START = re.compile(
+    rb"(?:(?<![^\x00\t\n\x0c\r \]>)}])q[\x00\t\n\x0c\r ]*)?/Artifact(?=[\x00\t\n\x0c\r ]*<<)"
+)
 
 
 def needs_cjk_font(text: str) -> bool:
@@ -183,6 +187,9 @@ def strip_marked_watermarks(doc: fitz.Document, watermarks: Iterable[dict]) -> i
     state operators all stay as page content.  A stream that held nothing but
     marked ink leaves ``/Contents``; a merged stream keeps the rest of its
     content, the parts joined by newlines.
+    The lexer cannot read on behind an inline image whose end is not proved
+    (CCITT, LZW, a named colour space).  A block found there is taken out only
+    when MuPDF then draws the same page without that text.
     Returns the number of blocks removed.
     """
     ids_by_page: dict[int, set[str]] = {}
@@ -199,19 +206,29 @@ def strip_marked_watermarks(doc: fitz.Document, watermarks: Iterable[dict]) -> i
         page = doc[page_num - 1]
         wanted = ids_by_page[page_num]
         contents = page.get_contents()
-        keep: list[int] = []
-        for xref in contents:
+        streams = list(dict.fromkeys(contents))  # a page may name one stream twice: it is cut once, and stays named twice
+        dropped: set[int] = set()
+        found: dict[int, tuple[list[tuple[int, int]], list[tuple[int, int]]]] = {}
+        for xref in streams:
             data = doc.xref_stream(xref) or b""
-            ranges = _marked_block_ranges(data, wanted) if WATERMARK_MARK_KEY in data else []
+            if WATERMARK_MARK_KEY in data:
+                found[xref] = _marked_block_ranges(data, wanted)
+        behind_image = {xref: behind for xref, (_proved, behind) in found.items() if behind}
+        cut_behind = bool(behind_image) and _only_text_leaves(doc, page_num, behind_image)
+        for xref in streams:
+            data = doc.xref_stream(xref) or b""
+            proved, behind = found.get(xref, ([], []))
+            ranges = proved + behind if cut_behind else proved
             if not ranges:
-                keep.append(xref)
                 continue
             removed += len(ranges)
             rest = _cut_ranges(data, ranges)
             if rest.strip(_PDF_WHITESPACE):
                 doc.update_stream(xref, rest)
-                keep.append(xref)
-        if len(keep) != len(contents):
+            else:
+                dropped.add(xref)
+        if dropped:
+            keep = [xref for xref in contents if xref not in dropped]
             xref_set_key_exact(doc, page.xref, "Contents", "[" + " ".join(f"{x} 0 R" for x in keep) + "]")
     if removed:
         logger.debug("已移除 %s 段本程式寫入的浮水印（由儲存的參數重新繪製）", removed)
@@ -229,9 +246,52 @@ def _cut_ranges(data: bytes, ranges: list[tuple[int, int]]) -> bytes:
     return b"\n".join(part for part in parts if part)
 
 
-def _marked_block_ranges(data: bytes, wanted: set[str]) -> list[tuple[int, int]]:
-    """Byte ranges ``[start, end)`` of the marked watermark blocks of ``wanted``."""
+def _only_text_leaves(doc: fitz.Document, page_num: int, ranges: dict[int, list[tuple[int, int]]]) -> bool:
+    """True when the page without ``ranges`` (per stream) draws what it draws now, less some text.
+
+    The renderer is the judge of what follows an image whose end the bytes do not prove: a range inside the image's
+    data would change the picture.  The streams are put back either way."""
+
+    def drawn() -> tuple[list[tuple], list[bytes]]:
+        page = doc[page_num - 1]
+        return page.get_bboxlog(), [info["digest"] for info in page.get_image_info(hashes=True)]
+
+    log, images = drawn()
+    original = {xref: doc.xref_stream(xref) or b"" for xref in ranges}
+    try:
+        for xref, data in original.items():
+            doc.update_stream(xref, _cut_ranges(data, ranges[xref]))
+        new_log, new_images = drawn()
+    finally:
+        for xref, data in original.items():
+            doc.update_stream(xref, data)
+    left = iter(new_log)
+    expected = next(left, None)
+    for entry in log:
+        if entry == expected:
+            expected = next(left, None)
+        elif not entry[0].endswith("-text"):
+            return False
+    return expected is None and new_images == images
+
+
+def _marked_block_ranges(
+    data: bytes, wanted: set[str]
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Byte ranges ``[start, end)`` of the marked watermark blocks of ``wanted``: the ones the lexer proves, and the
+    candidates behind an inline image whose end it does not prove."""
     tokens = [t for t in lex_content_stream(data) if t.kind not in _SKIPPED_TOKENS]
+    behind: list[tuple[int, int]] = []
+    if tokens and tokens[-1].kind is TokenKind.MALFORMED and data.startswith((b"BI", b"ID"), tokens[-1].start):
+        starts = [m.start() for m in _MARK_START.finditer(data, tokens[-1].start)]
+        for start, stop in zip(starts, [*starts[1:], len(data)]):
+            part = data[start:stop]
+            part_tokens = [t for t in lex_content_stream(part) if t.kind not in _SKIPPED_TOKENS]
+            behind += [(start + a, start + b) for a, b in _block_ranges(part, part_tokens, wanted)]
+    return _block_ranges(data, tokens, wanted), behind
+
+
+def _block_ranges(data: bytes, tokens: list[StreamToken], wanted: set[str]) -> list[tuple[int, int]]:
     ranges: list[tuple[int, int]] = []
     operand_start = 0
     index = 0

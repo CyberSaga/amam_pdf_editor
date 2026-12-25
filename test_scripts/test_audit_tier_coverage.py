@@ -14,10 +14,10 @@ office-report fixture 2237/2237, both ``unsupported_text_state`` -- not
 the production verdict).
 
 These tests pin that the classifier now calls the SAME two production
-functions instead of re-deriving them: a struct-content ``/P <</MCID>>``
-wrapper refuses under its OWN code (``mc_wrapper_not_pure_layer``), and a
-default-visible pure ``/OC`` layer -- the one class Task 13 P1 actually
-admits -- classifies ``tier0_eligible``.
+functions instead of re-deriving them: a wrapper that carries replacement
+text refuses under its OWN code (``mc_wrapper_not_pure_layer``), while a
+default-visible pure ``/OC`` layer (Task 13 P1) and a plain struct-content
+``/P <</MCID>>`` wrapper (T16-4X S2) classify ``tier0_eligible``.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from test_scripts.type0_fixture_builder import (
 HELLO = "Hello"
 
 
-def _struct_content_wrapped_doc() -> fitz.Document:
+def _struct_content_wrapped_doc(extra_key: bytes = b"") -> fitz.Document:
     """One page: a plain literal ``Tj`` wrapped in a struct-content span.
 
     Pattern of ``test_text_commit_tier0.py::_tier0_doc`` (a raw stream,
@@ -53,7 +53,7 @@ def _struct_content_wrapped_doc() -> fitz.Document:
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)
     stream = (
-        b"/P <</MCID 0>> BDC "
+        b"/P <</MCID 0" + extra_key + b">> BDC "
         b"BT /F1 12 Tf 72 700 Td (" + HELLO.encode() + b") Tj ET "
         b"EMC"
     )
@@ -121,11 +121,17 @@ def test_rotated_tm_is_admitted_via_admission_verdict_not_folded() -> None:
     assert row["tier0_eligible"] == 1
 
 
-def test_struct_content_wrapper_reports_its_own_production_code() -> None:
-    """A ``/P <</MCID>>`` span must refuse ``mc_wrapper_not_pure_layer``
-    -- the code ``admit_show_wrappers`` actually emits for this class --
+@pytest.mark.parametrize(
+    ("extra_key", "eligible", "reasons"),
+    [(b"", 1, {}), (b"/ActualText (x)", 0, {"mc_wrapper_not_pure_layer": 1})],
+)
+def test_struct_content_wrapper_reports_the_production_verdict(
+    extra_key: bytes, eligible: int, reasons: dict[str, int]
+) -> None:
+    """A ``/P <</MCID>>`` span is eligible since T16-4X S2; one that carries
+    replacement text refuses under the code ``admit_show_wrappers`` emits,
     never the stale mirror's ``unsupported_text_state``."""
-    doc = _struct_content_wrapped_doc()
+    doc = _struct_content_wrapped_doc(extra_key)
     try:
         rows = audit_document(doc)
     finally:
@@ -134,8 +140,8 @@ def test_struct_content_wrapper_reports_its_own_production_code() -> None:
     assert len(rows) == 1
     row = rows[0]
     assert row["shows_total"] == 1
-    assert row["tier0_eligible"] == 0
-    assert row["reject_reason_counts"] == {"mc_wrapper_not_pure_layer": 1}
+    assert row["tier0_eligible"] == eligible
+    assert row["reject_reason_counts"] == reasons
 
 
 def test_default_visible_oc_layer_show_is_tier0_eligible() -> None:
@@ -160,23 +166,22 @@ def test_default_visible_oc_layer_show_is_tier0_eligible() -> None:
 
 def _two_mc_wrapped_shows_doc() -> fitz.Document:
     """Two shows, each in its OWN ``/P <</MCID n>> BDC ... EMC`` span:
-    (i) a MULTI-item array ``[(a) (b)] TJ``; (ii) a mode-2 literal
-    ``2 Tr (cd) Tj``. Neither show's own defect (multi-item array,
-    non-zero render mode) is about marked content, so the MC wrapper must
-    never outrank it in the reason ladder.
+    (i) an array with a kern BEFORE its text, ``[-30 (ab)] TJ``; (ii) a
+    mode-2 literal ``2 Tr (cd) Tj``. Neither show's own defect (leading
+    kern, non-zero render mode) is about marked content, so the MC wrapper
+    must never outrank it in the reason ladder.
 
-    The first show was the single-item ``[(ab)] TJ`` until T16-4X S1
-    admitted that shape at the operator gate -- it would now reach
-    ``admit_show_wrappers`` and report the WRAPPER code, which is the
-    opposite of what these two tests exist to prove. The array keeps the
-    same decoded bytes (``ab``) and the same position in the ladder; only
-    its item count changed.
+    The first show was ``[(ab)] TJ`` until T16-4X S1 and ``[(a) (b)] TJ``
+    until S4 admitted each shape at the operator gate -- an admitted array
+    reaches ``admit_show_wrappers``, which is the opposite of what these two
+    tests exist to prove. The decoded bytes (``ab``) and the position in the
+    ladder never changed.
     """
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)
     stream = (
         b"BT /F1 12 Tf 72 700 Td /P <</MCID 0>> BDC "
-        b"[(a) (b)] TJ"
+        b"[-30 (ab)] TJ"
         b" EMC ET "
         b"BT /F1 12 Tf 72 680 Td /P <</MCID 1>> BDC "
         b"2 Tr (cd) Tj"
@@ -205,10 +210,9 @@ def test_reason_ladder_matches_production_order_for_mc_wrapped_shows() -> None:
     ``mc_wrapper_not_pure_layer``.
 
     The expected code per show is PINNED (not just "audit == production"):
-    (i) ``[(a) (b)] TJ`` -> ``tj_multi_item_array`` (the array-TJ operator
-    gate fires before the wrapper is ever read; it was
-    ``not_single_literal_tj`` on a single-item array until T16-4X S1 gave
-    the multi-item shape its own code and admitted the single-item one)
+    (i) ``[-30 (ab)] TJ`` -> ``tj_leading_kern_unproven`` (the array-TJ
+    operator gate fires before the wrapper is ever read; T16-4X S1 and S4
+    admitted the array shapes this fixture used before)
     and (ii) ``2 Tr (cd) Tj`` -> ``stroke_bound_too_large`` (the
     render-mode rung's pen proof; it was ``unsupported_text_state`` until
     T16-4 Steps 7-8 admitted mode 2 with a PROVEN pen -- this fixture
@@ -219,7 +223,7 @@ def test_reason_ladder_matches_production_order_for_mc_wrapped_shows() -> None:
     """
     doc = _two_mc_wrapped_shows_doc()
     expected = {
-        "ab": RejectReason.TJ_MULTI_ITEM_ARRAY,
+        "ab": RejectReason.TJ_LEADING_KERN_UNPROVEN,
         "cd": RejectReason.STROKE_BOUND_TOO_LARGE,
     }
     try:
@@ -288,11 +292,11 @@ def _tj_shape_doc(items: bytes) -> fitz.Document:
 @pytest.mark.parametrize(
     ("items", "expected"),
     [
-        (b"(He) (llo)", RejectReason.TJ_MULTI_ITEM_ARRAY),
+        (b"(He) -20 (llo)", None),
         (b"-3000 (Hello)", RejectReason.TJ_LEADING_KERN_UNPROVEN),
         (b"(Hello)", None),
     ],
-    ids=["multi_item", "leading_kern", "single_item_admitted"],
+    ids=["multi_item_admitted", "leading_kern", "single_item_admitted"],
 )
 def test_audit_inherits_the_tj_operator_gate_without_an_audit_edit(
     items: bytes, expected: str | None
@@ -301,10 +305,10 @@ def test_audit_inherits_the_tj_operator_gate_without_an_audit_edit(
     ladder moves the instrument with it (glyph-coverage plan section 8.6:
     "an audit that mirrors a gate goes stale the day the gate moves").
 
-    The two codes T16-4X S1 introduces are reported by the audit with NO
-    change to ``scripts/audit_tier_coverage.py``, and the admitted shape
-    becomes Tier 0 headroom -- pinned per shape, not as a bare
-    audit-vs-production equality.
+    The leading-kern code of T16-4X S1 is reported by the audit with NO
+    change to ``scripts/audit_tier_coverage.py``, and the shapes S1 (one
+    item) and S4 (several) admit become Tier 0 headroom -- pinned per shape,
+    not as a bare audit-vs-production equality.
     """
     doc = _tj_shape_doc(items)
     try:
@@ -583,24 +587,23 @@ def test_mc_admission_is_skipped_after_an_earlier_structural_refusal(
     # pen proof inside the same rung (default pen too fat at 12 pt), which
     # still fires BEFORE the wrapper is read -- the property under test.
     assert row["reject_reason_counts"] == {
-        "tj_multi_item_array": 1,
+        "tj_leading_kern_unproven": 1,
         "stroke_bound_too_large": 1,
     }
 
 
 def test_tj_rejected_by_both_tiers_is_not_reported_as_tier1_headroom() -> None:
-    """Re-pinned (T16-4X S1): the shape was ``[(Hello)] TJ``, which the
-    operator gate now ADMITS (measured: a Tier 0 ``PreparedEdit``), so it
-    can no longer stand for "refused by both tiers". A multi-item array is
-    the same refusal one rung along -- ``tj_multi_item_array`` instead of
-    ``not_single_literal_tj`` -- and the property under test (a both-tier
-    refusal is never counted as Tier 1 headroom) is untouched."""
+    """Re-pinned (T16-4X S1, S4): plain arrays, with one string or several,
+    are admitted now, so they can no longer stand for "refused by both
+    tiers". A kern before the text still is -- ``tj_leading_kern_unproven``
+    -- and the property under test (a both-tier refusal is never counted as
+    Tier 1 headroom) is untouched."""
     with _rotated_tm_doc() as doc:
         page = doc[0]
         xref = page.get_contents()[0]
         doc.update_stream(
             xref,
-            doc.xref_stream(xref).replace(b"(Hello) Tj", b"[(He) (llo)] TJ"),
+            doc.xref_stream(xref).replace(b"(Hello) Tj", b"[-30 (Hello)] TJ"),
         )
         before = doc.xref_stream(xref)
         production = prepare_plan(
@@ -609,7 +612,7 @@ def test_tj_rejected_by_both_tiers_is_not_reported_as_tier1_headroom() -> None:
             registry=DocumentFontRegistry(doc), max_tier=1,
         )
         assert isinstance(production, PlanRejection)
-        assert production.reason == RejectReason.TJ_MULTI_ITEM_ARRAY
+        assert production.reason == RejectReason.TJ_LEADING_KERN_UNPROVEN
         row = audit_document(doc)[0]
         assert "tier1_candidate" not in row  # category deleted in S0, not zeroed
         assert row["tier0_ineligible"] == 1

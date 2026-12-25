@@ -1,0 +1,90 @@
+--- a/scripts/pytest_leak_guards.py
++++ b/scripts/pytest_leak_guards.py
+@@ -12,8 +12,8 @@
+   exception raised inside a slot that C++ invoked; teardown then reports it, unless the test already
+   failed in setup or call WITH that exception (reported once).  Zero-delay callbacks the leaker armed are
+   run inside its own teardown, so they cannot fire into the next test.
+-* ``view``   (``_leak_guard_view``)   -- a top-level ``PDFView``, hidden ones too, outlived the test.  Report-only
+-  (a :class:`LeakGuardWarning` / record-mode line) until an allowlist exists; see the guard's own comment.
++* ``view``   (``_leak_guard_view``)   -- a top-level ``PDFView``, hidden ones too, outlived the test.  Modules in
++  ``scripts/view_leak_ceilings.json`` only warn; ``scripts/view_leak_ratchet.py`` keeps their counts from growing.
+ 
+ Each guard sits behind an allowlist of test module FILE NAMES that may only shrink (``_KNOWN_GUI_LEAKERS``,
+ ``_KNOWN_THREAD_LEAKERS``, both empty since 2026-10-23 and pinned empty by ``test_leak_guards.py``): a listed
+@@ -319,12 +319,14 @@
+ # test_text_commit_finalize_policy.py 2 s -> 50 s per test along the file).  This guard counts every top-level
+ # PDFView, hidden ones too, and names the test that left one behind.
+ #
+-# Report-only for now (_VIEW_GUARD_FAILS): about 70 modules build a PDFView directly and most never destroy it, so
+-# failing needs a record-mode discovery run on Windows and an allowlist first (then: _KNOWN_VIEW_LEAKERS, which may
+-# only shrink, like the others).  The guard never closes or deletes a view itself: a close re-enters
++# The allowlist is the module list of the ceilings file, taken from a Windows record-mode run (lane U5, 2026-12-24); it
++# may only shrink, like the others.  The guard never closes or deletes a view itself: a close re-enters
+ # handle_app_close (a real prompt once the test's monkeypatch is undone) and deleting a view whose worker thread
+ # still runs aborts the process.  The fix in a test is qt_teardown.dispose_pdf_view / destroy_closed_view.
+-_VIEW_GUARD_FAILS = False
++_VIEW_GUARD_FAILS = True
++_KNOWN_VIEW_LEAKERS: frozenset[str] = frozenset(
++    json.loads((Path(__file__).resolve().parent / "view_leak_ceilings.json").read_text(encoding="utf-8"))
++)
+ 
+ 
+ def _top_level_pdf_views() -> list[Any]:
+@@ -380,7 +382,7 @@
+         f"{len(left)} top-level PDFView ({hidden} hidden) created by the test outlived it; close() only hides a "
+         "view: destroy it (qt_teardown.dispose_pdf_view / destroy_closed_view)"
+     )
+-    report_finding("view", request.node, detail, allowlist=frozenset(), fail=_VIEW_GUARD_FAILS)
++    report_finding("view", request.node, detail, allowlist=_KNOWN_VIEW_LEAKERS, fail=_VIEW_GUARD_FAILS)
+ 
+ 
+ # --------------------------------------------------------------------------- plugin hooks
+--- a/test_scripts/test_leak_guards.py
++++ b/test_scripts/test_leak_guards.py
+@@ -7,7 +7,8 @@
+ * ``thread`` -- a ``QThread`` started during the test is still running;
+ * ``modal``  -- a modal dialog call (``QMessageBox.*`` / ``QDialog.exec``) was not patched or marked
+   ``real_modal``;
+-* ``view``   -- a top-level ``PDFView``, hidden ones too, outlived the test (report-only: a warning).
++* ``view``   -- a top-level ``PDFView``, hidden ones too, outlived the test (modules in
++  ``scripts/view_leak_ceilings.json`` only warn).
+ 
+ Every test that creates Qt objects runs its inner test file through ``runpytest_subprocess``: an in-process
+ inner run would leak into THIS test's own guards and into the outer ``QApplication``.  The plugin is imported
+@@ -353,11 +354,25 @@
+ def test_view_guard_names_the_test_that_leaves_a_hidden_view(pytester, monkeypatch) -> None:
+     pytester.makepyfile(test_view_leak=_source(_VIEW_LEAKER))
+     result = _run_inner(pytester, monkeypatch)
+-    result.assert_outcomes(passed=2, warnings=1)  # report-only (_VIEW_GUARD_FAILS): a warning, never an error
++    result.assert_outcomes(passed=2, errors=1)  # an unlisted module: the leaker's teardown errors, its sibling is clean
+     out = result.stdout.str()
+     assert "leak guard [view]: 1 top-level PDFView (1 hidden)" in out
+     assert "test_view_leak.py::test_leaves_a_hidden_view" in out
+     assert "test_view_leak.py::test_second_is_clean" not in out
++
++
++def test_view_guard_allowlisted_module_only_warns(pytester, monkeypatch) -> None:
++    pytester.makeconftest(
++        """
++        import scripts.pytest_leak_guards as guards
++
++        guards._KNOWN_VIEW_LEAKERS = frozenset({"test_view_leak_allowed.py"})
++        """
++    )
++    pytester.makepyfile(test_view_leak_allowed=_source(_VIEW_LEAKER))
++    result = _run_inner(pytester, monkeypatch)
++    result.assert_outcomes(passed=2, warnings=1)
++    assert "leak guard [view]" in result.stdout.str()
+ 
+ 
+ def test_view_guard_is_silent_for_a_test_that_destroys_its_view(pytester, monkeypatch) -> None:
+@@ -384,7 +399,8 @@
+         """
+     )
+     pytester.makepyfile(test_gui_leak_allowed=_source(_GUI_LEAKER))
+     result = _run_inner(pytester, monkeypatch)
+-    result.assert_outcomes(passed=2)
++    result.assert_outcomes(passed=2, errors=1)  # The GUI allowance does not excuse a separate view leak.
++    assert "leak guard [view]" in result.stdout.str()
+     assert "LeakGuardWarning" in result.stdout.str()
+     assert "leak guard [gui]" in result.stdout.str()

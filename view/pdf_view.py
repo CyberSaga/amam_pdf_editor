@@ -103,6 +103,7 @@ from utils.qt_deferred import call_later
 from view.glyph_icons import curved_arrow_icon, set_glyph_theme
 from view.icons import load_icon
 from view.message_boxes import plain_text, show_error
+from view.line_spacing_row import LineSpacingRow
 from view.text_edit_reasons import rejection_reason_text
 from view.text_inline_action_bar import TextInlineActionBar, compute_inline_action_bar_pos
 from view.text_live_strip import commit_ime_composition
@@ -633,6 +634,7 @@ class PDFView(QMainWindow):
     sig_add_strikeout = Signal(int, object, object)
     sig_add_rect = Signal(int, object, object, object, float)
     sig_edit_text = Signal(object)  # EditTextRequest
+    sig_set_line_spacing = Signal(int, str, float, bool, object)  # page, run id, multiple, connected, session
     sig_text_edit_plan_preview = Signal(object)  # plan-preview payload dict
     sig_move_text_across_pages = Signal(object)  # MoveTextRequest
     # page_num, visual_rect, text, font, size, color, document session id
@@ -647,6 +649,7 @@ class PDFView(QMainWindow):
     # and the token DRAWN in the current scene when the click was made (0 = none; B7 drafts 5, D32)
     sig_vector_select = Signal(int, float, float, float, str, int)
     sig_vector_delete = Signal(int)  # the token of the selection that was displayed when the intent was made
+    sig_vector_move = Signal(int, float, float)  # the dragged selection's token, the delta in page points (visual)
     sig_vector_clear = Signal(int)  # the displayed token the Clear was made on; 0 = unconditional (mode switch)
     sig_jump_to_result = Signal(int, object)
     sig_search = Signal(str)
@@ -2403,6 +2406,9 @@ class PDFView(QMainWindow):
         self.text_target_mode_combo.currentIndexChanged.connect(self._on_text_target_mode_changed)
         text_layout.addWidget(QLabel("文字選取粒度"))
         text_layout.addWidget(self.text_target_mode_combo)
+        self.line_spacing_row = LineSpacingRow(self.text_card)
+        self.line_spacing_row.apply_requested.connect(self._on_line_spacing_requested)
+        text_layout.addWidget(self.line_spacing_row)
         # R4-2: Apply / Cancel, the refusal reason and the rebuild consent live
         # in the inline bar beside the editor (_build_text_action_bar), not here.
         text_layout.addStretch()
@@ -2507,9 +2513,11 @@ class PDFView(QMainWindow):
         self.text_cancel_btn = bar.cancel_btn
         self.text_plan_status_label = bar.status_label
         self.text_rebuild_btn = bar.rebuild_btn
+        self.text_shift_btn = bar.shift_btn
         bar.apply_btn.clicked.connect(self._on_text_apply_clicked)
         bar.cancel_btn.clicked.connect(self._on_text_cancel_clicked)
         bar.rebuild_btn.clicked.connect(self._on_text_rebuild_clicked)
+        bar.shift_btn.clicked.connect(self._on_text_shift_clicked)
         bar.move_grip.drag_started.connect(self._on_move_grip_started)
         bar.move_grip.drag_moved.connect(self._on_move_grip_moved)
         bar.move_grip.drag_finished.connect(self._on_move_grip_finished)
@@ -2536,7 +2544,7 @@ class PDFView(QMainWindow):
         last = getattr(self, "text_target_mode_combo", None)
         if bar is None or last is None:
             return
-        buttons = (bar.rebuild_btn, bar.apply_btn, bar.cancel_btn)
+        buttons = (bar.rebuild_btn, bar.shift_btn, bar.apply_btn, bar.cancel_btn)
         chain = (last, *buttons)
         if all(a.nextInFocusChain() is b for a, b in zip(chain, chain[1:])):
             return
@@ -2704,11 +2712,56 @@ class PDFView(QMainWindow):
                 # Hand focus back to the editor so typing simply continues.
                 self.text_editor.widget().setFocus(Qt.OtherFocusReason)
 
+    def _sync_line_spacing_row(self) -> None:
+        """行距 belongs to the paragraph in the live editor; asked once per editor."""
+        row = getattr(self, "line_spacing_row", None)
+        if row is None:
+            return
+        proxy = getattr(self, "text_editor", None)
+        editor = proxy.widget() if proxy else None
+        if editor is not getattr(self, "_line_spacing_editor", None):
+            self._line_spacing_editor = editor
+            ask = getattr(getattr(self, "controller", None), "line_spacing_at", None)
+            run_id = getattr(self, "editing_target_span_id", None)
+            spacing = None
+            if (
+                editor is not None
+                and callable(ask)
+                and run_id
+                and getattr(self, "editing_target_mode", None) == "paragraph"
+                and getattr(self, "editing_intent", "edit_existing") == "edit_existing"
+            ):
+                spacing = ask(self._editing_page_idx + 1, run_id)
+            row.show_spacing(spacing)
+        if editor is not None and not row.isHidden():
+            row.set_may_apply(not self._ensure_text_edit_manager().has_changes())
+
+    def _on_line_spacing_requested(self, multiple: float, connected: bool) -> None:
+        manager = self._ensure_text_edit_manager()
+        if not (self.text_editor and self.text_editor.widget()) or manager.has_changes():
+            return
+        request = (
+            self._editing_page_idx + 1, self.editing_target_span_id, multiple, connected,
+            getattr(self, "editing_session_id", None),
+        )
+        manager.finalize_text_edit(TextEditFinalizeReason.APPLY)  # nothing typed: it only closes
+        if not self.text_editor:
+            self.sig_set_line_spacing.emit(*request)
+
+    def _on_text_shift_clicked(self) -> None:
+        """"推開下方段落": apply the edit and move the paragraphs below it."""
+        if self.text_editor and self.text_editor.widget():
+            self._ensure_text_edit_manager().request_shift()
+            self._sync_text_apply_enabled()
+            if self.text_editor and self.text_editor.widget():
+                self.text_editor.widget().setFocus(Qt.OtherFocusReason)
+
     def _sync_text_apply_enabled(self) -> None:
         """Gate the inline Apply on a current-generation plan token, and show
         the current refusal (UI step 10)."""
         try:
             self._sync_text_refusal_state()
+            self._sync_line_spacing_row()
             button = getattr(self, "text_apply_btn", None)
             if button is None or not hasattr(button, "setEnabled"):
                 return
@@ -2738,6 +2791,11 @@ class PDFView(QMainWindow):
         offered = manager is not None and manager.rebuild_offered()
         button.setHidden(not offered)
         button.setEnabled(bool(offered))
+        shift = getattr(self, "text_shift_btn", None)
+        if shift is not None:
+            room = manager is not None and manager.shift_offered()
+            shift.setHidden(not room)
+            shift.setEnabled(bool(room))
         if editor is not None and hasattr(editor, "setToolTip"):
             editor.setToolTip(text)
 
@@ -3199,6 +3257,9 @@ class PDFView(QMainWindow):
         self.graphics_view.viewport().setFocus(Qt.ShortcutFocusReason)
 
     def _handle_escape(self) -> bool:
+        vector_selection = getattr(self, "_vector_sel_mgr", None)
+        if vector_selection is not None and vector_selection.cancel_drag():
+            return True
         if self._fullscreen_active:
             self.sig_toggle_fullscreen.emit()
             return True
@@ -4114,6 +4175,7 @@ class PDFView(QMainWindow):
         """更新連續場景中某一頁的 pixmap。"""
         if page_idx < 0 or page_idx >= len(self.page_items) or pix.isNull():
             return
+        self._drop_page_region(page_idx)
         self.page_items[page_idx].setPixmap(pix)
         self.page_items[page_idx].setTransform(QTransform())
         self._maybe_refresh_editor_mask_for_page(page_idx)
@@ -4122,10 +4184,47 @@ class PDFView(QMainWindow):
         """更新連續場景中某一頁的 pixmap，必要時以 item transform 放大低解析度預覽。"""
         if page_idx < 0 or page_idx >= len(self.page_items) or pix.isNull():
             return
+        self._drop_page_region(page_idx)
         self.page_items[page_idx].setPixmap(pix)
         scale_factor = max(0.1, float(target_scale)) / max(0.1, float(rendered_scale))
         self.page_items[page_idx].setTransform(QTransform.fromScale(scale_factor, scale_factor))
         self._maybe_refresh_editor_mask_for_page(page_idx)
+
+    def visible_page_box(self, page_idx: int) -> tuple[float, float, float, float] | None:
+        """The part of a page of the continuous scene that is on screen: x0, y0, x1, y1 from the page's corner."""
+        if not self.continuous_pages or not 0 <= page_idx < len(self.page_items):
+            return None
+        shown = self.graphics_view.mapToScene(self.graphics_view.viewport().rect()).boundingRect()
+        x, y = self._page_scene_x(page_idx), self._page_scene_y(page_idx)
+        return (shown.left() - x, shown.top() - y, shown.right() - x, shown.bottom() - y)
+
+    def show_page_region(self, page_idx: int, pix: QPixmap, left: float, top: float,
+                         page_size: tuple[float, float]) -> None:
+        """Lay sharp pixels over one part of a page until the full page arrives.
+
+        ``left``/``top`` count from the page's corner, ``page_size`` is the size the full page will have, in scene
+        units.  The item sits directly above its page item and below everything else of the scene; it goes with the
+        page's next pixmap or with the scene."""
+        if not self.continuous_pages or not 0 <= page_idx < len(self.page_items) or pix.isNull():
+            return
+        self._drop_page_region(page_idx)
+        page_item = self.page_items[page_idx]
+        # The preview's size is rounded before it is scaled up: beside the sharp part it could reach past the page.
+        preview = page_item.pixmap().deviceIndependentSize()
+        page_item.setTransform(QTransform.fromScale(page_size[0] / preview.width(), page_size[1] / preview.height()))
+        item = self.scene.addPixmap(pix)
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setPos(page_item.pos() + QPointF(left, top))
+        item.stackBefore(self.page_items[0])  # below every item of the scene, pages too ...
+        page_item.stackBefore(item)  # ... but above its own page (pages do not overlap)
+        # Entries of a rebuilt scene name deleted items: forget them here.
+        self._page_regions = {page: old for page, old in getattr(self, "_page_regions", {}).items()
+                              if shiboken6.isValid(old)} | {page_idx: item}
+
+    def _drop_page_region(self, page_idx: int) -> None:
+        item = getattr(self, "_page_regions", {}).pop(page_idx, None)
+        if item is not None and shiboken6.isValid(item) and item.scene() is self.scene:
+            self.scene.removeItem(item)
 
     def initialize_continuous_placeholders(
         self,
@@ -4817,6 +4916,8 @@ class PDFView(QMainWindow):
             event.accept()
             return
         scene_pos = self._event_scene_pos(event)
+        if self.current_mode == "vector" and self._ensure_vector_selection_manager().handle_move(event, scene_pos):
+            return
         if (
             getattr(self, "_note_marker_drag_state", None) is not None
             and event.buttons() & Qt.LeftButton
@@ -5829,9 +5930,12 @@ class PDFView(QMainWindow):
             self._vector_sel_mgr = mgr
         return mgr
 
-    def show_vector_selection(self, page_num: int, token: int, bbox, count: int, supports_delete: bool) -> None:
-        """The controller's answer to a vector click: what is selected now (visual page coordinates)."""
-        self._ensure_vector_selection_manager().set_selection(page_num, token, bbox, count, supports_delete)
+    def show_vector_selection(
+        self, page_num: int, token: int, bbox, count: int, supports_delete: bool, movable=None,
+    ) -> None:
+        """The controller's answer to a vector click: what is selected now (visual page coordinates).  ``movable``
+        (a ``VectorGeometry``) is the part a drag moves; ``None`` = the selection cannot be dragged."""
+        self._ensure_vector_selection_manager().set_selection(page_num, token, bbox, count, supports_delete, movable)
 
     def clear_vector_selection(self) -> None:
         self._ensure_vector_selection_manager().clear()
@@ -6528,6 +6632,8 @@ class PDFView(QMainWindow):
         image,
         plan_token: str | None,
         reject_reason: str | None,
+        fit_box: bool = False,
+        shift_token: str | None = None,
     ) -> None:
         """Route a plan-backed preview raster to the live inline editor.
 
@@ -6541,7 +6647,9 @@ class PDFView(QMainWindow):
         if getattr(editor, "plan_preview_session_key", None) != session_key:
             return
         if image is not None and hasattr(editor, "apply_plan_preview"):
-            editor.apply_plan_preview(generation, image, plan_token)
+            accepted = editor.apply_plan_preview(generation, image, plan_token)
+            if accepted and fit_box:
+                self._ensure_text_edit_manager().fit_editor_to_raster(image.height())
         elif reject_reason is not None:
             logger.debug("plan preview unavailable: %s", reject_reason)
             # UI step 10: the refusal is shown (and may offer the rebuild)
@@ -6549,6 +6657,9 @@ class PDFView(QMainWindow):
             set_state = getattr(editor, "set_plan_preview_state", None)
             if callable(set_state):
                 set_state(generation, reject_reason)
+                offer = getattr(editor, "offer_shift", None)
+                if shift_token is not None and callable(offer):
+                    offer(generation, shift_token)
         self._sync_text_apply_enabled()
 
     def _finalize_text_edit(

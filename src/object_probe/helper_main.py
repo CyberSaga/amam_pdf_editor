@@ -95,8 +95,11 @@ def _answer_text(payloads: list[bytes]) -> dict:
 
     if len(payloads) != 2:
         raise ValueError("text takes exactly two payloads")
+    request, by_line = payloads[1], False
+    if request.endswith(b" p"):  # model.text_index_jobs.PARAGRAPH_GROUPING_MARK
+        request, by_line = request[:-2], True
     try:
-        page_index = int(payloads[1].decode("ascii"))
+        page_index = int(request.decode("ascii"))
     except ValueError:
         # Fixed text: the library message would echo the payload into the log.
         raise ValueError("malformed page index") from None
@@ -105,7 +108,7 @@ def _answer_text(payloads: list[bytes]) -> dict:
     # Same TOOLS state as the app (PDFModel.__init__), or the entry differs from an in-process build.
     fitz_setup.apply_production_tools()
     with fitz.open(stream=payloads[0], filetype="pdf") as doc:
-        entry = extract_page_entry(page_index, doc[0])
+        entry = extract_page_entry(page_index, doc[0], paragraph_grouping=by_line)
     return {"v": PROTOCOL_VERSION, "status": "complete", "entry": page_entry_to_json(entry)}
 
 

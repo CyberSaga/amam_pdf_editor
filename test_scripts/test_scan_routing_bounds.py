@@ -90,14 +90,25 @@ BOMB_SIZE = 8 * 1024 * 1024 + 36  # the reviewer's 8,200 stored bytes -> 8,388,6
 
 
 def _spy_decodes(monkeypatch) -> list[int]:
+    """The xref of every decode handed out, once each: by ``xref_stream``, or by ``_bounded_stream`` from its own
+    inflate (a complete plain Flate stream never reaches MuPDF)."""
     calls: list[int] = []
     original = fitz.Document.xref_stream
+    bounded = pdf_content_ops._bounded_stream
 
     def spy(self, xref):
         calls.append(int(xref))
         return original(self, xref)
 
+    def bounded_spy(doc, xref, room):
+        before = len(calls)
+        data = bounded(doc, xref, room)
+        if data is not None and len(calls) == before:
+            calls.append(int(xref))
+        return data
+
     monkeypatch.setattr(fitz.Document, "xref_stream", spy)
+    monkeypatch.setattr(pdf_content_ops, "_bounded_stream", bounded_spy)
     return calls
 
 

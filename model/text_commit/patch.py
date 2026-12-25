@@ -39,6 +39,7 @@ from model.text_commit.pdf_lexer import (
     splice_stream,
 )
 from model.text_commit.replay import ShowOp
+from model.text_commit.tj_run import TjRunPlan
 from model.text_commit.verify import prove_source_resource_reuse
 
 logger = logging.getLogger(__name__)
@@ -394,6 +395,45 @@ def build_kern_compensated_transplant(
     return build_transplant_replacement(stream_bytes, show, new_op)
 
 
+def build_tj_run_replacement(
+    stream_bytes: bytes,
+    show: ShowOp,
+    run: TjRunPlan,
+    *,
+    kern: float,
+    string_kind: str,
+) -> StreamReplacement:
+    """``STRING <kept items, verbatim> NUMBER`` in place of the rewritten items
+    (several strings with their old separators when the length is kept).
+
+    The range runs from the first rewritten item to the end of the array's
+    LAST string, because ``kern`` belongs after it (:mod:`.tj_run`).  Brackets,
+    leading items and the kerns after the last string are outside the range.
+    ``kern`` stays a number of its own next to a bordering kern: merging the
+    two drifts by one float32 ulp when ``Tz != 100`` (plan task16-4 X5,
+    condition a).
+    """
+    _require_spliceable_show(show)
+    start, end = run.item_start, run.last_end
+    if not (show.string_start < start < run.item_end <= end < show.string_end):
+        raise ValueError("a TJ item range must lie inside the array's brackets")
+    if not math.isfinite(kern):
+        raise ValueError("cannot serialize a non-finite kern adjustment")
+    encode = encode_hex_string if string_kind == "hex" else encode_literal_string
+    payload = encode(run.pieces[0])
+    for (gap_start, gap_end), piece in zip(run.gaps, run.pieces[1:], strict=True):
+        payload += stream_bytes[gap_start:gap_end] + encode(piece)
+    kept = stream_bytes[run.item_end : end]
+    return StreamReplacement(
+        stream_xref=show.stream_xref,
+        start=start,
+        end=end,
+        expected_bytes=stream_bytes[start:end],
+        replacement_bytes=payload + kept + f" {kern:.6f}".encode("ascii"),
+        expected_stream_digest=hashlib.sha256(stream_bytes).hexdigest(),
+    )
+
+
 def build_tier1_font_outcome(
     doc: fitz.Document,
     page: fitz.Page,
@@ -453,6 +493,7 @@ __all__ = [
     "build_kern_compensated_transplant",
     "build_reversal_patchset",
     "build_tier1_font_outcome",
+    "build_tj_run_replacement",
     "build_transplant_replacement",
     "kern_for_displacement",
 ]

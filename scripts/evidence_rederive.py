@@ -2318,6 +2318,7 @@ def _growth_checks(ctx: OracleContext) -> tuple[int, str | None]:
         prepared=ctx.prepared,
         x_pre=ctx.x_pre,
         k_inner=ctx.k_inner,
+        after_doc=ctx.after_doc,
     )
     return glyphs, _ascii(detail)
 

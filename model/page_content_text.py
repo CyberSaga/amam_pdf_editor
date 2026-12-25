@@ -18,7 +18,7 @@ boxes; the drag reader (``get_text_selection_snapshot_from_run``) reads the
 index alone and returns nothing on such a page.  Extractions that deliberately
 describe what is VISIBLE read the whole page: ``text_commit.verify`` through
 :func:`visible_text`, and the search tool through :func:`visible_search` for
-its hits and ``page.get_text("text", clip=)`` for each hit's context snippet.
+its hits and :func:`visible_clip_texts` for each hit's context snippet.
 
 Upside-down glyph boxes (GATE16-1): text that reads upright on a ``/Rotate 180``
 page is drawn upside down in unrotated space, so its stext line direction is
@@ -41,12 +41,17 @@ multi-page document).
 """
 from __future__ import annotations
 
+import logging
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import fitz
+
+from model.unrotated_page import unrotated
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_FLAGS: dict[str, int] = {
     "text": fitz.TEXTFLAGS_TEXT,
@@ -70,11 +75,10 @@ def content_textpage(
     widgets.  A display list is NOT used: replaying one regroups text objects
     and changes line/space segmentation on real documents (probe: three pages
     of ``hvac-dwg.pdf`` extract differently), so index geometry would drift.
+    A rotated page is read without touching its ``/Rotate``
+    (:mod:`model.unrotated_page`).
     """
-    old_rotation = page.rotation
-    if old_rotation != 0:
-        page.set_rotation(0)
-    try:
+    with unrotated(page):
         fz_page = page.this
         if isinstance(fz_page, fitz.mupdf.PdfPage):
             fz_page = fz_page.super()
@@ -87,9 +91,6 @@ def content_textpage(
             )
         finally:
             fitz.mupdf.fz_close_device(device)
-    finally:
-        if old_rotation != 0:
-            page.set_rotation(old_rotation)
     textpage = fitz.TextPage(raw_page)
     textpage.parent = weakref.proxy(page)
     return textpage
@@ -132,8 +133,17 @@ def visible_text(page: fitz.Page, option: str) -> Any:
     option = option.lower()
     if option not in _DEFAULT_FLAGS:
         raise ValueError(f"unsupported visible text option: {option!r}")
-    textpage = page.get_textpage(flags=_DEFAULT_FLAGS[option])
+    with unrotated(page):
+        textpage = page.get_textpage(flags=_DEFAULT_FLAGS[option])
     return upright_glyph_boxes(option, page.get_text(option, textpage=textpage), textpage)
+
+
+def visible_clip_text(
+    page: fitz.Page, clip: fitz.Rect | tuple[float, float, float, float], *, sort: bool = False
+) -> str:
+    """``page.get_text("text", clip=clip, sort=sort)`` that never writes a rotated page."""
+    with unrotated(page):
+        return page.get_text("text", clip=clip, sort=sort)
 
 
 _SEARCH_FLAGS = (
@@ -146,7 +156,8 @@ _SEARCH_FLAGS = (
 
 def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
     """``page.search_for(needle)`` with hit rects on the ink of upside-down text."""
-    textpage = page.get_textpage(flags=_SEARCH_FLAGS)
+    with unrotated(page):
+        textpage = page.get_textpage(flags=_SEARCH_FLAGS)
     hits = [fitz.Rect(hit) for hit in page.search_for(needle, textpage=textpage)]
     if not hits:
         return hits
@@ -154,6 +165,63 @@ def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
     if not flipped.rects:
         return hits
     return [_upright_search_rect(hit, flipped) for hit in hits]
+
+
+def _recorded_text(page: fitz.Page) -> fitz.mupdf.FzDisplayList:
+    """One interpretation of ``page`` (annotations included, unrotated) that replays every text object.
+
+    The recording is wrapped in a tile that repeats nothing: outside a tile MuPDF skips recorded
+    objects without an area, and a space drawn on its own is one, which joins the words around it
+    (every page of ``office-report-23p.pdf`` loses spaces that way).
+    """
+    mupdf = fitz.mupdf
+    with unrotated(page):
+        fz_page = page.this
+        if isinstance(fz_page, mupdf.PdfPage):
+            fz_page = fz_page.super()
+        recording = mupdf.FzDisplayList(mupdf.fz_bound_page(fz_page))
+        device = mupdf.fz_new_list_device(recording)
+        everywhere = mupdf.FzRect(mupdf.FzRect.Fixed_INFINITE)
+        try:
+            mupdf.fz_begin_tile(device, everywhere, everywhere, 1, 1, mupdf.FzMatrix())
+            mupdf.fz_run_page(fz_page, device, mupdf.FzMatrix(), mupdf.FzCookie())
+            mupdf.fz_end_tile(device)
+        finally:
+            mupdf.fz_close_device(device)
+    return recording
+
+
+def _replayed_textpage(page: fitz.Page, recording: fitz.mupdf.FzDisplayList, clip: fitz.Rect) -> fitz.TextPage:
+    """``page.get_textpage(clip=clip, flags=TEXTFLAGS_TEXT)`` read from ``recording``."""
+    mupdf = fitz.mupdf
+    raw_page = mupdf.FzStextPage(fitz.JM_rect_from_py(clip))
+    device = mupdf.fz_new_stext_device(raw_page, mupdf.FzStextOptions(fitz.TEXTFLAGS_TEXT))
+    try:
+        # No scissor: the text device applies the clip itself, as it does for a page run.
+        mupdf.fz_run_display_list(
+            recording, device, mupdf.FzMatrix(), mupdf.FzRect(mupdf.FzRect.Fixed_INFINITE), mupdf.FzCookie()
+        )
+    finally:
+        mupdf.fz_close_device(device)
+    textpage = fitz.TextPage(raw_page)
+    textpage.parent = weakref.proxy(page)
+    return textpage
+
+
+def visible_clip_texts(page: fitz.Page, clips: Sequence[fitz.Rect]) -> list[str]:
+    """``page.get_text("text", clip=clip, sort=True)`` for every clip, interpreting the page once.
+
+    ``get_text(clip=)`` runs the whole page each time (U3: 4.6 s for the 6486 hits of one search, 1.2 s this way).
+    A page that cannot be recorded is read clip by clip instead.
+    """
+    if len(clips) > 1:
+        try:
+            recording = _recorded_text(page)
+            return [page.get_text("text", textpage=_replayed_textpage(page, recording, clip), sort=True)
+                    for clip in clips]
+        except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase):
+            logger.debug("page cannot be recorded; reading each clip on its own", exc_info=True)
+    return [visible_clip_text(page, clip, sort=True) for clip in clips]
 
 
 # --- upside-down glyph boxes (GATE16-1) ---------------------------------------

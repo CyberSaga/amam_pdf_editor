@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import fitz
 import pytest
@@ -150,6 +150,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
         _refresh_after_command=refreshed,
         _update_undo_redo_tooltips=lambda: None,
     )
+    controller._record_vector_plan = MethodType(PDFController._record_vector_plan, controller)  # the real recorder
 
     PDFController._on_vector_delete(controller, selected.token)
     assert trace == ["vector refresh", "prove"]
@@ -179,8 +180,9 @@ def test_notification_failure_cannot_reapply_an_acknowledged_head(scan):
     scan.drain_pending_ocr()
     scan.drain_pending_ocr()
     assert scan.pending_ocr_count == 0
-    assert scan.doc[1].get_text().split() == ["first", "second"]
-    assert receipts == [["first"], ["first", "second"]]
+    # each result was written once, in order; the page holds the one accepted last (A4: one managed layer per page)
+    assert receipts == [["first"], ["second"]]
+    assert scan.doc[1].get_text().split() == ["second"]
 
 
 @pytest.mark.parametrize("shared_contents", [False, True], ids=["private-contents", "shared-contents"])

@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import fitz
 
-from model import doc_bytes
+from model import doc_bytes, ocr_history
 from model.doc_bytes import is_out_of_memory
 from model.object_op_refusal import ObjectOpRefusal
 from model.vector_paths import commit as commit_module
@@ -423,6 +423,14 @@ def _attempt(
             logger.warning("vector %s refused before publication: %s", direction, bad[:20])
             raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_MISMATCH, "; ".join(bad[:20]))
         model._reserve_xref_numbers(candidate, model.reserved_xref_length)  # still private (the doc setter's padding)
+        try:  # A4: verified as stored; only now does the page get the OCR text accepted last (history never rewinds it)
+            state, stored_epoch = getattr(boundary, "page_state", None), getattr(boundary, "xref_epoch", None)
+            ocr_history.compose(model, candidate, state, stored_epoch, rollback=False)
+        except Exception as exc:  # noqa: BLE001 - still private: a refusal, nothing changed
+            if is_out_of_memory(exc):
+                raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_MEMORY, "OCR text") from exc
+            logger.exception("vector %s refused: the page's OCR text could not be written", direction)
+            raise HistoryStepRefused(ObjectOpRefusal.VECTOR_HISTORY_UNREADABLE, f"OCR text: {exc}") from exc
         try:
             history = manager.prepare_step(direction, spill=_spill_writer(model, baseline.session_id, spilled))
         except HistoryOwnerMismatch:

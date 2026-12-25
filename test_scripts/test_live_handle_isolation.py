@@ -353,6 +353,17 @@ def _pruned_copy(model: PDFModel, tmp_path: Path) -> None:
     assert dest.stat().st_size > 0
 
 
+def _line_spacing(model: PDFModel, tmp_path: Path) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    model.text_commit_settings = replace(model.text_commit_settings, paragraph_grouping=True)
+    model.block_manager.rebuild_page(0, model.doc)
+    runs = model.block_manager.get_runs(0)
+    assert runs
+    for run in runs:
+        model.paragraph_line_spacing(1, run.span_id)
+
+
 # Reader entry points, keyed by their PDFModel name: the inventory (write_gate.NOT_A_WRITE_ENTRY
 # and every PDFModel.capture_* method) is READERS | EXEMPT_READERS exactly
 # (test_reader_matrix_covers_the_reader_inventory).
@@ -367,6 +378,7 @@ READERS = {
     "capture_print_snapshot_bytes": _print_snapshot_bytes,
     "capture_page_state": _page_state,
     "get_object_info_at_point": _hit_test,
+    "paragraph_line_spacing": _line_spacing,
     "refresh_structural_indexes": _refresh_indexes,
     "write_pruned_live_copy": _pruned_copy,
 }
@@ -831,7 +843,7 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
         "PDFModel._save_doc_packed",
         "packed.save(str(target), garbage=0, encryption=fitz.PDF_ENCRYPT_KEEP, use_objstms=1)",
     ): "packed is the reopened private copy of _save_doc's first write, closed here",
-    ("model/pdf_model.py", "PDFModel._repair_doc_xref_in_memory", "doc.tobytes(garbage=1)"): (
+    ("model/pdf_model.py", "PDFModel._repair_doc_xref_in_memory", "doc.tobytes(garbage=1, pretty=1)"): (
         "open-time repair of an unencrypted handle that is not yet a session's live handle; the repaired copy replaces it"
     ),
     # Forwarding and writers (a new /ID is part of the write):
@@ -855,7 +867,7 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
     ): "a writer: the serialized bytes replace the live handle (in-memory GC / repair)",
     ("model/pdf_model.py", "PDFModel._capture_doc_snapshot", "self.serialize_document_bytes(self.doc)"): (
         "the SnapshotCommand before/after capture around a write (no reader calls it since 1b); "
-        "its /ID rewrite of the live handle is a residual, TODOS B7 drafts 1b review r1"
+        "no_new_id defaults to 1 there, so the live /ID stays (test_readonly_entries.py)"
     ),
     # model/vector_paths (B7 drafts 6b): numpy array bytes, not document serializations.
     ("model/vector_paths/edit.py", "selection_digest", "np.ascontiguousarray(mask, dtype=bool).tobytes()"): (

@@ -13,18 +13,12 @@ what the NEXT gate is, per fixture target, measured rather than predicted
 
 **The headline finding, stated once here so it is not re-derived.**  The
 tandem plan's Step 12 predicted ``seq 7/11/15`` → ACCEPTED and
-``seq 49/50/51`` → ``duplicate_source_painter``.  Neither is reachable: all
-ten targets sit inside a struct-content marked-content wrapper, so the
-production verdict for every single-item show is ``mc_wrapper_not_pure_
-layer`` — the S2 gate.  That is exactly what §1.3 item 1 of the expansion
-plan predicted for the Office corpus ("lifting the TJ gate alone moves the
-refusal from ``not_single_literal_tj`` to ``mc_wrapper_not_pure_layer`` and
-changes nothing for the user; S1 and S2 must land together or be measured
-together"), now demonstrated on the CAD fixture too — which §1.2 had
-described as ``/OC``-wrapped, a whole-fixture statistic that does not hold
-for these particular shows.  The pins below are therefore the MEASURED
-outcomes; each names the outcome the plan expected and the gate that stands
-in front of it.
+``seq 49/50/51`` → ``duplicate_source_painter``.  All ten targets sit inside
+a struct-content marked-content wrapper, so between S1 and S2 every
+single-item show stopped at that gate instead (``mc_wrapper_not_pure_
+layer``), as §1.3 item 1 of the expansion plan had said for Office files.
+S2 (2026-12-24) admits the wrapper, and both predictions now hold.  The pins
+below are the MEASURED outcomes.
 
 Privacy contract (CLAUDE.md, §10), narrowed to what the code below actually
 does (T16-4X S1 review L4 — the earlier wording said "never by name" while
@@ -52,6 +46,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
+from model.text_commit.glyph_boxes import tj_item_spans  # noqa: E402
 from model.text_commit.inspect import (  # noqa: E402
     _origin_in_page_space,
     read_page_streams,
@@ -86,11 +81,10 @@ _BOLD_TARGETS: tuple[tuple[int, int], ...] = (
     (1, 51),
 )
 
-# Single-item shows: the population S1 was built to admit.  Refused one gate
-# later, at marked content, until S2 lands.
+# Single-item shows: the population S1 was built to admit (S2 opened the
+# marked-content gate behind it).
 _SINGLE_ITEM_TARGETS = ((0, 7), (0, 11), (0, 15), (1, 49), (1, 50), (1, 51))
-# Two-item kerned arrays: S1 refuses these under their own new code, which
-# S4 will replace.
+# Two-item kerned arrays: refused under a code of their own until S4.
 _MULTI_ITEM_TARGETS = ((0, 9), (0, 13))
 # The one simple-font mode-2 show (tandem "open question 2").
 _SIMPLE_FONT_TARGET = (0, 2)
@@ -142,6 +136,10 @@ class _Verdict:
         self.reason = result.reason if isinstance(result, PlanRejection) else None
         self.detail = result.detail if isinstance(result, PlanRejection) else None
         self.identity_advance = True
+        # Multi-item arrays only (S4): the plan for an edit inside the FIRST
+        # string, and the byte range of that string.
+        self.within: object | None = None
+        self.first_item: tuple[int, int] | None = None
         # E4's verdict, from the duplicate gate called directly (see
         # :func:`test_the_duplicate_gate_still_cannot_prove_the_page_one_placements`).
         self.dup_detail: str | None = None
@@ -199,19 +197,26 @@ def verdicts() -> dict[tuple[int, int], _Verdict]:
                 for other in replay.shows
                 if other.seq != seq and other.decoded_bytes == show.decoded_bytes
             )
-            result = prepare_plan(
-                doc,
-                page,
-                target_text=text,
-                replacement_text=replacement,
-                expected_origin=_origin_in_page_space(
-                    page, show, frame=frames[page_number]
-                ),
-                target_bbox=None,
-                registry=registry,
-                max_tier=0,
-            )
-            verdict = _Verdict(show, twins, result)
+            def plan(new_text: str) -> object:
+                return prepare_plan(
+                    doc,
+                    page,
+                    target_text=text,
+                    replacement_text=new_text,
+                    expected_origin=_origin_in_page_space(
+                        page, show, frame=frames[page_number]
+                    ),
+                    target_bbox=None,
+                    registry=registry,
+                    max_tier=0,
+                )
+
+            verdict = _Verdict(show, twins, plan(replacement))
+            if (page_number, seq) in _MULTI_ITEM_TARGETS:
+                verdict.within = plan(text[1] + text[0] + text[2:])
+                spans = tj_item_spans(streams[page_number][show.stream_xref], show)
+                assert spans is not None
+                verdict.first_item = (spans[0].start, spans[0].end)
             verdict.identity_advance = replacement == text[::-1]
             capability = capabilities[page_number][show.font_resource]
             replacement_cids = None
@@ -293,64 +298,55 @@ def test_the_pinned_shows_carry_the_measured_bold_evidence(
 
 
 @pytest.mark.parametrize("key", _MULTI_ITEM_TARGETS, ids=lambda k: f"p{k[0]}seq{k[1]}")
-def test_multi_item_bold_arrays_refuse_under_their_own_code(
+def test_multi_item_bold_arrays_edit_one_string_and_leave_the_kern_alone(
     key: tuple[int, int], verdicts: dict[tuple[int, int], _Verdict]
 ) -> None:
-    """The tandem plan's Step 12 pin that DID land as written.
+    """Measured after S4 (2026-12-24); ``tj_multi_item_array`` until then.
 
-    Two-item kerned arrays are Tier 1/S4's problem, and S1 gave them a
-    distinct code rather than leaving them under ``NOT_SINGLE_LITERAL_TJ``
-    (``dto.py``: a distinct gate gets a distinct code).  The item-count gate
-    fires ahead of the marked-content gate, which is why these two targets
-    report something different from their six neighbours on the same page.
+    An equal-width edit inside one string commits at Tier 0 and its splice is
+    exactly that string, so the kern and the other string stay byte-identical.
+    Reversing the whole text rewrites both strings: Tier 0 cannot say that in
+    one string token and Tier 1 does not take stroke-bold (mode 2) text, so it
+    still refuses.
     """
     verdict = verdicts[key]
-    assert verdict.reason == "tj_multi_item_array", verdict
-    assert "2 string items" in (verdict.detail or ""), verdict.detail
     assert verdict.identity_advance
+    assert verdict.reason == "advance_mismatch", verdict
+    assert "more than one string" in (verdict.detail or ""), verdict.detail
+    assert isinstance(verdict.within, PreparedEdit), verdict.within
+    patch = verdict.within.replacement
+    assert (patch.start, patch.end) == verdict.first_item
 
 
 @pytest.mark.parametrize("key", _SINGLE_ITEM_TARGETS, ids=lambda k: f"p{k[0]}seq{k[1]}")
-def test_single_item_bold_shows_now_stop_at_the_marked_content_gate(
+def test_single_item_bold_shows_meet_the_verdicts_the_plan_predicted(
     key: tuple[int, int], verdicts: dict[tuple[int, int], _Verdict]
 ) -> None:
-    """Re-pinned to the MEASURED outcome; the plan predicted two others.
+    """Measured after S2 (2026-12-24), and exactly what Step 12 predicted.
 
-    * ``p0 seq 7/11/15`` were predicted ACCEPTED (a Tier 0 ``PreparedEdit``
-      with an identity-advance replacement).
-    * ``p1 seq 49/50/51`` were predicted ``duplicate_source_painter`` with
-      "cannot prove target placement" (E4's direct duplicate-gate call).
+    * ``p0 seq 7/11/15`` are ACCEPTED (a Tier 0 ``PreparedEdit`` with an
+      identity-advance replacement).
+    * ``p1 seq 49/50/51`` refuse ``duplicate_source_painter`` with "cannot
+      prove target placement" (E4's direct duplicate-gate call; S3's work).
 
-    Both predictions are unreachable through the production planner: all six
-    shows are wrapped in a struct-content marked-content wrapper, whose gate
-    fires before the render-mode ladder and before the duplicate-painter
-    gate.  So S1 alone commits nothing on this fixture — precisely the
-    "S1 and S2 must land together or be measured together" conclusion of
-    expansion plan §1.3, now measured on the fixture that motivated T16-4
-    rather than inferred from the Office corpus.
-
-    The refusal is pinned by CODE and by the wrapper class in its detail, so
-    when S2 admits render-inert struct content this test fails loudly and is
-    re-pinned to whatever gate is next — it is not silently satisfied by the
-    admission that follows.
+    Between S1 and S2 all six stopped at the marked-content gate
+    (``mc_wrapper_not_pure_layer``, struct content).
     """
     verdict = verdicts[key]
-    assert not verdict.accepted, verdict
-    assert verdict.reason == "mc_wrapper_not_pure_layer", verdict
-    assert "struct_content" in (verdict.detail or ""), verdict.detail
     assert verdict.identity_advance, "the target reversed to itself"
+    if key[0] == 0:
+        assert verdict.accepted, verdict
+    else:
+        assert verdict.reason == "duplicate_source_painter", verdict
+        assert "cannot prove target placement" in (verdict.detail or ""), verdict.detail
 
 
 def test_the_duplicate_gate_still_cannot_prove_the_page_one_placements(
     verdicts: dict[tuple[int, int], _Verdict],
 ) -> None:
-    """E4, kept alive as a pin even though the planner no longer reaches it.
+    """E4, the gate's own verdict (the planner reaches it again since S2).
 
-    The tandem plan's Step 12 asked for ``p1 seq 49/50/51`` to refuse
-    ``duplicate_source_painter`` with "cannot prove target placement".  The
-    marked-content gate now answers first (the test above), so that verdict
-    is unreachable through ``prepare_plan`` until S2 lands — but it is still
-    the verdict of the gate itself, and it is the reason S3 exists.  Calling
+    It is the reason S3 exists.  Calling
     ``duplicate_source_painter_detail`` directly with the exact arm's inputs
     (``glyph_boxes`` + ``replacement_cids``) reproduces E4 row for row:
 
@@ -376,27 +372,16 @@ def test_the_duplicate_gate_still_cannot_prove_the_page_one_placements(
         ), verdicts[key]
 
 
-def test_the_simple_font_bold_show_lands_on_the_same_gate(
+def test_the_simple_font_bold_show_passes_every_gate_about_the_show(
     verdicts: dict[tuple[int, int], _Verdict],
 ) -> None:
-    """Tandem open question 2, answered by measurement.
+    """Tandem open question 2, answered by measurement (after S2).
 
-    The question was whether the one simple-font mode-2 show has a clear
-    ``tier0_reject_reason`` once S1 lets it past the operator gate, and
-    whether the conservative ``target_core`` outset changes its admission
-    (E4 recorded its 65 same-bytes twins as provably disjoint).  Neither
-    question is live on this fixture: the show shares its neighbours'
-    struct-content wrapper, so it refuses at the marked-content gate before
-    any pen is read and before any twin is measured, exactly like the six
-    CID shows.
-
-    This target is also the one that cannot take an identity-advance
-    replacement: it shows a single code, so reversing it yields the target
-    itself and refuses ``NO_CHANGE`` — a verdict about the request, not
-    about the show.  A distinct replacement character is used instead, which
-    is sound here precisely BECAUSE the pinned gate fires ahead of every
-    advance and encoding check; both spellings are recorded so a future
-    reader can see the substitution was deliberate.
+    The one simple-font mode-2 show shows a single code, so reversing it
+    yields the target itself (``NO_CHANGE``) and a distinct character is used
+    instead.  That character is not in the font's subset, so the verdict is
+    ``encoding_failed``: about the REQUEST.  No gate about the show itself
+    (wrapper, pen, 65 same-bytes twins) refuses it.
     """
     verdict = verdicts[_SIMPLE_FONT_TARGET]
     # E4's own row for this target: 65 same-bytes twins, all provably
@@ -406,6 +391,4 @@ def test_the_simple_font_bold_show_lands_on_the_same_gate(
         "this target used to reverse to itself; if it no longer does, the "
         "fallback replacement below is measuring the wrong thing"
     )
-    assert not verdict.accepted, verdict
-    assert verdict.reason == "mc_wrapper_not_pure_layer", verdict
-    assert "struct_content" in (verdict.detail or ""), verdict.detail
+    assert verdict.reason == "encoding_failed", verdict

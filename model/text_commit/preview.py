@@ -21,6 +21,7 @@ import fitz
 
 from model import doc_bytes
 from model.edit_requests import StyleOverrides
+from model.text_commit import tier2r
 from model.text_commit.dto import FontResourceAction, RejectReason
 from model.text_commit.evidence import ReplayEvidenceCache
 from model.text_commit.fonts import DocumentFontRegistry
@@ -37,6 +38,7 @@ from model.text_commit.patch import (
     apply_patchset,
     build_tier1_font_outcome,
 )
+from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.plan import PlanRejection, PreparedEdit, prepare_plan
 from model.text_commit.verify import (
     PreStateBaselineCache,
@@ -91,6 +93,12 @@ class PlanPreviewRequest:
     # picklable-plain across the QThread worker boundary like its
     # neighbors.
     whitespace_reconstructed: bool = False
+    # Tier 2R: the whole visual paragraph the editor holds and the editor's
+    # text of it; ``None`` = this edit is not a paragraph edit.
+    paragraph: ParagraphBindTarget | None = None
+    paragraph_text: str = ""
+    # The paragraph has no single-show target: only Tier 2R can answer.
+    paragraph_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,12 @@ class PlanPreviewResult:
     render_scale: float
     new_rect: tuple[float, float, float, float] | None = None
     prepared: PreparedEdit | None = None
+    # Tier 2R: the raster shows the whole re-set paragraph; the editor's box
+    # follows its height (an added line must be visible before Apply).
+    fits_box: bool = False
+    # Only with ``reflow_does_not_fit``: the proven candidate that makes room by
+    # moving the paragraphs below.  Never applied unless the user asks for it.
+    shift_token: str | None = None
 
 
 def _live_keep_round_trip(
@@ -260,6 +274,65 @@ class PlanPreviewRenderer:
         # lifetime; close() releases it with the session.
         self._evidence_cache = ReplayEvidenceCache()
         self._pre_state_baseline = PreStateBaselineCache()
+        self._paragraphs: tier2r.PageSession | None = None
+
+    def _render_paragraph(
+        self, scratch: fitz.Document, request: PlanPreviewRequest
+    ) -> PlanPreviewResult | tier2r.Refusal:
+        """Tier 2R's answer to one keystroke: a proven raster, or why not."""
+        assert request.paragraph is not None
+        if not self._session.reopen_probe_ok:
+            return tier2r.Refusal(RejectReason.VERIFICATION_FAILED)
+        if self._paragraphs is None:
+            self._paragraphs = tier2r.PageSession(scratch, self._session.page_number)
+        prepared = self._paragraphs.prepare(request.paragraph, request.paragraph_text)
+        if isinstance(prepared, tier2r.Refusal):
+            if prepared.reason != RejectReason.REFLOW_DOES_NOT_FIT:
+                return prepared
+            shifted = self._paragraphs.prepare_shift(request.paragraph, request.paragraph_text)
+            if isinstance(shifted, tier2r.Refusal) or self._paragraphs.prove(shifted) is not None:
+                return prepared
+            return PlanPreviewResult(
+                session_key=request.session_key,
+                generation=request.generation,
+                plan_token=None,
+                reject_reason=prepared.reason,
+                png_bytes=b"",
+                clip_rect=request.clip_rect,
+                render_scale=request.render_scale,
+                new_rect=request.new_rect,
+                shift_token=shifted.token,
+            )
+        band = prepared.plan.band
+        pictures: list[tuple[fitz.Rect, bytes]] = []
+
+        def look(page: fitz.Page) -> None:
+            # The editor paints the raster from its own top left corner: the
+            # clip may only grow right and down, to show an added line.
+            clip = fitz.Rect(request.clip_rect)
+            if page.rotation == 0:
+                clip.x1, clip.y1 = max(clip.x1, band[2]), max(clip.y1, band[3])
+            clip &= page.rect
+            scale = float(request.render_scale)
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip)
+            pictures.append((clip, pixmap.tobytes("png")))
+
+        failure = self._paragraphs.prove(prepared, look)
+        if failure is not None:
+            logger.info("preview tier2r candidate refuted on scratch: %s", failure)
+            return tier2r.Refusal(RejectReason.VERIFICATION_FAILED)
+        clip, png_bytes = pictures[0]
+        return PlanPreviewResult(
+            session_key=request.session_key,
+            generation=request.generation,
+            plan_token=prepared.token,
+            reject_reason=None,
+            png_bytes=png_bytes,
+            clip_rect=(float(clip.x0), float(clip.y0), float(clip.x1), float(clip.y1)),
+            render_scale=request.render_scale,
+            new_rect=request.new_rect,
+            fits_box=True,
+        )
 
     def _ensure_scratch(self) -> tuple[fitz.Document, DocumentFontRegistry]:
         if self._scratch is None:
@@ -294,6 +367,17 @@ class PlanPreviewRenderer:
             )
 
         scratch, registry = self._ensure_scratch()
+        if request.paragraph is not None and tier2r.takes(
+            request.style_overrides, request.new_rect
+        ):
+            answer = self._render_paragraph(scratch, request)
+            if isinstance(answer, PlanPreviewResult):
+                return answer
+            logger.info("preview tier2r refused: %s", answer.reason)
+            if answer.terminal:
+                return _rejection(answer.reason)
+        if request.paragraph_only:
+            return _rejection("target_unresolved")
         page = scratch[self._session.page_number]
         plan = prepare_plan(
             scratch,
@@ -419,6 +503,7 @@ class PlanPreviewRenderer:
     def close(self) -> None:
         self._pre_state_baseline.clear()
         self._evidence_cache.clear()
+        self._paragraphs = None
         if self._scratch is not None:
             self._scratch.close()
             self._scratch = None

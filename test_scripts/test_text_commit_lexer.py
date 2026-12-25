@@ -232,7 +232,7 @@ def test_operator_variants_and_numbers():
 
 def test_inline_image_payload_is_one_token():
     payload = b"\x00\xff(\x29\\ei EI-not-end "
-    source = b"BI /W 2 /H 2 /BPC 8 /CS /G ID " + payload + b"EI Q"
+    source = b"BI /W %d /H 1 /BPC 8 /CS /G ID " % (len(payload) - 1) + payload + b"EI Q"
     tokens = list(lex_content_stream(source))
     assert _reassemble(source, tokens) == source
     data = [t for t in tokens if t.kind == TokenKind.INLINE_IMAGE_DATA]

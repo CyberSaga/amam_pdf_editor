@@ -46,6 +46,7 @@ from pathlib import Path
 import fitz
 
 from model.page_snapshot import _write_record as write_xref_record
+from model.page_snapshot import object_generation
 from model.text_commit.cid_fonts import PdfParseError, PdfRef, parse_pdf_value
 from model.text_commit.inspect import document_has_a_signed_signature
 from utils.pdf_object_source import xref_object_exact
@@ -441,7 +442,7 @@ def try_append_state_onto_source(
                 base.get_new_xref()
             for xref in _differing_xrefs(state, base, state_in_use):
                 obj, raw = _record(state, xref, _source(state, xref, state_length, exact=True))
-                write_xref_record(base, xref, obj, raw)
+                write_xref_record(base, xref, obj, raw, object_generation(state, xref))
             base.save(str(stage), incremental=True, encryption=fitz.PDF_ENCRYPT_KEEP)
         finally:
             base.close()

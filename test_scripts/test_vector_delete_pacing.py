@@ -226,3 +226,24 @@ def test_the_outcome_check_reads_the_same_with_and_without_a_pacer(tmp_path):
     nothing: frozenset[int] = frozenset()
     assert commit_module._source_mismatches(doc, doc, -2, nothing, nothing) == []
     assert commit_module._source_mismatches(doc, doc, -2, nothing, nothing, cs.Pacer(lambda _d, _t: None, every_ms=0.0)) == []
+
+
+def test_the_outcome_check_makes_the_canonical_text_once_per_pair(tmp_path, monkeypatch, rung):
+    """The published object and the draft's nearly always print alike, and the canonical text is most of the check's time."""
+    model, token, plan = _ready(tmp_path, rung)
+    commit_module._canon_of_last.cache_clear()
+    seen: list = []
+    real = commit_module._source_mismatches
+
+    def watched(*args):
+        before = commit_module._canon_of_last.cache_info()
+        try:
+            return real(*args)
+        finally:
+            after = commit_module._canon_of_last.cache_info()
+            seen.append((after.hits - before.hits, after.misses - before.misses))
+
+    monkeypatch.setattr(commit_module, "_source_mismatches", watched)
+    assert model.record_vector_delete(plan, token) is not None
+    ((hits, misses),) = seen
+    assert misses and hits >= misses - 1, seen
