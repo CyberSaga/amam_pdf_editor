@@ -3,11 +3,13 @@
 Every area is a function ``(app, recorder, fixtures)``.  It acts through real input (``app.click``,
 ``app.key`` ...) and judges through state read from the app (``app.ev``) or from files the app wrote.
 An area never reaches into the app to make something happen that a user does with the mouse.
+One exception, for input ``SendInput`` cannot produce: ``ime`` sends its composition as Qt events.
 
 The flows assume a maximised window on a screen of at least 1920 x 1080 logical pixels.
 """
 from __future__ import annotations
 
+import math
 import shutil
 import time
 from collections.abc import Callable
@@ -27,6 +29,9 @@ ONE_PAGE = "1.pdf"
 LARGE = "test-large-file.pdf"  # 402 pages
 PARAGRAPH_DOC = "generated-paragraphs.pdf"  # built here: a numbered list whose item 1 runs over three lines
 DRAWING = "vector-chb.pdf"  # a CAD sheet, ~13 000 vector objects
+SQUARE_DOC = "generated-square.pdf"  # built here: one stroked line and one filled square on a 300 x 400 page
+LARGE_SHEETS = "generated-large-sheets.pdf"  # built here: two A0 pages of thin lines and labels
+A0 = (2384.0, 3370.0)
 #: (file, 0-based page) of the text-edit matrix.
 MATRIX = (
     (ONE_PAGE, 0), ("test-horizontal-texts.pdf", 0), (SMALL, 0), ("office-report-23p.pdf", 1), ("issue18208.pdf", 0),
@@ -52,6 +57,39 @@ class MissingFixture(Exception):
     """A test file the area needs is not in ``test_files/``."""
 
 
+def _build_square(target: Path) -> None:
+    """The page of ``test_scripts/test_vector_delete_wiring.py`` (importing that module loads the whole app)."""
+    import fitz
+
+    with fitz.open() as doc:
+        page = doc.new_page(width=300, height=400)
+        page.insert_text((5, 5), " ")  # gives the page a content stream to replace
+        doc.update_stream(page.get_contents()[0], b"0 0 0 RG 1 w 20 370 m 120 370 l S 1 0 0 rg 150 160 40 40 re f")
+        doc.save(target)
+
+
+def _build_large_sheets(target: Path) -> None:
+    import fitz
+
+    with fitz.open() as doc:
+        for number in (1, 2):
+            page = doc.new_page(width=A0[0], height=A0[1])
+            lines = page.new_shape()
+            for group in range(10):
+                for k in range(300):
+                    y = 20 + k * 11 + group
+                    lines.draw_line((20, y), (A0[0] - 20, min(A0[1] - 20, y + 40 * group)))
+                lines.finish(width=0.3 + group / 10, color=(group / 12, 0.2, 0.6))
+            lines.commit()
+            for row in range(16):
+                for column in range(8):
+                    page.insert_text((60 + column * 290, 120 + row * 205), f"SHEET {number} {row:02}-{column}", fontsize=22)
+        doc.save(target, deflate=True)
+
+
+_BUILT_HERE: dict[str, Callable[[Path], None]] = {SQUARE_DOC: _build_square, LARGE_SHEETS: _build_large_sheets}
+
+
 class Fixtures:
     """Working copies of the test files, and the place the app saves into, for one area."""
 
@@ -69,6 +107,8 @@ class Fixtures:
 
             with paragraphs.build(paragraphs.list_page(), "acrobat") as built:
                 built.save(str(target))
+        if not target.exists() and name in _BUILT_HERE:
+            _BUILT_HERE[name](target)
         if not target.exists():
             source = TEST_FILES / name
             if not source.is_file():
@@ -706,6 +746,158 @@ def vector(app: App, r: Recorder, fx: Fixtures) -> None:
             f"after Ctrl+Z {restored}, after Ctrl+Y {app.ev(drawings)} (started with {total})")
 
 
+_VECTOR_SEL = "view._ensure_vector_selection_manager()"
+_SHAPES = "{d['type']: [round(v, 2) for v in d['rect']] for d in model.doc[0].get_drawings()}"  # 's' the line, 'f' the square
+_UNDO_COUNT = "model.command_manager.undo_count"
+#: Selected in the model, drawn on the page, and draggable: the token, else None.
+_DRAGGABLE = (
+    "(lambda m: m.token if m.token is not None and m._outline is not None"
+    " and m._displayed_token() == m.token == model.live_vector_selection_token() else None)(view._ensure_vector_selection_manager())"
+)
+_MOVE_REFUSED = "無法移動到這裡，選取的線條沒有變更"
+
+
+def _middle(box: list[float]) -> tuple[float, float]:
+    return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+
+def _near(one: list[float], other: list[float], by: float) -> bool:
+    return len(one) == len(other) and all(abs(a - b) <= by for a, b in zip(one, other, strict=True))
+
+
+def _pick_square(app: App) -> int | None:
+    """Click the middle of the filled square; the token of the selection once a drag can start on it."""
+    app.click(*app.page_point(0, *_middle(app.ev(_SHAPES)["f"])), wait=1.0)  # past the double-click time: a drag follows
+    return app.wait(_DRAGGABLE, 20)  # the first click scans the page before it is answered
+
+
+def vector_move(app: App, r: Recorder, fx: Fixtures) -> None:
+    """Dragging a selected vector object, with ``PDF_EDITOR_VECTOR_MOVE=1`` (off by default)."""
+    app.click(*app.center("view.fit_view_btn"), wait=1.0)
+    app.ribbon("常用", "編輯向量物件", wait=0.8)
+    r.check("vector_mode", app.ev("view.current_mode") == "vector", app.ev("view.current_mode"))
+    start, steps = app.ev(_SHAPES), app.ev(_UNDO_COUNT)
+    token = _pick_square(app)
+    r.check("click_selects_one_object", token is not None and app.ev(f"{_VECTOR_SEL}.count") == 1,
+            f"token {token}, {app.ev(_VECTOR_SEL + '.count')} object(s) selected")
+
+    scale = app.ev("view._render_scale")
+    pixels = 1.5 / scale  # one pointer pixel, and the rounding of the positions
+    x, y = _middle(start["f"])
+    begin, end = app.page_point(0, x, y), app.page_point(0, x + 40, y + 60)
+    dx, dy = (end[0] - begin[0]) / scale, (end[1] - begin[1]) / scale
+    wanted = [start["f"][0] + dx, start["f"][1] + dy, start["f"][2] + dx, start["f"][3] + dy]
+    r.drain_stalls()
+    app.drag(*begin, *end, wait=0.0)
+    released = time.monotonic()
+    app.wait(f"{_UNDO_COUNT} > {steps} and {_DRAGGABLE}", 6)
+    took = time.monotonic() - released
+    time.sleep(0.5)  # the page is drawn again after the move: that belongs to the measured time as well
+    worst = max((s[1] for s in r.measured_stalls()), default=0)
+    moved, moved_steps = app.ev(_SHAPES), app.ev(_UNDO_COUNT)
+    kept = app.ev(f"[{_VECTOR_SEL}.token, {_VECTOR_SEL}._displayed_token(), model.live_vector_selection_token()]")
+    r.check("drag_moves_it_by_the_drag_distance",
+            _near(moved["f"], wanted, pixels) and moved["s"] == start["s"] and moved_steps == steps + 1,
+            f"square {start['f']} -> {moved['f']}, dragged by {dx:.1f}, {dy:.1f} pt (tolerance {pixels:.2f}); "
+            f"line {start['s']} -> {moved['s']}; undo steps {steps} -> {moved_steps}")
+    happened = moved != start  # without a move the checks about its effects prove nothing
+    r.check("move_keeps_the_selection", happened and kept[0] is not None and kept[0] == kept[1] == kept[2],
+            f"moved: {happened}; token, drawn token, model token {kept}")
+    r.check("move_does_not_freeze_the_window", happened and worst <= 1000,
+            f"longest freeze {worst:.0f} ms (0: none over 150 ms); selected again {took:.1f} s after the button was released")
+
+    _undo(app)
+    undone = app.ev(_SHAPES)
+    _redo(app)
+    redone = app.ev(_SHAPES)
+    r.check("move_undo_restores", happened and undone == start, f"after Ctrl+Z {undone}, started with {start}")
+    r.check("move_redo_moves_again", happened and redone == moved, f"after Ctrl+Y {redone}, moved to {moved}")
+
+    token, steps = _pick_square(app), app.ev(_UNDO_COUNT)
+    box = redone["f"]
+    x, y = _middle(box)
+    # refused only when nothing of it would be left on the page: past the left edge, over the empty area beside the page
+    app.drag(*app.page_point(0, x, y), *app.page_point(0, x - box[2] - 10, y), wait=0.1)
+    said = app.wait("[q.text() for q in view.graphics_view.viewport().findChildren(W.QLabel) if q.isVisible() and '無法移動' in q.text()]", 2)
+    after = app.ev(_SHAPES)
+    r.check("drag_off_the_page_is_refused",
+            token is not None and _MOVE_REFUSED in said and after == redone and app.ev(_UNDO_COUNT) == steps,
+            f"selected before the drag: {token is not None}; app said {said}; shapes {redone} -> {after}; undo steps {steps} -> {app.ev(_UNDO_COUNT)}")
+
+
+#: Notes when the app shows a part of a page and when it shows a full page: the part lives for a fraction of a
+#: second, too short to poll.  Each wrapper calls the app's own method first and adds a row; it changes nothing.
+#: Row: kind ("region", "low", "high"), page, unix time, zoom, pixels of the image.
+_WATCH_RENDERS = """
+import time
+
+def _part_shown(page, pix, *rest, _call=view.show_page_region):
+    _call(page, pix, *rest)
+    if page in getattr(view, '_page_regions', {}):
+        keep['renders'].append(['region', page, time.time(), view.scale, [pix.width(), pix.height()]])
+
+def _page_shown(session, page, quality, *rest, _call=ctl._apply_page_render_pixmap):
+    _call(session, page, quality, *rest)
+    keep['renders'].append([quality, page, time.time(), view.scale, [rest[-1].width(), rest[-1].height()]])
+
+keep['renders'] = []
+view.show_page_region, ctl._apply_page_render_pixmap = _part_shown, _page_shown
+"""
+
+
+def _first_renders(app: App, page: int) -> tuple[list[Any] | None, list[Any] | None]:
+    """Wait for the full page at the present zoom; the first row of its visible part and of the full page."""
+    seen = f"[x for x in keep['renders'] if x[1] == {page} and abs(x[3] - view.scale) < 1e-6]"
+    app.wait(f"any(x[0] == 'high' for x in {seen})", 40)
+    rows = app.ev(seen)
+    return tuple(next((row for row in rows if row[0] == kind), None) for kind in ("region", "high"))  # type: ignore[return-value]
+
+
+def region_first(app: App, r: Recorder, fx: Fixtures) -> None:
+    """The visible part of a large page before the full page, with ``PDF_EDITOR_REGION_FIRST=1`` (off by default)."""
+    parts = "list(getattr(view, '_page_regions', {}))"
+    app.click(*app.center("view.fit_view_btn"), wait=1.0)
+    app.wait("ctl._page_quality_map(model.get_active_session_id()).get(0) == 'high'", 40)
+    app.ev(_WATCH_RENDERS)
+
+    # A full page of about 24 million pixels at any screen scale: more than twice what a screen shows (the app's
+    # condition for a part), and under the 40 million from which a page is drawn smaller than asked.
+    ratio = app.ev("ctl._render_device_pixel_ratio()")
+    fitted = app.ev("view.scale")
+    notches = int(math.log(math.sqrt(24e6 / (A0[0] * A0[1])) / ratio / fitted, 1.1))  # one notch is 10 %
+    centre = app.viewport_center()
+    r.drain_stalls()
+    app.wheel(*centre, notches, ctrl=True, wait=0.0)
+    zoomed = time.time()
+    part, full = _first_renders(app, 0)
+    time.sleep(0.5)
+    worst = max((s[1] for s in r.measured_stalls()), default=0)
+    left_over = app.ev(parts)
+    part_ms, full_ms = ((row[2] - zoomed) * 1000 if row else -1 for row in (part, full))
+    timing = (f"zoom {fitted:.2f} -> {app.ev('view.scale'):.2f}; after the last wheel notch (the app waits 300 ms for another): "
+              f"visible part {part_ms:.0f} ms {part and part[4]}, full page {full_ms:.0f} ms {full and full[4]}")
+    r.check("zoom_shows_the_visible_part_first", part and full and part[2] < full[2], timing)
+    r.check("full_page_replaces_the_part", part and full and not left_over, f"{timing}; parts still on the page: {left_over}")
+    r.check("zoom_stays_responsive", worst <= 1000, f"longest freeze {worst:.0f} ms (0: none over 150 ms) from the first wheel notch until the full page was up")
+
+    # The page just read is complete now, so scrolling inside it needs no part: the next page does.
+    app.ev("keep['renders'].clear()")
+    r.drain_stalls()
+    shown = "(lambda b: b[3] - b[1] and b[3] / (b[3] - b[1]))(view.visible_page_box(1))"  # how much of the window page 2 fills
+    for _ in range(40):
+        if app.ev(shown) > 0.5:
+            break
+        app.wheel(*centre, -3, wait=0.05)
+    part, full = _first_renders(app, 1)
+    time.sleep(0.5)
+    worst = max((s[1] for s in r.measured_stalls()), default=0)
+    left_over = app.ev(parts)
+    ahead = f"{(full[2] - part[2]) * 1000:.0f} ms before the full page" if part and full else f"part {part}, full page {full}"
+    r.check("scroll_to_the_next_page_shows_its_visible_part_first", part and full and part[2] < full[2] and not left_over,
+            f"page 2 fills {app.ev(shown):.0%} of the window; visible part {ahead}; parts still on the page: {left_over}")
+    r.check("scroll_stays_responsive", worst <= 1000, f"longest freeze {worst:.0f} ms (0: none over 150 ms) while scrolling to page 2")
+
+
 def select_copy(app: App, r: Recorder, fx: Fixtures) -> None:
     app.open_file(fx.doc(SMALL))
     words = [w for w in app.words(0) if 60 < w[1] < 500 and len(w[4]) > 3 and w[4].isalnum()]
@@ -755,6 +947,314 @@ def ui(app: App, r: Recorder, fx: Fixtures) -> None:
     r.check("ctrl_k_hint_does_something", opened or not hint, f"status bar offers Ctrl+K: {hint}; pressing it opened something: {opened}")
 
 
+# ---- encrypted, ocr, ime: their documents are built here --------------------------------------------------
+
+LOCKED_DOC = "generated-locked.pdf"  # AES-256: a few lines of text and two long strokes
+USER_PASSWORD, OWNER_PASSWORD = "secret", "secret-owner"
+_LOCKED_LINES = ("Quarterly storage report", "The needle word stands on this line", "Third line of plain text")
+_STROKE = (72.0, 420.0, 420.0)  # x0, x1, y: far from every text line
+
+OCR_DOC = "generated-ocr-layer.pdf"  # two overlapping lines under an OCR layer the app's own model wrote
+#: OCR text -> where it lies: over the run the area edits, over the run that overlaps it, over neither.
+OCR_LINES = {"OverEdited": (50, 91, 58, 99), "OverNeighbour": (100, 101, 160, 111), "Elsewhere": (50, 200, 120, 210)}
+_OCR_EDITED, _OCR_NEIGHBOUR = "iii", "neighbour-that-runs-on"
+
+IME_DOC = "generated-cjk.pdf"  # one line in an embedded font that has every CJK character
+_IME_LINE = "你好世界"
+
+
+def _build_locked(target: Path) -> None:
+    import fitz
+
+    with fitz.open() as doc:
+        page = doc.new_page()
+        for index, line in enumerate(_LOCKED_LINES):
+            page.insert_text((72, 120 + 40 * index), line, fontsize=16)
+        page.insert_text((5, 5), " ")  # its stream becomes the strokes; ``draw_line`` writes paths the app calls not editable
+        x0, x1, y = _STROKE
+        up = page.rect.height - y
+        doc.update_stream(
+            page.get_contents()[-1],
+            f"0 0 0 RG 2 w {x0} {up} m {x1} {up} l S {x0} {up - 60} m {x1} {up - 60} l S".encode("ascii"),
+        )
+        doc.save(str(target), encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=USER_PASSWORD, owner_pw=OWNER_PASSWORD)
+
+
+def _build_ocr(target: Path) -> None:
+    """The OCR layer is written and saved by ``PDFModel`` in this process: the app finds it in the file."""
+    import fitz
+
+    from model.pdf_model import PDFModel
+    from utils.ocr_types import OcrSpan
+
+    plain = target.with_name("ocr-source.pdf")
+    with fitz.open() as doc:
+        page = doc.new_page(width=420, height=300)
+        page.insert_text((50, 100), _OCR_EDITED, fontsize=12)
+        page.insert_text((45, 110), _OCR_NEIGHBOUR, fontsize=12)
+        doc.save(str(plain))
+    model = PDFModel()
+    try:
+        model.open_pdf(str(plain))
+        model.submit_ocr_page(1, [OcrSpan(bbox=box, text=text, confidence=0.99) for text, box in OCR_LINES.items()])
+        model.save_as(str(target))
+    finally:
+        model.close()
+
+
+def _build_cjk(target: Path) -> None:
+    from test_scripts.type0_fixture_builder import build_identity_h_fixture
+
+    built = build_identity_h_fixture(_IME_LINE)
+    try:
+        built.doc.save(str(target))
+    finally:
+        built.doc.close()
+
+
+_BUILT_HERE.update({LOCKED_DOC: _build_locked, OCR_DOC: _build_ocr, IME_DOC: _build_cjk})
+
+_APPLY = "view.text_apply_btn"
+_APPLY_READY = f"{_APPLY}.isVisible() and {_APPLY}.isEnabled()"
+_TOASTS = (
+    "[l.text() for l in view.graphics_view.viewport().findChildren(W.QLabel)"
+    " if l.parent() is view.graphics_view.viewport() and l.isVisible()]"
+)
+
+
+def _open_run(app: App, page: int, x: float, y: float) -> str:
+    """Click the page at ``(x, y)`` in single-run scope; the text of the editor that opened ("" for none)."""
+    if app.ev("view.current_mode") != "edit_text":
+        app.key("f2", 0.3)
+    app.click(*app.center(_EDIT_MODE_COMBO), wait=0.3)
+    app.key("home", 0.1)
+    app.key("enter", 0.3)
+    app.click(*app.page_point(page, x, y), wait=0.8)
+    return app.ev(f"{_EDITOR}.toPlainText() if view.text_editor else ''")
+
+
+def _dark(app: App, left_top: list[int], right_bottom: list[int]) -> tuple[int, int]:
+    """What the screen shows between two positions: how many dark pixels, and how far right they reach."""
+    from PIL import ImageGrab
+
+    box = tuple(int(v * app.dpr) for v in (*left_top, *right_bottom))
+    mask = ImageGrab.grab(box).convert("L").point(lambda value: 255 if value < 110 else 0)
+    return mask.histogram()[255], (mask.getbbox() or (0, 0, 0, 0))[2]
+
+
+def _locked_pdf(path: Path) -> dict[str, Any]:
+    """What a saved file holds and how it is locked, read with PyMuPDF outside the app.  One handle per
+    password: a second ``authenticate`` on an open one says nothing about the file."""
+    import fitz
+
+    out: dict[str, Any] = {}
+    try:
+        with fitz.open(path) as doc:
+            out["locked"] = bool(doc.needs_pass)
+        with fitz.open(path) as doc:
+            out["wrong_opens"] = bool(doc.authenticate("not-the-password"))
+        with fitz.open(path) as doc:
+            out["secret_opens"] = bool(doc.authenticate(USER_PASSWORD))
+            out["text"] = doc[0].get_text() if out["secret_opens"] else ""
+            out["method"] = doc.metadata.get("encryption")
+    except Exception as exc:  # FzErrorBase is a RuntimeError; a missing file is an OSError
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def encrypted(app: App, r: Recorder, fx: Fixtures) -> None:
+    path = fx.doc(LOCKED_DOC)
+    prompt = "type(app.activeModalWidget()).__name__ == 'PDFPasswordDialog'"
+    field = "app.activeModalWidget().password_edit"
+    tabs = "view.document_tab_bar.count()"
+
+    def choose_file() -> bool:
+        app.key("ctrl+o", 1.0)
+        app.native_dialog(path)
+        return bool(app.wait(prompt, 10))
+
+    def answer(password: str) -> None:
+        app.click(*app.center(field), wait=0.2)
+        app.type(password)
+        app.key("enter", 1.0)
+
+    asked = choose_file()
+    title = (app.dialog() or [None, None])[1]
+    r.check("password_prompt_appears", asked and "密碼" in str(title), f"dialog title {title!r}")
+    app.dialog_button("Cancel", 1.0)
+    r.check("cancel_opens_nothing", app.ev(tabs) == 0 and app.ev("view.total_pages") == 0 and not app.dialog(),
+            f"{app.ev(tabs)} tabs, {app.ev('view.total_pages')} pages, dialog {app.dialog()}")
+
+    choose_file()
+    hidden = app.ev(f"{field}.echoMode() == W.QLineEdit.EchoMode.Password")
+    answer("wrong")
+    said = app.dialog() or [None, None, []]
+    app.key("enter", 0.8)
+    again = app.wait(prompt, 5)
+    r.check("wrong_password_says_so_and_asks_again",
+            said[1] == "錯誤" and "密碼錯誤" in str(said[2]) and again and app.ev(tabs) == 0 and app.ev(f"{field}.text()") == "",
+            f"input hidden: {hidden}; box {said[1:]}; asked again: {again}; {app.ev(tabs)} tabs")
+
+    answer(USER_PASSWORD)
+    app.wait(f"{tabs} == 1 and not app.activeModalWidget()", 10)
+    app.set_zoom(100)
+    time.sleep(1.0)
+    start = app.page_text(0)
+    ink, _ = _dark(app, app.page_point(0, 70, 104), app.page_point(0, 300, 124))
+    bare, _ = _dark(app, app.page_point(0, 70, 320), app.page_point(0, 300, 340))
+    r.check("right_password_opens_it", all(line in start for line in _LOCKED_LINES) and ink > 100 and bare == 0,
+            f"page text {start!r}; dark pixels on the first line {ink}, on an empty strip {bare}")
+    r.check("app_knows_it_is_encrypted", app.ev("model.active_document_is_encrypted()"), "model.active_document_is_encrypted()")
+
+    result = _edit_word(app, 0, 0)
+    committed = result["outcome"] == "committed"
+    r.check("text_edit_commits", committed and result["undo_restores"] and result["redo_reapplies"], result)
+    if committed:
+        _redo(app)  # ``_edit_word`` leaves the edit undone
+    edited = app.page_text(0)
+    app.focus_page_area()
+    app.key("ctrl+s", 2.0)
+    told = _settle(app)
+    saved = _locked_pdf(path)
+    locked = saved.get("locked") and saved.get("secret_opens") and not saved.get("wrong_opens")
+    r.check("save_keeps_the_password", locked, f"{saved}; dialogs: {told}")
+    r.check("save_writes_the_edit", edited != start and saved.get("text") == edited, f"in the file {saved.get('text')!r}, on screen {edited!r}")
+
+    copy = fx.out("saved-as-locked.pdf")
+    app.focus_page_area()
+    app.key("ctrl+shift+s", 1.0)
+    told = _settle(app, save_as=copy)
+    second = _locked_pdf(copy)
+    r.check("save_as_copy_has_the_same_password",
+            second.get("locked") and second.get("secret_opens") and not second.get("wrong_opens")
+            and second.get("text") == edited and second.get("method") == saved.get("method"),
+            f"{second}; dialogs: {told}")
+
+    app.ribbon("常用", "搜尋")
+    app.type("needle", 0.1)
+    app.key("enter", 0.5)
+    app.wait("view.search_results_list.count()", 8)
+    found = app.ev("[view.search_results_list.item(i).text() for i in range(view.search_results_list.count())]")
+    r.check("search_finds_a_word", len(found) == 1 and "needle" in found[0], f"results {found}")
+
+    app.focus_page_area()
+    app.key("ctrl+p", 1.0)
+    app.wait("bool(app.activeModalWidget())", 8)
+    dialog = app.dialog() or [None, None]
+    app.dismiss()
+    r.check("print_dialog_opens", dialog[0] == "UnifiedPrintDialog", f"dialog {dialog[:2]}")
+
+    x0, x1, y = _STROKE
+    drawings = "len(model.doc[0].get_drawings())"
+    total = app.ev(drawings)
+    app.ribbon("常用", "編輯向量物件", wait=0.8)
+    app.click(*app.page_point(0, (x0 + x1) / 2, y), wait=0.5)
+    selected = app.wait("(lambda p: p.count if p else 0)(model.vector_selection_presentation())", 5)
+    app.key("delete", 0.1)
+    app.wait(f"any('無法' in text for text in {_TOASTS})", 2, every=0.05)
+    seen = app.ev(_TOASTS)
+    r.check("vector_edit_is_refused_with_a_reason",
+            selected == 1 and app.ev(drawings) == total and any("目前無法用這種方式編輯向量線條" in text for text in seen),
+            f"mode {app.ev('view.current_mode')}; objects selected: {selected}; messages {seen}; drawings {total} -> {app.ev(drawings)}")
+
+
+def ocr(app: App, r: Recorder, fx: Fixtures) -> None:
+    import importlib.util
+
+    app.set_zoom(200)
+    if importlib.util.find_spec("surya") is None:
+        app.ribbon("轉換", "OCR（文字辨識）", wait=0.8)
+        said = app.dialog() or [None, None, []]
+        app.dismiss()
+        r.check("without_surya_it_says_what_to_install", said[1] == "錯誤" and "pip install surya-ocr" in str(said[2]), f"box {said[1:]}")
+        app.set_zoom(150)
+        r.check("app_stays_usable_after_it", not app.dialog() and abs(app.ev("view.scale") - 1.5) < 0.01, f"scale {app.ev('view.scale')}")
+        app.set_zoom(200)
+    else:
+        r.note("surya is installed: the message for a missing one was not checked, and no recognition was run")
+
+    hits = f"[len(model.doc[0].search_for(t)) for t in {(*OCR_LINES, _OCR_EDITED, _OCR_NEIGHBOUR, '中文')!r}]"
+    start = app.ev(hits)  # OCR over the edited run, over its neighbour, elsewhere; the two runs; the new text
+    r.check("ocr_text_in_the_file_is_there", start == [1, 1, 1, 1, 1, 0], f"hits {start}")
+    opened = _open_run(app, 0, 53.5, 93.5)
+    app.key("ctrl+a", 0.1)
+    app.type("中文", 0.5)
+    offered = app.wait("view.text_rebuild_btn.isVisible() and view.text_rebuild_btn.isEnabled()", 10)
+    reason = app.ev("view.text_plan_status_label.text()")
+    r.check("rebuild_is_offered", opened == _OCR_EDITED and offered and app.ev(hits) == start,
+            f"editor text {opened!r}; offered: {offered}; reason {reason!r}")
+    if not offered:
+        return
+    app.click(*app.center("view.text_rebuild_btn"), wait=0.8)
+    asked = app.dialog() or [None, None, []]
+    if asked[1] == "確認改用重建文字":
+        app.dialog_button("Yes", 1.5)
+    after = app.ev(hits)
+    r.check("rebuild_asks_then_writes", asked[1] == "確認改用重建文字" and after[3:] == [0, 1, 1] and not app.ev("bool(view.text_editor)"),
+            f"box {asked[1]!r}; hits of the two runs and the new text {after[3:]}")
+    app.dismiss()
+    r.check("only_the_edited_run_loses_its_ocr", after[:3] == [0, 1, 1], f"OCR hits {start[:3]} -> {after[:3]} (edited, neighbour, elsewhere)")
+    _undo(app)
+    undone = app.ev(hits)
+    _redo(app)
+    redone = app.ev(hits)
+    r.check("undo_and_redo_move_the_text_not_the_ocr", undone == [0, 1, 1, 1, 1, 0] and redone == [0, 1, 1, 0, 1, 1],
+            f"after Ctrl+Z {undone}, after Ctrl+Y {redone}")
+
+
+def ime(app: App, r: Recorder, fx: Fixtures) -> None:
+    """The keystrokes and clicks are real; the composition is not.  ``QInputMethodEvent`` is what Qt makes of
+    an input method's messages, so sending one is input delivery, but no input method, candidate window or
+    key interception takes part."""
+    def compose(preedit: str, commit: str = "") -> None:
+        app.ev(f"(lambda e: (e.setCommitString({commit!r}), app.sendEvent({_EDITOR}, e))[1])(G.QInputMethodEvent({preedit!r}, []))")
+
+    def state() -> list[Any]:
+        return app.ev(f"[{_EDITOR}.toPlainText(), {_EDITOR}.preedit_text()] if view.text_editor else ['no editor', '']")
+
+    app.set_zoom(100)
+    start = app.page_text(0)
+    opened = _open_run(app, 0, 96, 138)
+    app.key("ctrl+a", 0.1)
+    app.type("你好", 0.3)
+    ready = app.wait(_APPLY_READY, 10)
+    r.check("typed_text_is_ready_to_apply", opened == _IME_LINE and ready and state() == ["你好", ""],
+            f"editor text {opened!r} -> {state()}; Apply enabled: {ready}")
+
+    def text_reaches() -> int:
+        """How far right the text goes in the strip under the box, where the app draws a composition."""
+        left, top, right, bottom = app.ev(
+            "(lambda q: (lambda a, b: [a.x(), a.y(), b.x(), b.y()])(q.mapToGlobal(q.rect().topLeft()), q.mapToGlobal(q.rect().bottomRight())))"
+            "(view.text_action_bar.live_text_strip)")
+        return _dark(app, [left + 4, top + 4], [right - 4, bottom - 4])[1]
+
+    committed = text_reaches()
+    compose("zai")
+    time.sleep(0.6)
+    composing = text_reaches()
+    r.check("synthesized_preedit_is_tracked_and_drawn", state() == ["你好", "zai"] and committed > 0 and composing > committed + 8,
+            f"text and preedit {state()}; the text in the strip reaches {committed} px, with the preedit {composing} px")
+    app.click(*app.center(_APPLY), wait=1.0)
+    r.check("synthesized_preedit_blocks_apply", state() == ["你好", "zai"] and app.page_text(0) == start,
+            f"after a click on Apply: text and preedit {state()}; page unchanged: {app.page_text(0) == start}")
+
+    compose("", "再見")
+    typed = state()
+    r.check("synthesized_commit_lands", typed == ["你好再見", ""], f"text and preedit {typed}")
+    ready = app.wait(_APPLY_READY, 10)
+    if ready:
+        app.click(*app.center(_APPLY), wait=1.5)
+    applied = app.page_text(0)
+    r.check("synthesized_text_applies", ready and "你好再見" in applied and not app.ev("bool(view.text_editor)"),
+            f"Apply enabled: {ready}; page text {applied!r}")
+    app.dismiss()
+    _undo(app)
+    undone = app.page_text(0)
+    _redo(app)
+    r.check("synthesized_text_undo_redo", undone == start and app.page_text(0) == applied != start,
+            f"after Ctrl+Z {undone!r}, after Ctrl+Y {app.page_text(0)!r}")
+
+
 AREAS: dict[str, Area] = {
     area.name: area
     for area in (
@@ -769,7 +1269,15 @@ AREAS: dict[str, Area] = {
         Area("pages", pages, "rotate, insert blank, insert from file, delete, export, merge", opens=(SMALL,)),
         Area("file_ops", file_ops, "document info, save as, save, optimized copy, print dialog, watermark, close prompt", opens=(SMALL,)),
         Area("vector", vector, "CAD sheet: select a vector object, delete, undo, redo", opens=(DRAWING,)),
+        Area("vector_move", vector_move, "flag PDF_EDITOR_VECTOR_MOVE on: drag a selected vector object, undo, redo, a drag off the page",
+             opens=(SQUARE_DOC,), env=(("PDF_EDITOR_VECTOR_MOVE", "1"),)),
+        Area("region_first", region_first, "flag PDF_EDITOR_REGION_FIRST on: zoom and scroll A0 pages, the visible part is sharp first",
+             opens=(LARGE_SHEETS,), env=(("PDF_EDITOR_REGION_FIRST", "1"),)),
         Area("select_copy", select_copy, "drag-select text and copy it, context menu"),
         Area("ui", ui, "toolbar buttons visible, icons present, advertised shortcut works", opens=(SMALL,)),
+        Area("encrypted", encrypted, "password prompt (cancel, wrong, right), then edit, save, save as, search, print dialog, vector refusal"),
+        Area("ocr", ocr, "message when surya is missing; a text rebuild under a saved OCR layer (no recognition is run)", opens=(OCR_DOC,)),
+        Area("ime", ime, "SYNTHESIZED composition (Qt input-method events, not a real input method): preedit, Apply, commit, undo",
+             opens=(IME_DOC,)),
     )
 }

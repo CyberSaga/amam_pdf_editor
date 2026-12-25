@@ -1,6 +1,6 @@
 ---
 name: gui-acceptance
-description: Clicks through the real app window with real mouse and keyboard input and reports which user flows hold. Use after a change to view/, controller/, model/, src/ or main.py, before calling a user-visible change done, or when asked to 驗收 / click-test the app. It picks the areas the changed paths reach (or runs the areas you name), re-runs a failing area once, looks at the failure screenshots and returns pass / fail / recorded-gap per check with the report path. It takes over the mouse and keyboard while it runs (about 7 minutes for everything, under a minute for most single areas). Report-only — no edits, no commits.
+description: Clicks through the real app window with real mouse and keyboard input and reports which user flows hold. Use after a change to view/, controller/, model/, src/ or main.py, before calling a user-visible change done, or when asked to 驗收 / click-test the app. It picks the areas the changed paths reach (or runs the areas you name), re-runs a failing area once, looks at the failure screenshots and returns pass / fail / recorded-gap per check with the report path. It takes over the mouse and keyboard while it runs (about 9 minutes for everything, under a minute for most single areas). Report-only — no edits, no commits.
 tools: Bash, PowerShell, Read, Grep, Glob
 model: sonnet
 effort: medium
@@ -63,9 +63,20 @@ The console prints one line per check; `report.md` and `report.json` land in `--
 
 ## Not covered by any area
 
-OCR, real printing (only the dialog opens), the page-straighten result, encrypted files, dragging a tab into a new window, Chinese IME input, moving a vector object, and anything on a second monitor. A change there needs another check; say so instead of reporting the run as covering it.
+OCR recognition (surya is not installed), real printing (only the dialog opens), the page-straighten result, a locked file given on the command line or dropped on the window, dragging a tab into a new window, a real Chinese input method, and anything on a second monitor. A change there needs another check; say so instead of reporting the run as covering it.
 
 Paragraph editing and line spacing are off by default (`TEXT_COMMIT_PARAGRAPH`). Only the `paragraph` area runs them, on a generated page with the flag on; the `paragraph.*` cells of `text_matrix` run with the flag off and are refusals by design. Say which of the two a result comes from.
+
+Two more areas run a feature that is off by default, on a generated file with its flag on. A pass says the feature works when switched on, not that a user has it:
+
+- `vector_move` (`PDF_EDITOR_VECTOR_MOVE`): selects one filled square on a page with two objects, drags it, undo, redo, and a drag that would take all of it off the page (refused with a message; a drag that leaves part of it on the page is allowed). A dense CAD sheet, several selected objects, a rotated page, Esc during a drag and saving the moved file are not in it, so its freeze figure says nothing about large drawings.
+- `region_first` (`PDF_EDITOR_REGION_FIRST`): two A0 pages of lines and text. After a Ctrl+wheel zoom, and after scrolling to page 2, the visible part must appear before the full page and be gone afterwards. The times are in the check details and are not judged; they end when the image is handed to the page view, not at the screen repaint. Whether the part looks the same as the full page, pages with images, single-page mode, and pages over 40 megapixels are not in it. Scrolling inside a page that is already complete shows no part: that is the design.
+
+Three areas cover only part of what their name suggests; say which part when you report them:
+
+- `encrypted`: a generated AES-256 file opened with the file dialog. Password prompt, a text edit, save, save as, search, the print dialog and the refusal of a vector edit. Other encryption methods, owner-password-only files and merging a locked file are not in it.
+- `ocr`: the message for a missing surya, and what rebuilding one run beside an overlapping line does to an OCR layer that is already in the file. No page is recognised, and the edit that pushes the text below down is not in it.
+- `ime`: the `synthesized_*` checks send Qt input-method events to the editor. No input method, candidate window or key interception takes part, so a pass is no evidence for typing with 注音 or 倉頡.
 
 ## Output
 

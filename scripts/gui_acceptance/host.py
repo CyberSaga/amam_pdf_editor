@@ -35,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--max-seconds", type=float, default=600.0)
+    parser.add_argument("--app-root", type=Path, default=REPO, help="the tree whose app code runs (another revision for a base run)")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args(argv)
     token = os.environ.get("GUI_ACCEPTANCE_TOKEN", "")
@@ -43,8 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     run_dir: Path = args.run_dir
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    sys.path.insert(0, str(REPO))
-    os.chdir(REPO)
+    sys.path.insert(0, str(args.app_root))
+    os.chdir(args.app_root)
     sys.dont_write_bytecode = True
     fault_log = open(run_dir / "fault.log", "w", encoding="utf-8")  # noqa: SIM115 - lives as long as the process
     faulthandler.enable(fault_log)

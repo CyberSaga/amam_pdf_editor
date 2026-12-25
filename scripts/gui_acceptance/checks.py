@@ -167,3 +167,42 @@ def write_report(out_dir: Path, results: list[AreaResult], meta: dict[str, objec
     lines += ["", "## Passed", "", *(f"- {c.id}" + (f": {c.detail}" if c.detail else "") for c in checks if c.status == "pass"), ""]
     (out_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
     return summary
+
+
+_HOLDS = ("pass", "fixed")
+
+
+def compare(now: dict[str, object], base: dict[str, object]) -> tuple[list[str], list[str]]:
+    """The lines of ``compare.md`` for two summaries of the same areas, and the checks that hold on
+    the base and not now.  Only this proves where a gap came from: a recorded gap that the base also
+    shows predates the range; one the base does not show came in with it."""
+    def statuses(summary: dict[str, object]) -> dict[str, str]:
+        return {c["id"]: c["status"] for area in summary["areas"] for c in area["checks"]}  # type: ignore[union-attr]
+
+    current, before = statuses(now), statuses(base)
+    groups: dict[str, list[str]] = {"broke": [], "predates": [], "new": [], "unknown": []}
+    for check_id, status in current.items():
+        old = before.get(check_id)
+        row = f"- {check_id}: now {status}, base {old or 'not reached'}"
+        if status in _HOLDS:
+            if old in ("fail", "known"):
+                groups["new"].append(row)
+        elif status in ("fail", "known"):
+            if old in _HOLDS:
+                groups["broke"].append(row)
+            elif old in ("fail", "known"):
+                groups["predates"].append(row)
+            else:
+                groups["unknown"].append(row)
+    lines = [f"# GUI acceptance: {now.get('head')} against base {base.get('head')}", ""]
+    for key, title in (
+        ("broke", "Holds on the base, not now: came in with the range"),
+        ("predates", "Does not hold on either: predates the range"),
+        ("unknown", "Does not hold now, the base run never reached it: no evidence either way"),
+        ("new", "Holds now, not on the base: added or repaired in the range"),
+    ):
+        lines += [f"## {title}", "", *(groups[key] or ["- none"]), ""]
+    stopped = [f"- {c['id']}: {str(c['detail'])[-300:]}" for area in base["areas"] for c in area["checks"] if c["status"] == "error"]  # type: ignore[union-attr]
+    if stopped:
+        lines += ["## Base areas that stopped early (their later checks are 'not reached')", "", *stopped, ""]
+    return lines, [row.split(":", 1)[0][2:] for row in groups["broke"]]

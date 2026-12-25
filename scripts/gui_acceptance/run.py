@@ -5,6 +5,7 @@
     .venv\\Scripts\\python.exe -m scripts.gui_acceptance --areas search,ui  named areas
     .venv\\Scripts\\python.exe -m scripts.gui_acceptance --all
     .venv\\Scripts\\python.exe -m scripts.gui_acceptance --list
+    ... --base a040a3ad     afterwards run the same areas on that revision's app and compare
 
 Each area starts its own app window and sends it real mouse and keyboard input: leave the mouse and
 keyboard alone while it runs.  Exit code 0: no check failed.  1: a check failed or an area stopped.
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import io
 import json
 import os
 import secrets
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import time
 import traceback
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -30,12 +33,12 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from scripts.gui_acceptance.areas import AREAS, Area, Fixtures, MissingFixture  # noqa: E402
-from scripts.gui_acceptance.checks import AreaResult, Recorder, write_report  # noqa: E402
+from scripts.gui_acceptance.checks import AreaResult, Recorder, compare, write_report  # noqa: E402
 from scripts.gui_acceptance.driver import App, InputRefused  # noqa: E402
 
 EVERYTHING = tuple(AREAS)
 _TEXT = ("text_edit", "text_matrix", "paragraph")
-_EDITS = ("text_edit", "annotate", "objects", "pages", "vector", "file_ops")
+_EDITS = ("text_edit", "annotate", "objects", "pages", "vector", "vector_move", "file_ops")
 #: Path pattern -> areas whose flow runs that code.  Every matching row counts.  A product path that
 #: matches no row runs everything: unknown reach is not "no reach".
 RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -77,9 +80,9 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("model/pdf_object_ops.py", ("objects",)),
     ("controller/object_op_refusals.py", ("objects",)),
     ("model/inline_image_*.py", ("objects",)),
-    ("model/vector_paths/*", ("vector",)),
-    ("view/vector_selection.py", ("vector",)),
-    ("controller/vector_edit_coordinator.py", ("vector",)),
+    ("model/vector_paths/*", ("vector", "vector_move")),
+    ("view/vector_selection.py", ("vector", "vector_move")),
+    ("controller/vector_edit_coordinator.py", ("vector", "vector_move")),
     ("controller/object_probe_*.py", ("vector", "open_view")),
     ("utils/vector_selection_dto.py", ("vector",)),
     ("src/object_probe/*", ("vector", "open_view")),
@@ -105,11 +108,11 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("view/message_boxes.py", ("file_ops", "pages")),
     ("controller/print_coordinator.py", ("file_ops",)),
     ("src/printing/*", ("file_ops",)),
-    ("src/render_worker/*", ("open_view", "search")),
-    ("controller/page_render_coordinator.py", ("open_view",)),
+    ("src/render_worker/*", ("open_view", "search", "region_first")),
+    ("controller/page_render_coordinator.py", ("open_view", "region_first")),
     ("controller/thumbnail_coordinator.py", ("open_view",)),
-    ("model/page_raster.py", ("open_view",)),
-    ("model/page_region_raster.py", ("open_view",)),
+    ("model/page_raster.py", ("open_view", "region_first")),
+    ("model/page_region_raster.py", ("open_view", "region_first")),
     ("view/detachable_tab_bar.py", ("open_view",)),
     ("utils/preferences.py", ("open_view", "ui")),
     ("utils/theme_ids.py", ("open_view", "ui")),
@@ -117,6 +120,19 @@ RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("view/glyph_icons.py", ("ui",)),
     ("view/icons.py", ("ui",)),
     ("view/resources/*", ("ui",)),
+    ("view/dialogs/password.py", ("encrypted",)),
+    ("model/doc_bytes.py", ("encrypted",)),
+    ("model/signed_append_save.py", ("encrypted",)),
+    ("model/*_compaction.py", ("encrypted",)),
+    ("src/render_worker/worker_main.py", ("encrypted",)),
+    ("view/dialogs/ocr.py", ("ocr",)),
+    ("controller/ocr_coordinator.py", ("ocr",)),
+    ("model/tools/ocr_*.py", ("ocr",)),
+    ("model/ocr_layer.py", ("ocr", *_EDITS)),  # taken off and put back around every edit and undo step
+    ("model/ocr_history.py", ("ocr", *_EDITS)),
+    ("utils/ocr_types.py", ("ocr",)),
+    ("view/text_editing.py", ("ime",)),
+    ("view/text_live_strip.py", ("ime",)),
 )
 _PRODUCT = ("model/", "view/", "controller/", "utils/", "src/")
 
@@ -150,7 +166,26 @@ def _git_head() -> str:
     return done.stdout.strip() or "unknown"
 
 
-def run_area(area: Area, out_dir: Path, max_seconds: float) -> tuple[AreaResult, bool]:
+#: What ``--base`` exports from the other revision: the app.  The runner, the checks and the test
+#: files stay the ones of this tree, so both runs are judged by the same checks.
+_APP_PATHS = ("main.py", "model", "view", "controller", "utils", "src")
+
+
+def export_app(rev: str, to: Path) -> str:
+    """Unpack ``rev``'s app code into ``to``; the short hash it resolved to."""
+    done = subprocess.run(["git", "rev-parse", "--short", f"{rev}^{{commit}}"], cwd=REPO, capture_output=True, text=True, check=False)
+    if done.returncode:
+        raise SystemExit(f"--base {rev}: not a revision ({done.stderr.strip()})")
+    packed = subprocess.run(["git", "archive", "--format=zip", rev, "--", *_APP_PATHS], cwd=REPO, capture_output=True, check=False)
+    if packed.returncode:
+        raise SystemExit(f"git archive {rev} failed: {packed.stderr.decode(errors='replace').strip()}")
+    to.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(packed.stdout)) as archive:
+        archive.extractall(to)
+    return done.stdout.strip()
+
+
+def run_area(area: Area, out_dir: Path, max_seconds: float, app_root: Path = REPO) -> tuple[AreaResult, bool]:
     """Run one area on a fresh app.  The result, and whether input was refused (the desktop is not
     usable, so later areas would only repeat the failure)."""
     area_dir = out_dir / area.name
@@ -172,7 +207,7 @@ def run_area(area: Area, out_dir: Path, max_seconds: float) -> tuple[AreaResult,
     with open(area_dir / "host.log", "w", encoding="utf-8") as log:
         host = subprocess.Popen(
             [sys.executable, "-B", "-u", str(Path(__file__).with_name("host.py")), "--run-dir", str(area_dir),
-             "--max-seconds", str(max_seconds), *opens],
+             "--max-seconds", str(max_seconds), "--app-root", str(app_root), *opens],
             cwd=REPO, stdout=log, stderr=subprocess.STDOUT,
             env={**os.environ, **dict(area.env), "GUI_ACCEPTANCE_TOKEN": token, "PYTHONIOENCODING": "utf-8"},
         )
@@ -276,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plan", action="store_true", help="with --changed: print the chosen areas and why, run nothing")
     parser.add_argument("--out", type=Path, help="report directory (default test_artifacts/gui_acceptance/<time>)")
     parser.add_argument("--max-seconds", type=float, default=420.0, help="per area: the app ends itself after this long")
+    parser.add_argument("--base", metavar="REV", help="then run the same areas on REV's app code and write compare.md (doubles the time)")
     args = parser.parse_args(argv)
 
     if args.list:
@@ -315,9 +351,26 @@ def main(argv: list[str] | None = None) -> int:
         "selection": f"--changed {args.changed}" if args.changed else ("--all" if args.all else "--areas"),
         "report_dir": str(out_dir),
     }
+    summary = _run_all(names, out_dir, args.max_seconds, meta, REPO)
+    print(f"\n{summary['verdict']}: {summary['counts']}\nreport: {out_dir / 'report.md'}", flush=True)
+    failed = summary["verdict"] == "FAIL"
+    if args.base:
+        base_dir = out_dir / "base"
+        base_head = export_app(args.base, base_dir / "tree")
+        print(f"\n==== the same areas on {args.base} ({base_head}) ====", flush=True)
+        base_meta = {**meta, "started": datetime.now().isoformat(timespec="seconds"), "head": base_head, "report_dir": str(base_dir)}
+        base = _run_all(names, base_dir, args.max_seconds, base_meta, base_dir / "tree")
+        lines, broke = compare(summary, base)
+        (out_dir / "compare.md").write_text("\n".join(lines), encoding="utf-8")
+        print(f"compare: {out_dir / 'compare.md'}" + (f"\n{len(broke)} check(s) hold on {base_head} and not now: {broke}" if broke else ""), flush=True)
+        failed = failed or bool(broke)
+    return 1 if failed else 0
+
+
+def _run_all(names: list[str], out_dir: Path, max_seconds: float, meta: dict[str, object], app_root: Path) -> dict[str, object]:
     results: list[AreaResult] = []
     for index, name in enumerate(names):
-        result, refused = run_area(AREAS[name], out_dir, args.max_seconds)
+        result, refused = run_area(AREAS[name], out_dir, max_seconds, app_root)
         results.append(result)
         write_report(out_dir, results, meta)
         if refused:
@@ -326,10 +379,7 @@ def main(argv: list[str] | None = None) -> int:
                 skipped.record("completed", "error", "not run: input was refused in an earlier area (locked screen, or another window kept the foreground)")
                 results.append(skipped.result)
             break
-    summary = write_report(out_dir, results, meta)
-    counts = summary["counts"]
-    print(f"\n{summary['verdict']}: {counts}\nreport: {out_dir / 'report.md'}", flush=True)
-    return 1 if summary["verdict"] == "FAIL" else 0
+    return write_report(out_dir, results, meta)
 
 
 if __name__ == "__main__":

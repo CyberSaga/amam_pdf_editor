@@ -29,6 +29,44 @@ def test_a_narrow_file_selects_its_own_areas_in_area_order() -> None:
     assert why == {"search": ["model/tools/search_tool.py"], "file_ops": ["model/tools/watermark_tool.py"]}
 
 
+@pytest.mark.parametrize(
+    ("path", "areas"),
+    [
+        ("view/dialogs/password.py", ["encrypted"]),
+        ("model/doc_bytes.py", ["file_ops", "encrypted"]),
+        ("view/dialogs/ocr.py", ["ocr"]),
+        ("controller/ocr_coordinator.py", ["ocr"]),
+        ("model/tools/ocr_tool.py", ["ocr"]),
+        ("view/text_editing.py", ["text_edit", "text_matrix", "paragraph", "ime"]),
+    ],
+)
+def test_encrypted_ocr_and_ime_files_select_their_areas(path: str, areas: list[str]) -> None:
+    assert areas_for([path])[0] == areas
+
+
+@pytest.mark.parametrize(
+    ("path", "areas"),
+    [
+        ("view/vector_selection.py", ["vector", "vector_move"]),
+        ("controller/vector_edit_coordinator.py", ["vector", "vector_move"]),
+        ("model/vector_paths/move.py", ["vector", "vector_move"]),
+        ("model/page_region_raster.py", ["open_view", "region_first"]),
+        ("model/page_raster.py", ["open_view", "region_first"]),
+        ("controller/page_render_coordinator.py", ["open_view", "region_first"]),
+        ("src/render_worker/protocol.py", ["open_view", "search", "region_first"]),
+    ],
+)
+def test_vector_move_and_region_first_files_select_their_areas(path: str, areas: list[str]) -> None:
+    assert areas_for([path])[0] == areas
+
+
+def test_the_ocr_history_brackets_also_select_the_edits_they_wrap() -> None:
+    """``model/ocr_history.py`` runs around every edit and undo step, also on a page without OCR."""
+    names = areas_for(["model/ocr_history.py"])[0]
+    assert {"ocr", "text_edit", "annotate", "objects", "pages", "vector"} <= set(names)
+    assert names != list(AREAS)
+
+
 def test_a_product_file_no_rule_names_selects_every_area() -> None:
     assert areas_for(["model/brand_new_module.py"])[0] == list(AREAS)
 
@@ -104,3 +142,17 @@ def test_report_fails_on_a_failure_and_passes_on_recorded_gaps_only(gaps: None, 
     assert written["areas"][0]["checks"][0] == {"id": "demo.holds", "status": "pass", "detail": "", "shot": ""}
     text = (tmp_path / "ok" / "report.md").read_text(encoding="utf-8")
     assert "# GUI acceptance: PASS" in text and "demo.old_gap" in text and "demo.never_reached" in text
+
+
+def test_compare_sorts_a_gap_by_what_the_base_shows() -> None:
+    def summary(head: str, **statuses: str) -> dict[str, object]:
+        return {"head": head, "areas": [{"checks": [{"id": f"a.{k}", "status": v, "detail": ""} for k, v in statuses.items()]}]}
+
+    now = summary("new", old_gap="known", fresh_gap="known", added="pass", same="pass", lost="fail")
+    base = summary("old", old_gap="known", fresh_gap="pass", added="fail", same="pass", completed="error")
+    lines, broke = checks.compare(now, base)
+    text = "\n".join(lines)
+    assert broke == ["a.fresh_gap"]
+    assert text.index("a.fresh_gap") < text.index("predates the range") < text.index("a.old_gap")
+    assert text.index("no evidence either way") < text.index("a.lost") < text.index("added or repaired") < text.index("a.added")
+    assert "a.same" not in text
