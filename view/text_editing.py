@@ -2989,11 +2989,7 @@ class TextEditManager:
             return None
         view._finalizing_text_edit = True
         try:
-            result = (
-                self.finalize_text_edit_impl(reason, shift=True)
-                if shift
-                else self.finalize_text_edit_impl(reason, allow_rebuild=allow_rebuild)
-            )
+            result = self.finalize_text_edit_impl(reason, allow_rebuild=allow_rebuild, shift=shift)
             view._last_text_edit_finalize_result = result
             logger.debug(
                 "text edit finalize: reason=%s intent=%s outcome=%s delta=%s",
@@ -3066,15 +3062,7 @@ class TextEditManager:
             return False
         if not self._plan_preview_applies():
             return True
-        text_changed = _normalize_for_edit_compare(
-            editor.toPlainText()
-        ) != _normalize_for_edit_compare(editor.property("original_text") or "")
-        if not (
-            text_changed
-            or _editing_style_changed(view)
-            or _editing_position_changed(view)
-            or _editing_page_changed(view)
-        ):
+        if not self.has_changes():
             return True
         token_of = getattr(editor, "current_plan_token", None)
         return callable(token_of) and token_of() is not None
@@ -3691,16 +3679,9 @@ class TextEditManager:
             settle()
         if _editor_is_composing(editor):
             return True
-        text = editor.toPlainText()
         if getattr(view, "editing_intent", "edit_existing") == "add_new":
-            return bool(text.strip())
-        return bool(
-            _normalize_for_edit_compare(text)
-            != _normalize_for_edit_compare(editor.property("original_text") or "")
-            or _editing_style_changed(view)
-            or _editing_position_changed(view)
-            or _editing_page_changed(view)
-        )
+            return bool(editor.toPlainText().strip())
+        return self.has_changes()
 
     def _teardown_editor(self) -> None:
         """Remove the inline editor and clear every per-session attribute.

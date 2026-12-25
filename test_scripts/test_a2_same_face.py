@@ -2,25 +2,18 @@
 from __future__ import annotations
 
 import io
-import sys
 from array import array
-from pathlib import Path
 
 import fitz
 import pytest
 from fontTools.ttLib import TTFont, newTable
 
-ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / "test_scripts"):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-import a2_paragraph_fixtures as fx  # noqa: E402
-from a2_retypeset_harness import bind, edit  # noqa: E402
-
-from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
-from model.text_commit.paragraph_source import BindRefusal  # noqa: E402
-from model.text_commit.retypeset import plan_retypeset  # noqa: E402
-from model.text_commit.same_face import cut_from, face_name, read_face, same_face  # noqa: E402
+from model.text_commit.fonts import DocumentFontRegistry
+from model.text_commit.paragraph_source import BindRefusal
+from model.text_commit.retypeset import plan_retypeset
+from model.text_commit.same_face import cut_from, face_name, read_face, same_face
+from test_scripts import a2_paragraph_fixtures as fx
+from test_scripts.a2_retypeset_harness import bind, edit
 
 SHOWN = "".join(sorted({c for line in (*fx.ITEM_1, *fx.ITEM_2) for c in line if ord(c) > 0x2000}))
 KAI = "XYZABC+A2TestKai"

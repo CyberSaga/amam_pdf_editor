@@ -195,11 +195,10 @@ def test_preview_and_commit_share_one_candidate_and_undo_redo_are_byte_exact() -
 # ---------------------------------------------------------------- the proof can fail
 
 
-def _tampered(prepared: PreparedEdit, payload: bytes, **changes) -> PreparedEdit:
+def _tampered(prepared: PreparedEdit, payload: bytes) -> PreparedEdit:
     return dataclasses.replace(
         prepared,
         replacement=dataclasses.replace(prepared.replacement, replacement_bytes=payload),
-        **changes,
     )
 
 
@@ -268,7 +267,6 @@ def test_a_non_finite_kern_is_refused(kern: bytes, reason: str) -> None:
 @pytest.mark.skipif(not ARTOFWAR.exists(), reason="local corpus file absent")
 def test_the_owner_case_artofwar_page_4_edits_twice_and_keeps_its_face(tmp_path: Path) -> None:
     source = fitz.open(ARTOFWAR)
-    doc = fitz.open()
     doc = fitz.open("pdf", source.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP))
     source.close()
     engine = TieredCommitEngine(doc)

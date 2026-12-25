@@ -23,6 +23,7 @@ import fitz
 
 from model.rtl_text import contains_rtl
 from model.text_block_parsing import EditableParagraph, EditableSpan
+from model.text_reflow import HANG_MARKS
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,7 @@ _MIN_PROSE_EM = 8.0
 _LEADER = re.compile(r"(?:[.．…·_‥]\s?){5,}\s*[\dIVXLCivxlc]{0,6}\s*$")
 _SENTENCE_END = "。．.！？!?：:"
 _CLOSERS = "」』）〕】》〉\"')]”’"
-_CLOSING_PUNCT = frozenset("、。，．：；！？）」』】〕〉》｝］”’,.;:!?)]}")
+_CLOSING_PUNCT = HANG_MARKS | frozenset(",.;:!?)]}")
 
 _CJK_DIGITS = "〇零一二三四五六七八九十百"
 _MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -77,8 +78,11 @@ def _visible(text: str) -> str:
     return text.translate(_ZERO_WIDTH).strip()
 
 
-def _cjk(char: str) -> bool:
-    code = ord(char)
+def is_cjk(text: str) -> bool:
+    """Starts with a CJK ideograph, kana, full-width form or CJK punctuation."""
+    if not text:
+        return False
+    code = ord(text[0])
     return (
         0x2E80 <= code <= 0x9FFF
         or 0xF900 <= code <= 0xFAFF
@@ -86,11 +90,6 @@ def _cjk(char: str) -> bool:
         or 0xFF00 <= code <= 0xFFEF
         or 0x20000 <= code <= 0x3FFFF
     )
-
-
-def is_cjk(char: str) -> bool:
-    """CJK ideograph, kana, full-width form or CJK punctuation."""
-    return bool(char) and _cjk(char[0])
 
 
 @dataclass(frozen=True)
@@ -106,24 +105,11 @@ class VisualLine:
     size: float
     font: str
     text: str
-    #: Text of the line with the document's own white space (see ``LineText``).
     block_idx: int
 
     @property
     def box(self) -> Rect:
         return (self.x0, self.y0, self.x1, self.y1)
-
-
-@dataclass(frozen=True)
-class LineText:
-    """Text of one visual line with the white space the document paints.
-
-    ``inferred`` holds the offsets of spaces MuPDF inferred from a gap: no
-    glyph paints them.
-    """
-
-    text: str
-    inferred: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -134,7 +120,8 @@ class PageEvidence:
     merges two paragraphs and never splits one.
     """
 
-    line_text: Callable[[VisualLine], LineText | None] | None = None
+    #: Text of a line with the white space the document paints.
+    line_text: Callable[[VisualLine], str | None] | None = None
     owners: Callable[[VisualLine], frozenset[str]] | None = None
     drawings: Callable[[], Sequence[Rect]] | None = None
     _drawn: list[Rect] | None = field(default=None, repr=False)
@@ -164,30 +151,34 @@ def visual_lines(runs: Sequence[EditableSpan]) -> list[VisualLine]:
     for run in runs:
         if (run.text or "").strip():
             by_line.setdefault((run.block_idx, run.line_idx), []).append(run)
+    dominant = {key: _dominant(members) for key, members in by_line.items()}
     groups: list[list[EditableSpan]] = []
+    group_dominant: list[tuple[float, float]] = []  # of ``groups``, index by index
     # Ordinary lines first: a small line needs its host to exist.
-    largest = max((_dominant(m)[1] for m in by_line.values()), default=0.0)
-    for key in sorted(by_line, key=lambda k: (_dominant(by_line[k])[1] < _SMALL * largest, k)):
+    largest = max((size for _base, size in dominant.values()), default=0.0)
+    for key in sorted(by_line, key=lambda k: (dominant[k][1] < _SMALL * largest, k)):
         members = by_line[key]
-        base, size = _dominant(members)
+        base, size = dominant[key]
         x0 = min(float(r.bbox.x0) for r in members)
-        host: list[EditableSpan] | None = None
-        for other in groups:
-            other_base, other_size = _dominant(other)
+        host: int | None = None
+        for at, other in enumerate(groups):
+            other_base, other_size = group_dominant[at]
             if _is_script_of(members, base, size, other, other_base, other_size):
-                host = other
+                host = at
                 break
             if abs(other_base - base) > max(size, other_size) / 3.0:
                 continue
             if x0 >= max(float(r.bbox.x1) for r in other) - _EDGE or max(
                 float(r.bbox.x1) for r in members
             ) <= min(float(r.bbox.x0) for r in other) + _EDGE:
-                host = other
+                host = at
                 break
         if host is None:
             groups.append(list(members))
+            group_dominant.append((base, size))
         else:
-            host.extend(members)
+            groups[host].extend(members)
+            group_dominant[host] = _dominant(groups[host])
     lines = [_visual_line(group) for group in groups]
     lines.sort(key=lambda line: (line.baseline, line.x0))
     return lines
@@ -344,9 +335,9 @@ def _first_word_width(line: VisualLine) -> float:
     width = float(first.bbox.x1) - float(first.bbox.x0)
     if not text:
         return width
-    if not _cjk(text[0]):
+    if not is_cjk(text):
         at = 0
-        while at < len(text) and not _cjk(text[at]) and not text[at].isspace():
+        while at < len(text) and not is_cjk(text[at]) and not text[at].isspace():
             at += 1
         return width * at / len(text)
     at = 1
@@ -362,7 +353,7 @@ def line_is_full(
     measure = column_measure(line, page_lines)
     if measure is None:
         return None
-    latin_gap = 0.0 if _cjk(following.text[:1] or " ") else 0.2 * line.size
+    latin_gap = 0.0 if is_cjk(following.text) else 0.2 * line.size
     return line.x1 + latin_gap + _first_word_width(following) > measure + 0.5
 
 
@@ -380,8 +371,9 @@ class _Group:
     in_columns: bool = False
 
 
-def _eligible(paragraph: EditableParagraph) -> bool:
-    return paragraph.rotation == 0 and not contains_rtl(paragraph.text)
+def _ends_sentence(line: VisualLine) -> bool:
+    """Does the line end with sentence punctuation, closing marks set aside?"""
+    return line.text.rstrip().rstrip(_CLOSERS).endswith(tuple(_SENTENCE_END))
 
 
 def _known_different(a: frozenset[str], b: frozenset[str]) -> bool:
@@ -456,9 +448,10 @@ def _starts_by_indent(
         return False
     if line_is_full(above, line, page_lines) is False:
         return True
-    tail = above.text.rstrip().rstrip(_CLOSERS)
-    return at + 1 < len(group) and group[at + 1].x0 < line.x0 - _EDGE and (
-        tail[-1:] in tuple(_SENTENCE_END)
+    return (
+        at + 1 < len(group)
+        and group[at + 1].x0 < line.x0 - _EDGE
+        and _ends_sentence(above)
     )
 
 
@@ -534,11 +527,7 @@ def _merges(
             for line in (a, b)
         ):
             return False
-    if not owners_a and not owners_b:
-        tail = a.text.rstrip().rstrip(_CLOSERS)
-        if tail[-1:] and tail[-1] in _SENTENCE_END:
-            return False
-    return True
+    return bool(owners_a or owners_b) or not _ends_sentence(a)
 
 
 def _family(font: str) -> str:
@@ -597,7 +586,7 @@ def regroup(
         members = [by_id[rid] for rid in paragraph.run_ids if rid in by_id]
         lines = visual_lines(members) if paragraph.rotation == 0 else []
         page_lines.extend(lines)
-        usable = bool(lines) and _eligible(paragraph)
+        usable = bool(lines) and not contains_rtl(paragraph.text)
         prepared.append((paragraph, lines if usable else None))
 
     groups: list[_Group | EditableParagraph] = []
@@ -647,7 +636,7 @@ def _merge_groups(
             continue
         # Merge into the upper group; its later continuations see the union.
         lower.lines[:0] = upper.lines
-        lower.source = replace(upper.source, run_ids=list(upper.source.run_ids))
+        lower.source = upper.source
         lower.changed = True
         gone.add(id(upper))
     kept: list[_Group | EditableParagraph] = []
@@ -674,15 +663,16 @@ def join_separator(upper: str, lower: str) -> str:
     return " "
 
 
-def compose_text(lines: Sequence[LineText], hard: Sequence[bool] = ()) -> str:
+def compose_text(lines: Sequence[str], hard: Sequence[bool]) -> str:
     """The paragraph's text: painted white space kept, lines joined softly.
 
-    ``hard[i]``: line ``i`` ends with a hard break, written as a newline.
+    ``hard[i]``: line ``i`` ends with a hard break, written as a newline; one
+    entry for every line but the last (:func:`hard_breaks`).
     """
     out = ""
     for at, line in enumerate(lines):
-        text = re.sub(r"\s+", " ", line.text)
-        if at and at <= len(hard) and hard[at - 1]:
+        text = re.sub(r"\s+", " ", line)
+        if at and hard[at - 1]:
             out = out.rstrip() + "\n" + text.lstrip()
         else:
             out += join_separator(out, text) + text
@@ -698,12 +688,12 @@ def hard_breaks(
     ]
 
 
-def _line_text(line: VisualLine, evidence: PageEvidence) -> LineText:
+def _line_text(line: VisualLine, evidence: PageEvidence) -> str:
     if evidence.line_text is not None:
         found = evidence.line_text(line)
-        if found is not None and found.text.strip():
+        if found is not None and found.strip():
             return found
-    return LineText(line.text)
+    return line.text
 
 
 def _number(

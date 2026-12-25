@@ -2,17 +2,10 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import fitz
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from model.pdf_object_ops import _TEXTBOX_OBJECT_SUBJECT, _marker_annots  # noqa: E402
+from model.pdf_object_ops import _TEXTBOX_OBJECT_SUBJECT, _marker_annots
 
 
 def _page(subjects: list[str | None]) -> fitz.Document:

@@ -676,9 +676,15 @@ class EditTextCommand(EditCommand):
         found = getattr(self.outcome, "donors", None)
         return found if isinstance(found, DonorRecord) else None
 
-    def _replay_with_donors(self, donors: DonorRecord, *, inverse: bool) -> None:
-        """Undo: the stream back, then the added fonts out.  Redo: the fonts
+    def _replay(self, *, inverse: bool) -> None:
+        """Apply the retained patch set, with the fonts the commit added.
+
+        Undo: the stream back, then the added fonts out.  Redo: the fonts
         in, then the stream.  Both or neither; raises like a stale replay."""
+        donors = self._donors()
+        if donors is None:
+            self._apply_retained_patchset(inverse=inverse)
+            return
         doc = self._model.doc
         page = doc[self._page_num - 1]
         text = page_text(doc, page)
@@ -909,12 +915,8 @@ class EditTextCommand(EditCommand):
             # defensive refusal keeps mypy honest and mutates nothing.
             return False
         page_idx = self._page_num - 1
-        donors = self._donors()
         try:
-            if donors is not None:
-                self._replay_with_donors(donors, inverse=False)
-            else:
-                self._apply_retained_patchset(inverse=False)
+            self._replay(inverse=False)
         except (StalePlanError, SpliceError, IndexError, ValueError) as exc:
             logger.warning(
                 "EditTextCommand.redo(): tier0 forward patch stale (%s)",
@@ -986,12 +988,8 @@ class EditTextCommand(EditCommand):
         page_num_0based = self._page_num - 1
 
         if self._tier0_inverse_patchset is not None and self._tier0_active:
-            donors = self._donors()
             try:
-                if donors is not None:
-                    self._replay_with_donors(donors, inverse=True)
-                else:
-                    self._apply_retained_patchset(inverse=True)
+                self._replay(inverse=True)
             except (StalePlanError, SpliceError, IndexError, ValueError) as exc:
                 logger.warning(
                     "EditTextCommand.undo(): tier0 inverse patch stale (%s); "

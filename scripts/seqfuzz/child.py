@@ -40,7 +40,7 @@ def main(argv: list[str]) -> int:
         from scripts.seqfuzz import faults, ops
         from scripts.seqfuzz.corpus import CASES
         from scripts.seqfuzz.driver import Driver
-        from scripts.seqfuzz.known import count, known
+        from scripts.seqfuzz.known import known, sort_out
 
         driver = Driver(CASES[spec["case"]], workdir, lean=bool(spec.get("lean")))
         for name in spec.get("faults", ()):
@@ -48,14 +48,7 @@ def main(argv: list[str]) -> int:
         skip = set(spec.get("ignore", ()))
         judge = (lambda v: "ignored" if v.code in skip else None) if spec.get("no_known") else known
         result = driver.run(ops.loads(spec["ops"]), judge)
-        for violation in driver.close():
-            name = judge(violation)
-            if name:
-                count(result["known"], name, violation)
-                continue
-            result["status"] = "violation"
-            result["violations"].append({"signature": violation.signature, "code": violation.code, "kind": violation.kind,
-                                         "at": len(spec["ops"]), "detail": violation.detail})
+        sort_out(result, driver.close(), len(spec["ops"]), judge)
     except BaseException as exc:  # noqa: BLE001 - every way out must leave a result
         result = {**result, "status": "harness", "step": driver.step.label() if driver else "", "error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()[-3000:]}
     (workdir / "result.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")

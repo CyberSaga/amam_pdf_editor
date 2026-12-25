@@ -231,16 +231,14 @@ def strip_marked_watermarks(doc: fitz.Document, watermarks: Iterable[dict]) -> i
         contents = page.get_contents()
         streams = list(dict.fromkeys(contents))  # a page may name one stream twice: it is cut once, and stays named twice
         dropped: set[int] = set()
-        found: dict[int, tuple[list[tuple[int, int]], list[tuple[int, int]]]] = {}
+        found: dict[int, tuple[bytes, list[tuple[int, int]], list[tuple[int, int]]]] = {}
         for xref in streams:
             data = doc.xref_stream(xref) or b""
             if WATERMARK_MARK_KEY in data:
-                found[xref] = _marked_block_ranges(data, wanted)
-        behind_image = {xref: behind for xref, (_proved, behind) in found.items() if behind}
+                found[xref] = (data, *_marked_block_ranges(data, wanted))
+        behind_image = {xref: behind for xref, (_data, _proved, behind) in found.items() if behind}
         cut_behind = bool(behind_image) and _only_text_leaves(doc, page_num, behind_image)
-        for xref in streams:
-            data = doc.xref_stream(xref) or b""
-            proved, behind = found.get(xref, ([], []))
+        for xref, (data, proved, behind) in found.items():
             ranges = proved + behind if cut_behind else proved
             if not ranges:
                 continue

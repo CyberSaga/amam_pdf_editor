@@ -23,7 +23,7 @@ from typing import Any
 
 from scripts.seqfuzz import winproc
 from scripts.seqfuzz.corpus import Case
-from scripts.seqfuzz.known import count
+from scripts.seqfuzz.known import sort_out
 from scripts.seqfuzz.ops import Op
 from scripts.seqfuzz.refmodel import Obs, Outcome, Mark, PageObs, Reference, Violation, Word, changed_pixels, copy_differs, mark_of, words_differ
 
@@ -46,10 +46,6 @@ def _safe(text: str) -> str:
     """A product message without quoted names, paths or digits runs that could carry document content."""
     text = re.sub(r"「[^」]*」|'[^']*'|\"[^\"]*\"", "<…>", str(text))
     return re.sub(r"[A-Za-z]:[\\/][^\s,，。)]*", "<path>", text)[:160]
-
-
-def _view_ref(window: dict[str, Any]) -> weakref.ref:
-    return weakref.ref(window["view"])
 
 
 def pen_width(paints: Iterable[str], widths: Iterable[float]) -> float | None:
@@ -127,8 +123,8 @@ class Driver:
         self.extra: list[Violation] = []
         self.previews: dict[str, tuple[str | None, str]] = {}  # preview session -> (plan token, why there is none)
         self.ocr = _FakeOcr()
-        self.late: Op | None = None
-        self.late_outcome: Outcome | None = None
+        self.late: tuple[Op, Outcome] | None = None  # the recognition whose answer is still under way
+        self.late_from: Any = None  # the controller that a recognition was last started in
         self.submitted: list[str] = []
         self.moved: list[weakref.ref] = []  # the views of the windows that moved tabs opened
         self.counter = 0
@@ -315,7 +311,7 @@ class Driver:
         for number in self.case.pages:
             pages[number] = page = page_obs(doc[number - 1])
             if any(number in mark.pages for mark in marks):
-                true = page_obs(self._true_page(number))
+                true = page_obs(self._true_page(number), drawings=False)
                 pages[number] = replace(page, marked=true.pixels, marked_words=true.words)
                 count, top = changed_pixels(raster(model.get_page_pixmap(number, page.scale)), true.pixels)
                 if count:
@@ -330,7 +326,7 @@ class Driver:
             try:
                 obs.repaired = bool(copy.is_repaired)
                 for number, page in pages.items() if len(copy) == len(doc) else ():
-                    if differs := copy_differs(page, page_obs(copy[number - 1])):
+                    if differs := copy_differs(page, page_obs(copy[number - 1], drawings=False)):
                         self._bad("STALE_WORKER", f"page {number} of the workers' copy: {differs}")
                 if len(copy) != len(doc) or tokens_elsewhere(copy, pages) != obs.elsewhere:
                     self._bad("STALE_WORKER", f"the workers' copy has {len(copy)} of {len(doc)} pages, or other recognised lines on those not observed")
@@ -424,24 +420,12 @@ class Driver:
             rows.append({"at": position, "op": step.label(), "state": state, "note": _safe(out.skipped or out.refused),
                          "ocr": len(seen.tokens) if seen else None,  # recognised lines in the document after the step
                          **({"rebuilt": not out.keeps_look} if step.kind == "text_edit" and out.applied else {}), **winproc.usage()})
-            new = []
-            for violation in found:
-                name = known(violation)
-                if name:
-                    count(report["known"], name, violation)
-                else:
-                    new.append({"signature": violation.signature, "code": violation.code, "kind": violation.kind,
-                                "at": position, "detail": violation.detail})
-            if new:
-                report.update(status="violation", violations=new)
-            return bool(new)
+            return sort_out(report, found, position, known)
 
         self._clear()
         self.reference = Reference(self.observe())
         opening = self._step_findings(self.step, Outcome(applied=True))
-        if opening:
-            report.update(status="violation", violations=[
-                {"signature": f"{v.code}/open", "code": v.code, "kind": "open", "at": -1, "detail": v.detail} for v in opening])
+        if sort_out(report, [replace(v, kind="open") for v in opening], -1, lambda _v: None):  # none is on record here
             return report
         for position, step in enumerate(ops):
             self.step = step
@@ -452,12 +436,12 @@ class Driver:
             if judge(position, step, out):
                 return report
             if carried is not None and self.late is carried:
-                self.step = carried
+                self.step = carried[0]
                 self._clear()
-                if judge(position, carried, self._carry_out(self._land_late)):
+                if judge(position, self.step, self._carry_out(self._land_late)):
                     return report
         if self.late is not None:
-            self.step = self.late
+            self.step = self.late[0]
             self._clear()
             judge(len(ops), self.step, self._carry_out(self._land_late))
         return report
@@ -701,8 +685,9 @@ class Driver:
         from utils.ocr_types import OcrRequest, OcrSpan
 
         number = self._page(step)
+        request = OcrRequest(page_indices=(number - 1,), languages=("en",))
         if self.late is not None:  # the app allows one recognition at a time
-            self._product(self.controller.start_ocr, OcrRequest(page_indices=(number - 1,), languages=("en",)))
+            self._product(self.controller.start_ocr, request)
             return Outcome(refused=self._refusal(), page=number)
         rect = self.model.doc[number - 1].rect
         tokens: dict[str, tuple[float, ...]] = {}
@@ -719,14 +704,14 @@ class Driver:
         late = step.variant == "late"
         if late:
             self.ocr.gate.clear()
-        self._product(self.controller.start_ocr, OcrRequest(page_indices=(number - 1,), languages=("en",)))
+        self._product(self.controller.start_ocr, request)
         if self.controller._ocr_coordinator._ocr_thread is None:
             self.ocr.gate.set()
             out.refused = self._refusal()
             return out
         self.late_from = self.controller
         if late:
-            self.late, self.late_outcome = step, out
+            self.late = step, out
             return Outcome(page=number)
         return self._ocr_answered(out)
 
@@ -739,8 +724,7 @@ class Driver:
         return out
 
     def _land_late(self) -> Outcome:
-        out, self.late, self.late_outcome = self.late_outcome, None, None
-        assert out is not None
+        (_, out), self.late = self.late, None
         self.ocr.gate.set()
         return self._ocr_answered(out)
 
@@ -829,7 +813,7 @@ class Driver:
         if not fresh or fresh[-1]["model"].doc is None:
             return Outcome(refused=self._refusal())
         self.window = fresh[-1]
-        self.moved.append(_view_ref(self.window))
+        self.moved.append(weakref.ref(self.view))
         self._adopt()
         return Outcome(applied=True)
 

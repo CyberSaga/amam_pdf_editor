@@ -1,35 +1,22 @@
 """Who owns the text of a tagged page, and pages Tier 2R does not touch."""
 from __future__ import annotations
 
-import sys
 from dataclasses import replace
-from pathlib import Path
 
 import fitz
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / "test_scripts"):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-import a2_paragraph_fixtures as fx  # noqa: E402
-from a2_retypeset_harness import bind, targets  # noqa: E402
-
-from model.text_commit import page_pass  # noqa: E402
-from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
-from model.text_commit.paragraph_source import BindRefusal, bind_paragraph  # noqa: E402
-from model.text_commit.struct_owners import (  # noqa: E402
+from model.text_commit import page_pass
+from model.text_commit.fonts import DocumentFontRegistry
+from model.text_commit.paragraph_source import BindRefusal, bind_paragraph
+from model.text_commit.struct_owners import (
     closure_digest,
     owner_chains,
     paragraph_owner,
 )
-
-
-def _element(doc: fitz.Document, mcid: int) -> int:
-    return next(
-        x for x in range(1, doc.xref_length())
-        if doc.xref_get_key(x, "S")[1] != "null" and doc.xref_get_key(x, "K")[1] == f"[{mcid}]"
-    )
+from test_scripts import a2_paragraph_fixtures as fx
+from test_scripts.a2_paragraph_fixtures import struct_element
+from test_scripts.a2_retypeset_harness import bind, targets
 
 
 def _root(doc: fitz.Document) -> int:
@@ -46,12 +33,12 @@ def test_every_sequence_leads_to_its_paragraph() -> None:
         assert set(chains) == set(range(len(chains))) and len(chains) > 4
         for mcid, chain in chains.items():
             assert [node.kind for node in chain] == ["P", "Document"]
-            assert paragraph_owner(chain) == _element(doc, mcid)
+            assert paragraph_owner(chain) == struct_element(doc,mcid)
 
 
 def test_a_private_name_means_what_the_role_map_says() -> None:
     with fx.build(fx.list_page()) as doc:
-        element = _element(doc, 2)
+        element = struct_element(doc,2)
         doc.xref_set_key(element, "S", "/Beschriftung")
         assert paragraph_owner(owner_chains(doc, doc[0])[2]) is None
         doc.xref_set_key(_root(doc), "RoleMap", "<</Beschriftung/Mine/Mine/LI/Loop/Loop>>")
@@ -69,7 +56,7 @@ def test_a_damaged_tree_ends_the_walk(damage: str) -> None:
         elif damage == "no_parents":
             doc.xref_set_key(_root(doc), "ParentTree", "null")
         else:
-            element = _element(doc, 2)
+            element = struct_element(doc,2)
             doc.xref_set_key(element, "P", f"{element} 0 R")
             assert [n.xref for n in owner_chains(doc, doc[0])[2]] == [element]
             return
@@ -87,7 +74,7 @@ def test_the_digest_follows_meaning_not_object_numbers() -> None:
         assert _digest(doc) != before
         doc.xref_set_key(top, "K", "[" + " ".join(f"{k} 0 R" for k in kids) + "]")
         assert _digest(doc) == before
-        doc.xref_set_key(_element(doc, 3), "Lang", "(en)")
+        doc.xref_set_key(struct_element(doc,3), "Lang", "(en)")
         assert _digest(doc) != before
 
 
@@ -95,7 +82,7 @@ def test_the_digest_follows_meaning_not_object_numbers() -> None:
 def test_text_tied_to_something_else_is_not_reset(kind: str) -> None:
     with fx.build(fx.list_page()) as doc:
         bind(doc, "1.")
-        doc.xref_set_key(_element(doc, 3), "S", f"/{kind}")
+        doc.xref_set_key(struct_element(doc,3), "S", f"/{kind}")
         with pytest.raises(BindRefusal) as caught:
             bind(doc, "1.")
     assert caught.value.reason == "linked_owner"

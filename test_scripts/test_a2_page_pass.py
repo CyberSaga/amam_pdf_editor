@@ -1,17 +1,12 @@
 """Tier 2R page pass: every glyph bound to its bytes, in five stream shapes."""
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import fitz
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import a2_paragraph_fixtures as fx  # noqa: E402
-
-from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
-from model.text_commit.page_pass import build_page_pass  # noqa: E402
+from model.text_commit.fonts import DocumentFontRegistry
+from model.text_commit.page_pass import build_page_pass
+from test_scripts import a2_paragraph_fixtures as fx
 
 
 def analyse(doc: fitz.Document):

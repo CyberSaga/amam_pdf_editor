@@ -72,8 +72,6 @@ def numbered_blocks(
 
 def indexed_blocks(page: fitz.Page) -> dict[int, dict]:
     """The page's ``dict`` blocks under the block indexes the text index gives them."""
-    if not _has_ocr_layer(page):
-        return dict(enumerate(content_text(page, "dict", flags=0).get("blocks", [])))
     textpage = content_textpage(page, 0)
     blocks_raw = content_text(page, "dict", textpage=textpage).get("blocks", [])
     return {index: block for _position, index, block in numbered_blocks(page, textpage, blocks_raw)}

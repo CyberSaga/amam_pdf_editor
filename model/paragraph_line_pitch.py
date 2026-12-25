@@ -18,7 +18,7 @@ from model.edit_commands import EditTextResult
 from model.pdf_object_ops import textbox_page_words
 from model.text_block_parsing import EditableParagraph
 from model.text_commit import tier2r
-from model.text_commit.dto import CommitOutcome, CommitStatus, RejectReason
+from model.text_commit.dto import RejectReason, rejected_commit_outcome
 from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.same_face import read_face
 
@@ -122,11 +122,7 @@ def set_line_spacing(
 
 
 def _refused(model: PDFModel, reason: str) -> EditTextResult:
-    model.last_commit_outcome = CommitOutcome(
-        status=CommitStatus.REJECTED, tier=None, fallback_chain=(f"tier2r:{reason}",),
-        warnings=(), font_outcomes=(), verified_properties=(), degraded_reason=reason,
-        allows_external_reflow=False,
-    )
+    model.last_commit_outcome = rejected_commit_outcome(reason, tier="tier2r")
     return EditTextResult.REJECTED
 
 

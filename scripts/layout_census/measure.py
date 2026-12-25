@@ -21,13 +21,13 @@ from model.text_commit import marked_content as mc
 from model.text_commit.inspect import _origin_in_page_space, read_page_streams
 from model.text_commit.replay import DEFAULT_MAX_REPLAY_BYTES, PageReplay, ShowOp, replay_page_streams
 from model.text_commit.transforms import page_visual_frame_or_none
-from scripts.layout_census.bodies import PageScan, ShowRef, attach_replay, scan_streams
+from scripts.layout_census.bodies import ShowRef, attach_replay, scan_streams
 from scripts.layout_census.grouping import Barrier, Group, PageLines, hard_break, merge_refusal, regroup
 from scripts.layout_census.lines import (
     Glyph,
     Line,
+    body_start,
     cluster_lines,
-    first_token,
     fullness,
     is_cjk,
     marker_class,
@@ -150,7 +150,7 @@ class _PageMeasure:
         barrier = self._drawing_between()
         geometric = regroup(page, today, frozen, owners=False, barrier=barrier)
         tagged = regroup(page, today, frozen, owners=True, barrier=barrier)
-        self._page_facts(record, page, today, frozen, scan, replay)
+        self._page_facts(page, today, frozen)
         record["split"], record["merge"] = tagged.splits, tagged.merges
         record["split_geo"], record["merge_geo"] = geometric.splits, geometric.merges
         record["refused_geo"] = geometric.refusals
@@ -209,7 +209,7 @@ class _PageMeasure:
         self.record["lines_rtl"] = rtl
         today = {}
         for para, members_ in glyphs.items():
-            lines = cluster_lines(self._without_overprint(para, members_), para, block_of[para])
+            lines = cluster_lines(self._without_overprint(para, members_), para)
             if lines:
                 today[para] = lines
         per_block = Counter(block_of[para] for para in today)
@@ -335,10 +335,10 @@ class _PageMeasure:
 
         return between
 
-    def _page_facts(self, record: dict, page: PageLines, today: dict[str, list[Line]], frozen: set[str], scan: PageScan, replay: PageReplay) -> None:
-        lines = page.lines
-        record["has_form"] = replay.has_xobject_invocation
-        record["streams"] = len(replay.stream_xrefs)
+    def _page_facts(self, page: PageLines, today: dict[str, list[Line]], frozen: set[str]) -> None:
+        record, scan, lines = self.record, self.scan, page.lines
+        record["has_form"] = self.replay.has_xobject_invocation
+        record["streams"] = len(self.replay.stream_xrefs)
         record["bodies"] = len(scan.bodies)
         record["bodies_ok"] = sum(1 for body in scan.bodies if body.shows and not body.clauses)
         record["bodies_with_shows"] = sum(1 for body in scan.bodies if body.shows)
@@ -409,7 +409,7 @@ class _PageMeasure:
                         users[self.refs[seq].body].add(index)
         starts = []
         for group in groups:
-            if len(group.lines) >= 3 and alignment(group.lines, _body_start(group.lines[0]), marker_class(group.lines[0]) is not None, ())[0]:
+            if len(group.lines) >= 3 and alignment(group.lines, body_start(group.lines[0]), marker_class(group.lines[0]) is not None, ())[0]:
                 starts.append((group.lines[1].x0, group))
         return [self._paragraph(page, group, users, starts) for group in groups]
 
@@ -444,7 +444,7 @@ class _PageMeasure:
             clauses.add("para:type3")
         labelled = marker_class(lines[0]) is not None or lines[0].label_tag
         neighbours = [x for x, other in starts if other is not group and any(x_overlap(a, b) > 0 for a in lines for b in other.lines)]
-        anchored, shape = alignment(lines, _body_start(lines[0]) if labelled else lines[0].x0, labelled, neighbours)
+        anchored, shape = alignment(lines, body_start(lines[0]) if labelled else lines[0].x0, labelled, neighbours)
         if not anchored:
             clauses.add(f"align:{shape}")
         box = fitz.Rect(min(line.x0 for line in lines), lines[0].y - lines[0].size, max(line.x1 for line in lines), lines[-1].y + 0.3 * lines[-1].size)
@@ -489,17 +489,6 @@ class _PageMeasure:
                 exact_pitch=max(steps) - min(steps) <= 0.1,
             )
         return out
-
-
-def _body_start(line: Line) -> float:
-    """x of the first body glyph: after the marker and its gap when the line has one."""
-    if marker_class(line) is None:
-        return line.x0
-    token, more = first_token(line)
-    if not more:
-        return line.x0
-    rest = [g for g in line.content[len(token) :] if not g.space]
-    return rest[0].x if rest else line.x0
 
 
 def _satellites(lines: list[Line]) -> list[Line]:

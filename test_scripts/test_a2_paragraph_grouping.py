@@ -1,26 +1,22 @@
 """Paragraph grouping (design part A): positive shapes and negative controls."""
 from __future__ import annotations
 
-import sys
 from dataclasses import replace
-from pathlib import Path
 
 import fitz
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import a2_paragraph_fixtures as fx  # noqa: E402
-
-from model.page_content_text import content_text  # noqa: E402
-from model.paragraph_evidence import page_evidence  # noqa: E402
-from model.paragraph_grouping import (  # noqa: E402
+from model.page_content_text import content_text
+from model.paragraph_evidence import page_evidence
+from model.paragraph_grouping import (
     join_separator,
     list_marker,
     regroup,
     visual_lines,
 )
-from model.text_block import extract_page_entry  # noqa: E402
-from model.text_block_parsing import EditableSpan  # noqa: E402
+from model.text_block import extract_page_entry
+from model.text_block_parsing import EditableSpan
+from test_scripts import a2_paragraph_fixtures as fx
 
 H = fx.HEIGHT
 

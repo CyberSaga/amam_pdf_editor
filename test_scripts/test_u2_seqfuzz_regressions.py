@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 
 import pytest
 
@@ -66,19 +67,28 @@ EVERY_OPERATION = [
     op("text_edit", 0, 0.3), op("vector_delete", 0, 0.4), op("table_delete"), op("rotate", 1),
     *[op("undo")] * 4, *[op("redo")] * 4, op("watermark", 0, 0.5), SAVE, REOPEN]
 
+
+@cache
+def _every_operation() -> dict:
+    """``EVERY_OPERATION`` in the app, run once for the two tests that read the result."""
+    return run_sequence("synthetic", EVERY_OPERATION, timeout=240)
+
+
+def _skip_without(*cases: str) -> pytest.MarkDecorator:
+    """Goes with ``needs_fixtures``: skipped where the source file of one of ``cases`` is missing."""
+    return pytest.mark.skipif(not all(CASES[case].available for case in cases), reason="test_files/ is not in the repository")
+
+
 MUST_HOLD = [
     # a fill under a pen the app does not know (its index says NaN): deleted and checked, not a harness error
-    pytest.param("layout", [op("vector_delete", 0, 0.901), op("undo"), op("redo")], marks=[
-        pytest.mark.needs_fixtures,
-        pytest.mark.skipif(not CASES["layout"].available, reason="test_files/ is not in the repository")]),
+    pytest.param("layout", [op("vector_delete", 0, 0.901), op("undo"), op("redo")],
+                 marks=[pytest.mark.needs_fixtures, _skip_without("layout")]),
     # an edit in place whose new text has fewer letters than the old one and is wider
-    pytest.param("streams", [op("rotate"), op("text_edit", 0, 0.411, "rebuild")], marks=[
-        pytest.mark.needs_fixtures,
-        pytest.mark.skipif(not CASES["streams"].available, reason="test_files/ is not in the repository")]),
+    pytest.param("streams", [op("rotate"), op("text_edit", 0, 0.411, "rebuild")],
+                 marks=[pytest.mark.needs_fixtures, _skip_without("streams")]),
     # the save cleans the page that got the OCR text, and a fill that an empty clip hides goes: nothing the user can see
-    pytest.param("layout", [op("ocr_apply", 0, 0.559), op("save_reopen", variant="save_as"), op("rotate")], marks=[
-        pytest.mark.needs_fixtures,
-        pytest.mark.skipif(not CASES["layout"].available, reason="test_files/ is not in the repository")]),
+    pytest.param("layout", [op("ocr_apply", 0, 0.559), op("save_reopen", variant="save_as"), op("rotate")],
+                 marks=[pytest.mark.needs_fixtures, _skip_without("layout")]),
     # every operation, undone and redone, then saved and read back
     ("synthetic", EVERY_OPERATION),
     # an encrypted file keeps its encryption dictionary through edits, a moved tab and two saves
@@ -182,7 +192,7 @@ def test_ocr_text_does_not_stop_the_other_undos(ops):
 
 @pytest.mark.parametrize("case, ops", MUST_HOLD, ids=lambda v: v if isinstance(v, str) else f"{len(v)}-steps")
 def test_a_sequence_that_must_hold(case, ops):
-    result = run_sequence(case, ops, timeout=240)
+    result = _every_operation() if ops is EVERY_OPERATION else run_sequence(case, ops, timeout=240)
     assert result["status"] == "ok", result.get("trace") or result["violations"]
     assert ops[0] not in (OVER_THE_DIAGONAL[0], OVER_THE_TEXT) or [r["state"] for r in result["steps"]] == ["applied"] * 2
 
@@ -232,7 +242,7 @@ def test_a_rebuild_keeps_the_drawings_beside_the_edited_text(tmp_path, neighbour
 
 def test_every_operation_reaches_the_document():
     """A clean run proves nothing about an operation the app never carried out."""
-    result = run_sequence("synthetic", EVERY_OPERATION, timeout=240)
+    result = _every_operation()
     detach = run_sequence("synthetic", [op("ocr_apply"), op("tab_detach")], timeout=240)
     done = {row["op"].partition("@")[0].partition(":")[0] for row in (*result["steps"], *detach["steps"]) if row["state"] == "applied"}
     assert done == set(KINDS)
@@ -312,7 +322,7 @@ def test_an_old_image_of_a_page_with_a_watermark_is_caught(ops):
 
 
 @pytest.mark.needs_fixtures
-@pytest.mark.skipif(not CASES["office"].available, reason="test_files/ is not in the repository")
+@_skip_without("office")
 def test_recognised_text_on_a_page_outside_the_arena_is_caught():
     """The next page of ``office`` is one that no operation aims at."""
     found = _signature_of_the_unfiltered_run("office", [op("ocr_apply", 0, 0.5)], faults=("ocr_lands_on_two_pages",))
@@ -320,7 +330,7 @@ def test_recognised_text_on_a_page_outside_the_arena_is_caught():
 
 
 @pytest.mark.needs_fixtures
-@pytest.mark.skipif(not CASES["cad_rotated"].available, reason="test_files/ is not in the repository")
+@_skip_without("cad_rotated")
 def test_a_rotation_that_leaves_a_blank_page_is_caught_where_there_is_no_text():
     ops = [op("rotate", variant="180"), SAVE]
     result = run_sequence("cad_rotated", ops, faults=("rotate_clears_the_page",), timeout=240)
@@ -335,7 +345,7 @@ SMALL_CHANGES = {
 
 
 @pytest.mark.needs_fixtures
-@pytest.mark.skipif(not all(CASES[case].available for case in SMALL_CHANGES), reason="test_files/ is not in the repository")
+@_skip_without(*SMALL_CHANGES)
 def test_a_screen_that_still_shows_the_old_page_is_caught_however_small_the_change():
     def found(case: str, *faults: str) -> str | None:
         return _signature_of_the_unfiltered_run(case, SMALL_CHANGES[case], faults=faults)

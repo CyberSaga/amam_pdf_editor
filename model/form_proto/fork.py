@@ -20,20 +20,18 @@ import fitz
 
 from model.form_proto.topology import (
     DoCall,
-    Link,
     Occurrence,
     TopologyLimit,
     decode_name,
     dict_items,
     object_items,
     page_resources,
-    page_streams,
     read_content,
     reference,
     resolve,
     walk_page,
 )
-from model.text_commit.inspect import document_has_a_signed_signature
+from model.text_commit.inspect import document_has_a_signed_signature, read_page_streams
 from model.vector_paths import commit_state as cs
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
 
@@ -65,7 +63,7 @@ class ForkResult:
 
 def refusal(doc: fitz.Document, occurrence: Occurrence) -> FormEditRefused | None:
     """Why ``occurrence`` cannot be forked on this document state, or ``None``."""
-    trailer = dict_items(doc, _trailer(doc)) or {}
+    trailer = dict_items(doc, xref_object_exact(doc, -1)) or {}
     if "/Encrypt" in trailer:
         return FormEditRefused("encrypted")
     if document_has_a_signed_signature(doc):
@@ -129,19 +127,17 @@ def fork_occurrence(doc: fitz.Document, occurrence: Occurrence, new_leaf: bytes)
             name = _fresh_name(doc, items.get("/Resources"), created[-1])
             original = doc.xref_stream(source) or b""
             content = _renamed(original, below.name, below.name_span, name)
-            kept = _with_xobject(doc, items.get("/Resources"), name, created[-1], drop=below.name)
-            if not _unused_now(links[level].form.content.calls, links[level + 1]) or _needed_below(doc, [kept], below.name):
-                kept = _with_xobject(doc, items.get("/Resources"), name, created[-1], drop=None)
-            items["/Resources"] = kept
+            calls = links[level].form.content.calls
+            items["/Resources"] = _rebound(doc, items.get("/Resources"), calls, below.name, name, created[-1])
         copy = _new_stream(doc, items, content)
         created.append(copy)
         forked.append((source, copy))
 
     call = links[0].call
-    page_calls = walk_page(doc, occurrence.page_index).direct.calls
-    _, resources = page_resources(doc, occurrence.page_xref)
+    resources = page_resources(doc, occurrence.page_xref)
     name = _fresh_name(doc, resources, created[-1])
-    streams = page_streams(doc, doc[occurrence.page_index])
+    streams = read_page_streams(doc, doc[occurrence.page_index])
+    page_calls = read_content(streams).calls
     old_stream, data = streams[call.stream_index]
     if old_stream != call.stream_xref:
         raise FormEditRefused("stale", "the page's streams moved")
@@ -150,9 +146,7 @@ def fork_occurrence(doc: fitz.Document, occurrence: Occurrence, new_leaf: bytes)
     listed = _content_references(doc, occurrence.page_xref)  # as written: a reference carries its generation
     listed[call.stream_index] = f"{new_stream} 0 R"
     # the page gets its own direct /Resources: an inherited or shared dictionary is read, never written
-    own = _with_xobject(doc, resources, name, forked[-1][1], drop=call.name)
-    if not _unused_now(page_calls, links[0]) or _needed_below(doc, [own, *_appearances(doc, occurrence.page_xref)], call.name):
-        own = _with_xobject(doc, resources, name, forked[-1][1], drop=None)
+    own = _rebound(doc, resources, page_calls, call.name, name, forked[-1][1], _appearances(doc, occurrence.page_xref))
     xref_set_key_exact(doc, occurrence.page_xref, "Resources", own)
     refs = " ".join(listed)
     xref_set_key_exact(doc, occurrence.page_xref, "Contents", refs if len(listed) == 1 else f"[{refs}]")
@@ -203,10 +197,6 @@ def orphaned(doc: fitz.Document, result: ForkResult) -> tuple[int, ...]:
 # ------------------------------------------------------------------------------------------------- writing
 
 
-def _trailer(doc: fitz.Document) -> str:
-    return xref_object_exact(doc, -1)
-
-
 def _content_references(doc: fitz.Document, page_xref: int) -> list[str]:
     """The page's content streams as the file writes them (``76 1 R``), in order."""
     text = object_items(doc, page_xref).get("/Contents")
@@ -241,9 +231,16 @@ def _fresh_name(doc: fitz.Document, resources: str | None, seed: int) -> str:
     return name
 
 
-def _unused_now(calls: tuple[DoCall, ...], link: Link) -> bool:
-    """The container itself invoked the name only at the forked ``Do``."""
-    return sum(call.name == link.call.name for call in calls) == 1
+def _rebound(
+    doc: fitz.Document, resources: str | None, calls: tuple[DoCall, ...], old: str, new: str, xref: int,
+    extra: Iterable[str] = (),
+) -> str:
+    """The container's ``resources`` with ``new`` -> ``xref``.  ``old`` goes only when the container (``calls``) invoked it
+    at the forked ``Do`` alone and nothing reachable from the result or from ``extra`` still needs it."""
+    kept = _with_xobject(doc, resources, new, xref, drop=old)
+    if sum(call.name == old for call in calls) == 1 and not _needed_below(doc, [kept, *extra], old):
+        return kept
+    return _with_xobject(doc, resources, new, xref, drop=None)
 
 
 def _appearances(doc: fitz.Document, page_xref: int) -> list[str]:

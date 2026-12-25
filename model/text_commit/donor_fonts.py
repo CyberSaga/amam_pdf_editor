@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import fitz
 
-from model.text_commit.cid_fonts import PdfRef
+from model.text_commit.cid_fonts import PdfRef, resolve_descendant
 from model.text_commit.fonts import FontCapability
 from model.text_commit.inspect import (
     _ContentWalker,
@@ -146,14 +146,12 @@ def _installed(
 def _descriptor_number(
     doc: fitz.Document, capability: FontCapability, key: str, default: int
 ) -> int:
-    path = "DescendantFonts" if capability.subtype == "Type0" else ""
     try:
-        owner = capability.font_xref
-        if path:
-            kind, value = doc.xref_get_key(owner, path)
-            if kind == "xref":
-                value = xref_object_exact(doc, int(value.split()[0]))
-            owner = int(value.strip("[] \n").split()[0])
+        owner: int | None = capability.font_xref
+        if capability.subtype == "Type0":
+            owner, _descendant = resolve_descendant(doc, capability.font_xref)
+        if owner is None:
+            return default
         kind, value = doc.xref_get_key(owner, f"FontDescriptor/{key}")
         return round(float(value)) if kind in {"int", "float", "real"} else default
     except _UNREADABLE:

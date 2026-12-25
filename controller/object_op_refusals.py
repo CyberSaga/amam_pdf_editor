@@ -61,6 +61,16 @@ def history_refusal_sentence(reason: ObjectOpRefusal, direction: str) -> str:
         sentence = sentence.replace("復原", "重做")
     return sentence
 
+
+def vector_refusal_sentence(reason: ObjectOpRefusal, *, moving: bool) -> str | None:
+    """The sentence for a refused vector delete, or move (``moving``: 沒有移動 where the delete wording says 沒有刪除);
+    ``None`` for an unknown reason."""
+    sentence = REASON_SENTENCES.get(reason)
+    if sentence is not None and moving:
+        sentence = sentence.replace("沒有刪除", "沒有移動")
+    return sentence
+
+
 _VERBS: dict[str, str] = {
     "move": "移動",
     "resize": "調整大小",

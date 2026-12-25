@@ -21,6 +21,7 @@ Vocabulary
 """
 from __future__ import annotations
 
+import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -219,14 +220,6 @@ def _fits(
     return line_hangs(tokens, start, end, available, frame, last_of_segment)
 
 
-def segment_end(tokens: Sequence[Token], start: int) -> int:
-    """End of the segment that holds ``start``: the next hard break."""
-    at = start + 1
-    while at < len(tokens) and not tokens[at].hard:
-        at += 1
-    return at
-
-
 def units(tokens: Sequence[Token], start: int, end: int) -> list[tuple[int, int]]:
     """Legal-break units of ``[start, end)``."""
     cuts = [start]
@@ -341,14 +334,6 @@ _VARY = 0.05
 _MIN_BASELINE_PAIRS = 3
 
 
-def _median(values: Sequence[float]) -> float:
-    ordered = sorted(values)
-    middle = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[middle]
-    return (ordered[middle - 1] + ordered[middle]) / 2.0
-
-
 def detect_justification(
     tokens: Sequence[Token],
     lines: Sequence[SourceLine],
@@ -375,12 +360,12 @@ def detect_justification(
             for i in pairs(line):
                 pool.setdefault(classes[i] or "", []).append(i)
     base = {
-        name: _median([tokens[i].lead for i in found])
+        name: statistics.median([tokens[i].lead for i in found])
         for name, found in pool.items()
         if len(found) >= _MIN_BASELINE_PAIRS
     }
     base_tracking = {
-        name: _median([tracking[i] for i in pool[name]]) for name in base
+        name: statistics.median([tracking[i] for i in pool[name]]) for name in base
     }
     for name in ("cjk", "space"):
         if name not in base and _varies(name, lines, pairs, tokens, classes):

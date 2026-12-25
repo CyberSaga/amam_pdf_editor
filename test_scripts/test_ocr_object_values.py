@@ -27,12 +27,14 @@ from test_scripts.test_ocr_history import (  # noqa: E402
     TIERS,
     add_textbox,
     assert_ocr,
+    content,
     edit,
     hits,
+    new_model,
     ocr,
     snapshot_edit,
 )
-from test_scripts.test_ocr_history_edges import layer_writes_are_gated, new_model, rebuild, recorded  # noqa: E402, F401
+from test_scripts.test_ocr_history_edges import layer_writes_are_gated, rebuild, recorded  # noqa: E402, F401
 from test_scripts.test_vector_history_candidate import _delete, _open, _raw_pdf  # noqa: E402
 from utils.pdf_object_source import xref_object_exact  # noqa: E402
 
@@ -104,14 +106,19 @@ def m(shape, tmp_path):
     model.close()
 
 
+def content_parts(page: pikepdf.Page) -> list:
+    """The streams of ``/Contents``, one or an array of them."""
+    contents = page.obj.Contents
+    return list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+
+
 def others_read(path: Path) -> list[str]:
     """What pypdf extracts, and the decoded content qpdf reaches from the page, Forms included."""
     with pypdf.PdfReader(str(path)) as reader:
         texts = [reader.pages[0].extract_text()]
     with pikepdf.open(str(path)) as pdf:
         page = pdf.pages[0]
-        contents = page.obj.Contents
-        parts = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+        parts = content_parts(page)
         assert all(isinstance(part, pikepdf.Stream) for part in parts), parts
         fonts = page.resources.Font
         assert all(font.Type == "/Font" for font in fonts.values())
@@ -257,16 +264,12 @@ def test_a_vector_delete_settles_on_the_real_objects(tmp_path, ends):
             assert model.command_manager.redo() is True, model.last_object_op_refusal
         if ends == "cleared":
             assert model.clear_ocr_layer(1) is True and model.clear_ocr_layer(2) is True
-        shown = [
-            b"\n".join(model.doc.xref_stream(x) for x in page.get_contents() if "/AMAMOCR" not in model.doc.xref_object(x))
-            for page in model.doc
-        ]
+        shown = [b"\n".join(content(model.doc, number)) for number in range(len(model.doc))]
         out = tmp_path / "out.pdf"
         model.save_as(str(out))
         with pikepdf.open(str(out)) as pdf:
             for page, own in zip(pdf.pages, shown, strict=True):
-                contents = page.obj.Contents
-                parts = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+                parts = content_parts(page)
                 assert all(isinstance(part, pikepdf.Stream) for part in parts), parts
                 assert own.strip() and own.split() == b"\n".join(
                     part.read_bytes() for part in parts if "/AMAMOCR" not in part.stream_dict
@@ -355,9 +358,7 @@ def test_the_reviews_files(tmp_path, name):
         with pikepdf.open(str(source)) as before, pikepdf.open(str(tmp_path / "out.pdf")) as after:
 
             def drawn(pdf) -> bytes:
-                contents = pdf.pages[0].obj.Contents
-                parts = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
-                return b"\n".join(p.read_bytes() for p in parts if "/AMAMOCR" not in p.stream_dict)
+                return b"\n".join(p.read_bytes() for p in content_parts(pdf.pages[0]) if "/AMAMOCR" not in p.stream_dict)
 
             assert drawn(before).split() == drawn(after).split() != []
     finally:

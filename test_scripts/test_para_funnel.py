@@ -16,7 +16,7 @@ for _path in (ROOT, ROOT / "test_scripts"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-import a2_paragraph_fixtures as fx  # noqa: E402
+from test_scripts import a2_paragraph_fixtures as fx  # noqa: E402
 
 from controller import pdf_controller  # noqa: E402
 from model import ocr_history  # noqa: E402

@@ -2,20 +2,11 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import fitz
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-for entry in (str(REPO_ROOT), str(REPO_ROOT / "test_scripts")):
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-
-import form_oracles as oracle  # noqa: E402
-
-from model.form_proto import fork, glyph_text, topology  # noqa: E402
+from model.form_proto import fork, glyph_text, topology
+from test_scripts import form_oracles as oracle
 
 HEAD = b"BT /F1 20 Tf 10 40 Td "
 KERNED = b"[(AB) -120 (C) 35 (DAB) -400 (BC)] TJ ET"

@@ -61,7 +61,17 @@ def _paths(page: fitz.Page) -> tuple[Rect, ...]:
     return tuple((round(r.x0, 1), round(r.y0, 1), round(r.x1, 1), round(r.y1, 1)) for r in boxes)
 
 
-def page_obs(page: fitz.Page) -> PageObs:
+def _content_digest(page: fitz.Page) -> bytes:
+    digest = hashlib.sha256()
+    for xref in page.get_contents():
+        digest.update(page.parent.xref_stream(xref) or b"")
+        digest.update(b"\n")
+    return digest.digest()
+
+
+def page_obs(page: fitz.Page, *, drawings: bool = True) -> PageObs:
+    """``drawings=False`` leaves out the pictures, the paths and the digest of the content: a copy and a saved file are
+    compared by what the page shows only."""
     chars = _characters(page)
     flat, starts = [], []
     length = 0
@@ -87,16 +97,12 @@ def page_obs(page: fitz.Page) -> PageObs:
     words = tuple(
         char for start, char in zip(starts, chars) if not any(a <= start < b for a, b in hidden))
     scale = scale_for(page.rect)
-    digest = hashlib.sha256()
-    for xref in page.get_contents():
-        digest.update(page.parent.xref_stream(xref) or b"")
-        digest.update(b"\n")
     return PageObs(
         rotation=int(page.rotation), size=(float(page.rect.width), float(page.rect.height)), words=words,
         tokens=tokens, shown=frozenset(shown), doubled=frozenset(doubled),
-        pictures=_pictures(page), paths=_paths(page),
+        pictures=_pictures(page) if drawings else (), paths=_paths(page) if drawings else (),
         pixels=raster(page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)),
-        stream=digest.digest(), scale=scale,
+        stream=_content_digest(page) if drawings else b"", scale=scale,
     )
 
 
@@ -108,4 +114,4 @@ def tokens_elsewhere(doc: fitz.Document, observed: Iterable[int]) -> frozenset[t
 
 
 def read_pages(doc: fitz.Document, numbers: Iterable[int]) -> dict[int, PageObs]:
-    return {n: page_obs(doc[n - 1]) for n in numbers if n <= len(doc)}
+    return {n: page_obs(doc[n - 1], drawings=False) for n in numbers if n <= len(doc)}

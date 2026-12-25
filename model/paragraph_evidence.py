@@ -7,11 +7,12 @@ one is computed at most once per index build and only when a rule asks.
 from __future__ import annotations
 
 import logging
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 
 import fitz
 
-from model.paragraph_grouping import LineText, PageEvidence, Rect, VisualLine
+from model.paragraph_grouping import PageEvidence, Rect, VisualLine
 from model.text_commit.fonts import DocumentFontRegistry
 from model.text_commit.page_pass import build_page_pass
 from model.text_commit.struct_owners import owner_chains, paragraph_owner
@@ -20,14 +21,14 @@ logger = logging.getLogger(__name__)
 
 
 class _LineTexts:
-    """Rawdict characters of a visual line, white space flagged."""
+    """Rawdict characters of a visual line, with the document's own white space."""
 
     def __init__(self, raw_blocks: Sequence[dict]) -> None:
         self._raw = raw_blocks
 
-    def __call__(self, line: VisualLine) -> LineText | None:
+    def __call__(self, line: VisualLine) -> str | None:
         keys = {(run.block_idx, run.line_idx) for run in line.runs}
-        chars: list[tuple[float, int, str, bool, tuple[int, int], float]] = []
+        chars: list[tuple[float, int, str, tuple[int, int], float]] = []
         for block_idx, line_idx in sorted(keys):
             if not 0 <= block_idx < len(self._raw):
                 return None
@@ -48,7 +49,6 @@ class _LineTexts:
                                 x,
                                 len(chars),
                                 char.get("c", ""),
-                                bool(char.get("synthetic")),
                                 (block_idx, line_idx),
                                 float(char["bbox"][2]),
                             )
@@ -57,10 +57,9 @@ class _LineTexts:
             return None
         chars.sort(key=lambda item: (item[0], item[1]))
         text = ""
-        inferred: set[int] = set()
         came_from: tuple[int, int] | None = None
         right = 0.0
-        for x, _order, value, synthetic, key, x1 in chars:
+        for x, _order, value, key, x1 in chars:
             if (
                 came_from not in (None, key)
                 and x - right > 0.1 * line.size
@@ -68,13 +67,10 @@ class _LineTexts:
                 and not value.isspace()
             ):
                 # MuPDF ended a line at this gap and so wrote no space for it.
-                inferred.add(len(text))
                 text += " "
-            if synthetic and value.isspace():
-                inferred.add(len(text))
             text += value
             came_from, right = key, x1
-        return LineText(text, frozenset(inferred))
+        return text
 
 
 class _Owners:
@@ -114,9 +110,14 @@ class _Owners:
         return self._by_place
 
     def __call__(self, line: VisualLine) -> frozenset[str]:
+        by_place = self._load()
+        # Sorted by y.  The window is wider than the test below, so rounding at
+        # its edges cannot drop a glyph the test accepts.
+        first = bisect_left(by_place, line.baseline - 1.0, key=lambda item: item[1])
+        last = bisect_right(by_place, line.baseline + 1.0, key=lambda item: item[1])
         found = {
             str(owner)
-            for x, y, owner in self._load()
+            for x, y, owner in by_place[first:last]
             if abs(y - line.baseline) <= 0.5 and line.x0 - 0.5 <= x <= line.x1
         }
         return frozenset(found)

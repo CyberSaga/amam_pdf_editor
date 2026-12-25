@@ -372,13 +372,13 @@ def test_a_faint_change_of_a_saved_page_with_a_watermark_is_seen_under_it_too():
         assert _codes(found) == {"SAVED_PIXELS"}
 
 
-LINE = {"T1": (3.0, 8.0, 9.0, 11.0)}
+COPY_LINE = {"T1": (3.0, 8.0, 9.0, 11.0)}
 
 
 @pytest.mark.parametrize("change, differs", [
     ({}, ""),
     ({"tokens": {}}, "1 missing"),  # not a pixel tells: the text is invisible, and a search does not find it
-    ({"tokens": {**LINE, "T2": (3.0, 12.0, 9.0, 15.0)}}, "1 too many"),
+    ({"tokens": {**COPY_LINE, "T2": (3.0, 12.0, 9.0, 15.0)}}, "1 too many"),
     ({"tokens": {"T1": (3.0, 9.0, 9.0, 12.0)}}, "1 elsewhere"),
     ({"tokens": {"T1": (3.0, 8.0, 12.0, 11.0)}}, "1 elsewhere"),
     ({"shown": frozenset({"T1"})}, "1 drawn visibly or twice"),
@@ -389,7 +389,7 @@ LINE = {"T1": (3.0, 8.0, 9.0, 11.0)}
     ({"rotation": 180}, "rotation 0"),
 ])
 def test_a_copy_for_the_workers_is_compared_in_all_that_they_read(change, differs):
-    found = copy_differs(_page(tokens=LINE), _page(**{"tokens": LINE, **change}))
+    found = copy_differs(_page(tokens=COPY_LINE), _page(**{"tokens": COPY_LINE, **change}))
     assert differs in found and bool(found) == bool(differs)
 
 

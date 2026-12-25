@@ -1575,14 +1575,12 @@ class PDFController:
         except Exception as exc:
             logger.warning("Unable to capture page-render snapshot: %s", exc)
             return False
-        part = {}
-        asked = (session_id, gen, page_idx)
+        view = None
         if (quality == "high" and document is not None and document.watermarks_json == b'[]' and region_first_enabled()
-                and asked not in self._regions_asked(session_id, gen)):
-            box = self._first_region_box(session_id, page_idx, rendered_scale * effective_dpr)
-            if box is not None:
-                part = {"view": box}
-                self._first_regions_asked = self._regions_asked(session_id, gen) | {asked}
+                and page_idx not in self._regions_asked(session_id, gen)):
+            view = self._first_region_box(session_id, page_idx, rendered_scale * effective_dpr)
+            if view is not None:
+                self._first_regions_asked = ((session_id, gen), self._regions_asked(session_id, gen) | {page_idx})
         self._page_render_coordinator.request(
             session_id=session_id,
             generation=gen,
@@ -1595,15 +1593,16 @@ class PDFController:
             device_pixel_ratio=effective_dpr,
             snapshot_bytes=snapshot_bytes,
             document=document,
-            **part,
+            view=view,
         )
         # A refusal (token None) already released the batch through ``_on_page_render_refused``;
         # the caller sees the dispatch as handled.
         return True
 
-    def _regions_asked(self, session_id: str, gen: int) -> set[tuple[str, int, int]]:
+    def _regions_asked(self, session_id: str, gen: int) -> frozenset[int]:
         """The pages whose visible part this render generation has asked for: once each, the full page comes next."""
-        return {entry for entry in getattr(self, "_first_regions_asked", set()) if entry[:2] == (session_id, gen)}
+        key, pages = getattr(self, "_first_regions_asked", (None, frozenset()))
+        return pages if key == (session_id, gen) else frozenset()
 
     def _region_first_order(self, session_id: str, gen: int, candidates: list[tuple[int, str]]) -> list[tuple[int, str]]:
         """Page by page the preview and the visible part, then the full pages; the page with the most on screen leads,
@@ -1618,7 +1617,7 @@ class PDFController:
             if shown is not None and page_idx < len(sizes):
                 width, height = (side * float(self.view.scale) for side in sizes[page_idx])
                 area = max(0.0, min(width, shown[2]) - max(0.0, shown[0])) * max(0.0, min(height, shown[3]) - max(0.0, shown[1]))
-            return (area == 0.0, (session_id, gen, page_idx) in asked, -area)
+            return (area == 0.0, page_idx in asked, -area)
 
         return sorted(candidates, key=rank)
 
@@ -5691,6 +5690,7 @@ class PDFController:
 
     def _on_vector_move(self, token: int, dx: float, dy: float) -> None:
         """Move the displayed selection's movable part by a visual delta (page points), when a drag was released."""
+        from controller.object_op_refusals import REASON_SENTENCES
         from model.vector_paths.limits import VectorPageRefused
         from utils.feature_flags import vector_move_enabled
 
@@ -5702,9 +5702,12 @@ class PDFController:
         model = self.model
         token = int(token)
         page_num = model.vector_selection_page(token)
-        mask = model.vector_selection_mask() if page_num is not None else None
+        if page_num is None:  # the selection was replaced: act on nothing
+            self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
+            return
+        mask = model.vector_selection_mask()
         try:
-            plan = model.plan_vector_move(token, float(dx), float(dy)) if page_num is not None else None
+            plan = model.plan_vector_move(token, float(dx), float(dy))
         except (ValueError, VectorPageRefused) as exc:
             logger.info("vector move refused: %s", exc)
             self._vector_toast("無法移動到這裡，選取的線條沒有變更")
@@ -5713,11 +5716,8 @@ class PDFController:
             logger.exception("planning a vector move failed")
             self._vector_toast("無法移動這個選取")
             return
-        if plan is None or page_num is None:
-            if model.vector_selection_page(token) is None or model.vector_plan_inputs(token) is None:
-                from controller.object_op_refusals import REASON_SENTENCES
-                from model.object_op_refusal import ObjectOpRefusal
-
+        if plan is None:
+            if model.vector_plan_inputs(token) is None:
                 self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
             return  # else a move too small to write anything
         if self._record_vector_plan(plan, token, page_num, "vector_move", "無法移動這個選取"):
@@ -5726,8 +5726,6 @@ class PDFController:
 
     def _record_vector_plan(self, plan, token: int, page_num: int, name: str, failed: str) -> bool:
         """Commit and record a vector plan and show the result; True when it was published."""
-        from model.write_gate import WriteGateBusy
-
         model = self.model
 
         def notify_published(command) -> None:
@@ -5751,14 +5749,14 @@ class PDFController:
                 self.view.clear_vector_selection()
             # the recorded reason's sentence (acceptance row 加密檔: an encrypted PDF shows the VECTOR_PAGE_UNSUPPORTED
             # sentence); no enum value in user text.  ObjectOpRefused.reason is typed ObjectOpRefusal.
-            from controller.object_op_refusals import REASON_SENTENCES
+            from controller.object_op_refusals import vector_refusal_sentence
 
             refusal = getattr(model, "last_object_op_refusal", None)
-            sentence = REASON_SENTENCES.get(refusal.reason) if refusal is not None else None
+            sentence = (
+                vector_refusal_sentence(refusal.reason, moving=name == "vector_move") if refusal is not None else None
+            )
             if sentence is None:
                 logger.warning("%s refused without a known reason: %r", name, refusal)
-            elif name == "vector_move":
-                sentence = sentence.replace("沒有刪除", "沒有移動")
             self._vector_toast(sentence or failed)
         return cmd is not None
 
@@ -6948,8 +6946,7 @@ class PDFController:
                 clear_cache()
             paragraph = None
             try:
-                target = derive_tier0_preview_target(
-                    self.model,
+                where = dict(
                     page_num=page_idx + 1,
                     rect=fitz.Rect(payload.get("rect")),
                     original_text=payload.get("original_text"),
@@ -6960,16 +6957,9 @@ class PDFController:
                     # re-derives to a mismatch and resolves no target.
                     source_ref=payload.get("source_ref"),
                 )
+                target = derive_tier0_preview_target(self.model, **where)
                 if self._text_commit_settings().paragraph_grouping:
-                    paragraph = derive_paragraph_preview_target(
-                        self.model,
-                        page_num=page_idx + 1,
-                        rect=fitz.Rect(payload.get("rect")),
-                        original_text=payload.get("original_text"),
-                        target_span_id=payload.get("target_span_id"),
-                        target_mode=payload.get("target_mode"),
-                        source_ref=payload.get("source_ref"),
-                    )
+                    paragraph = derive_paragraph_preview_target(self.model, **where)
             except Exception as exc:  # preview must never break editing
                 logger.warning(
                     "plan preview target derivation failed: %s", type(exc).__name__
@@ -7011,37 +7001,22 @@ class PDFController:
                 session_key, generation, "target_unresolved"
             )
             return
-        if paragraph is not None:
-            coordinator.request(
-                generation=generation,
-                target_text=target.text if target else paragraph.text,
-                replacement_text=(
-                    target.replacement_for(replacement_text) if target else replacement_text
-                ),
-                expected_origin=target.origin if target else None,
-                target_bbox=target.bbox if target else None,
-                clip_rect=clip_rect,
-                render_scale=render_scale,
-                style_overrides=style_overrides,
-                new_rect=new_rect,
-                whitespace_reconstructed=bool(target and target.whitespace_reconstructed),
-                paragraph=paragraph,
-                paragraph_text=replacement_text,
-                paragraph_only=target is None,
-            )
-            return
-        assert target is not None
         coordinator.request(
             generation=generation,
-            target_text=target.text,
-            replacement_text=target.replacement_for(replacement_text),
-            expected_origin=target.origin,
-            target_bbox=target.bbox,
+            target_text=target.text if target else paragraph.text,
+            replacement_text=(
+                target.replacement_for(replacement_text) if target else replacement_text
+            ),
+            expected_origin=target.origin if target else None,
+            target_bbox=target.bbox if target else None,
             clip_rect=clip_rect,
             render_scale=render_scale,
             style_overrides=style_overrides,
             new_rect=new_rect,
-            whitespace_reconstructed=target.whitespace_reconstructed,
+            whitespace_reconstructed=bool(target and target.whitespace_reconstructed),
+            paragraph=paragraph,
+            paragraph_text=replacement_text,
+            paragraph_only=target is None,
         )
 
     def _notify_plan_preview_rejected(
@@ -7091,8 +7066,8 @@ class PDFController:
             image=image,
             plan_token=result.plan_token if image is not None else None,
             reject_reason=result.reject_reason,
-            **({"fit_box": True} if result.fits_box else {}),
-            **({"shift_token": result.shift_token} if result.shift_token else {}),
+            fit_box=result.fits_box,
+            shift_token=result.shift_token,
         )
 
     def _on_plan_preview_failed(

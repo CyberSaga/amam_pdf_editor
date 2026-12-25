@@ -497,6 +497,21 @@ def legacy_commit_outcome() -> CommitOutcome:
     )
 
 
+def rejected_commit_outcome(reason: str | None, *, tier: str = "tier0") -> CommitOutcome:
+    """Outcome of an edit ``tier`` refused with ``reason`` and nothing else ran
+    (zero mutation, no legacy fallback)."""
+    return CommitOutcome(
+        status=CommitStatus.REJECTED,
+        tier=None,
+        fallback_chain=(f"{tier}:{reason}",),
+        warnings=(),
+        font_outcomes=(),
+        verified_properties=(),
+        degraded_reason=reason,
+        allows_external_reflow=False,
+    )
+
+
 @dataclass(frozen=True)
 class StreamReplacement:
     """One byte-range replacement in a decoded content stream.

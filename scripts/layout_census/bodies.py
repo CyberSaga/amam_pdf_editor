@@ -37,18 +37,14 @@ class _Scope:
     """One ``q .. Q`` scope; the page's top level is the scope with ``is_page``."""
 
     is_page: bool = False
-    pre_ops: Counter = field(default_factory=Counter)  # operators since q, paths folded into clip / path
-    clips: list[bool] = field(default_factory=list)  # True: the form "re W n" with one rectangle
-    has_cm: bool = False
-    has_gs: bool = False
-    text_objects: list[int] = field(default_factory=list)
+    pre_ops: Counter = field(default_factory=Counter)  # operators since q, paths folded into clip ("re W n", one rectangle) / clip_other_form / path
+    text_objects: int = 0
 
 
 @dataclass
 class Body:
     index: int
     clauses: set[str] = field(default_factory=set)
-    foreign_ops: Counter = field(default_factory=Counter)
     shows: list[int] = field(default_factory=list)  # ShowOp.seq
 
 
@@ -122,7 +118,7 @@ class _Scanner:
         body = self.body = Body(index=len(self.bodies))
         self.bodies.append(body)
         self.body_scopes.append(scope)
-        scope.text_objects.append(body.index)
+        scope.text_objects += 1
         self.own_tm = self.seen_tf = False
         if scope.is_page:
             body.clauses.add("scope:no_enclosing_q")
@@ -130,11 +126,11 @@ class _Scanner:
             body.clauses |= {f"scope:before_BT_{n}" for n in scope.pre_ops if n not in _ALLOWED_BEFORE_BT}
             if scope.pre_ops["clip"] > 1:
                 body.clauses.add("scope:more_than_one_clip")
-        if not all(all(s.clips) for s in self.scopes):
+        if any(s.pre_ops["clip_other_form"] for s in self.scopes):
             body.clauses.add("outer:clip_not_one_rectangle")
-        if any(s.has_cm for s in self.scopes):
+        if any(s.pre_ops["cm"] for s in self.scopes):
             body.clauses.add("outer:cm_in_open_scope")
-        if any(s.has_gs for s in self.scopes):
+        if any(s.pre_ops["gs"] for s in self.scopes):
             body.clauses.add("outer:gs_in_open_scope")
 
     def _scope_operator(self, op: bytes) -> None:
@@ -148,17 +144,12 @@ class _Scanner:
         elif op in _PATH_PAINT:
             if self.pending_clip:
                 good = self.rects == 1 and self.curves == 0 and op == b"n"
-                scope.clips.append(good)
                 scope.pre_ops["clip" if good else "clip_other_form"] += 1
             else:
                 scope.pre_ops["path"] += 1
             self.rects = self.curves = 0
             self.pending_clip = False
         elif op in (b"cm", b"gs"):
-            if op == b"cm":
-                scope.has_cm = True
-            else:
-                scope.has_gs = True
             scope.pre_ops[op.decode()] += 1
         elif op in COLOUR_OPS or op in COLOUR_SPACE_OPS or op in _MC_OPS:
             scope.pre_ops[_op_group(op)] += 1
@@ -174,7 +165,7 @@ class _Scanner:
 
     def _body_operator(self, body: Body, op: bytes, args: _Args, key: tuple[int, int]) -> None:
         if op not in BODY_OPS:
-            body.foreign_ops[_op_group(op)] += 1
+            body.clauses.add(f"body:op_{_op_group(op)}")
         if op == b"Tm":
             self.own_tm = True
             _judge_tm(body, args)
@@ -191,9 +182,8 @@ class _Scanner:
 
     def result(self) -> PageScan:
         for body, scope in zip(self.bodies, self.body_scopes, strict=True):
-            if len(scope.text_objects) > 1 and not scope.is_page:
+            if scope.text_objects > 1 and not scope.is_page:
                 body.clauses.add("scope:several_text_objects")
-            body.clauses |= {f"body:op_{name}" for name in body.foreign_ops}
         return PageScan(bodies=self.bodies, shows=self.shows)
 
 

@@ -13,9 +13,7 @@ from model.pdf_model import PDFModel
 from model.text_commit import tier2r
 from model.text_commit.dto import TextCommitSettings
 from test_scripts import a2_paragraph_fixtures as fx
-from test_scripts.test_a2_wiring import _streams, _wait
-
-TOO_LONG = "設計" + "檢查" * 20 + "送審"
+from test_scripts.a2_retypeset_harness import _streams, _wait
 
 
 @contextmanager
@@ -86,7 +84,7 @@ def test_making_room_is_offered_and_done_only_when_asked(qapp, tmp_path, monkeyp
     with _window(tmp_path, monkeypatch) as (model, view, said):
         editor = _click(model, view, "1.")
         text, before, tops = editor.toPlainText(), _streams(model), _tops(model)
-        wanted = text.replace("設計送審", TOO_LONG)
+        wanted = text.replace("設計送審", fx.GROW)
         assert view.text_shift_btn.isHidden()
         editor.setPlainText(wanted)
         assert _wait(lambda: not view.text_shift_btn.isHidden()), editor.plan_rejection_reason()
@@ -156,6 +154,6 @@ def test_neither_action_shows_with_the_flag_off(qapp, tmp_path, monkeypatch) -> 
     with _window(tmp_path, monkeypatch, grouping=False) as (model, view, _said):
         starts = model.block_manager.get_paragraphs(0)[0].text[:2]
         editor = _click(model, view, starts)
-        editor.setPlainText(editor.toPlainText() + TOO_LONG)
+        editor.setPlainText(editor.toPlainText() + fx.GROW)
         _wait(lambda: editor.plan_rejection_reason() is not None, 5)
         assert view.line_spacing_row.isHidden() and view.text_shift_btn.isHidden()

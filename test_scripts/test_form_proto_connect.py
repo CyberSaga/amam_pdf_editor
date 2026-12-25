@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import numpy as np
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from model.form_proto import connect, style  # noqa: E402
-from model.vector_paths.scan import PathFlag, scan_page  # noqa: E402
+from model.form_proto import connect, style
+from model.vector_paths.scan import PathFlag, scan_page
 
 FRAME = (1.0, 0.0, 0.0, -1.0, 0.0, 800.0)
 

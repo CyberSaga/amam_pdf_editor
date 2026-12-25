@@ -211,7 +211,7 @@ def _array(run: Run) -> str:
     for at, kern in run.kerns:
         if at >= len(run.text) - 1:
             continue
-        out += _codes(run, start, at + 1) + f"{kern:.4f}".rstrip("0").rstrip(".")
+        out += _codes(run, start, at + 1) + _num(kern)
         start = at + 1
     return out + _codes(run, start, len(run.text)) + "]"
 
@@ -227,9 +227,7 @@ class PageSpec:
     runs: list[Run] = field(default_factory=list)
     #: Raw operators painted before the text.
     under: str = ""
-    #: Raw operators painted after the text.
-    over: str = ""
-    clip: tuple[float, float, float, float] | None = (0, 0, 595.56, 842.04)
+    clip: tuple[float, float, float, float] = (0, 0, 595.56, 842.04)
     width: float = 595.56
     height: float = 842.04
 
@@ -240,10 +238,8 @@ def acrobat_stream(spec: PageSpec) -> str:
     for run in spec.runs:
         if run.mcid is not None:
             out.append(f"/Span<</MCID {run.mcid}/Lang(zh-TW)>>BDC ")
-        out.append("q ")
-        if spec.clip:
-            x0, y0, x1, y1 = spec.clip
-            out.append(f"{_num(x0)} {_num(y0)} {_num(x1 - x0)} {_num(y1 - y0)} re W* n ")
+        x0, y0, x1, y1 = spec.clip
+        out.append(f"q {_num(x0)} {_num(y0)} {_num(x1 - x0)} {_num(y1 - y0)} re W* n ")
         tc = f" {_num(run.tc)} Tc" if run.tc else ""
         out.append(
             f"{run.color} 0 G BT{tc}/{run.resource} {_num(run.size)} Tf "
@@ -251,7 +247,6 @@ def acrobat_stream(spec: PageSpec) -> str:
         )
         if run.mcid is not None:
             out.append("EMC ")
-    out.append(spec.over)
     return "".join(out)
 
 
@@ -261,10 +256,8 @@ def word_stream(spec: PageSpec) -> str:
     for run in spec.runs:
         mcid = f"/P <</MCID {run.mcid}>> BDC " if run.mcid is not None else ""
         end = " EMC " if run.mcid is not None else ""
-        clip = ""
-        if spec.clip:
-            x0, y0, x1, y1 = spec.clip
-            clip = f"{_num(x0)} {_num(y0)} {_num(x1 - x0)} {_num(y1 - y0)} re\nW* n\n"
+        x0, y0, x1, y1 = spec.clip
+        clip = f"{_num(x0)} {_num(y0)} {_num(x1 - x0)} {_num(y1 - y0)} re\nW* n\n"
         bold = "2 Tr 0.40114 w\n" if run.font.endswith("b") else ""
         tc = f"{_num(run.tc)} Tc" if run.tc else ""
         out.append(
@@ -272,7 +265,6 @@ def word_stream(spec: PageSpec) -> str:
             f"1 0 0 1 {_num(run.x)} {_num(run.y)} Tm\n{bold}{run.color}\n0 G\n{tc}"
             f"{_array(run)} TJ\nET\nQ\n{end}"
         )
-    out.append(spec.over)
     return "".join(out)
 
 
@@ -285,7 +277,6 @@ def libreoffice_stream(spec: PageSpec) -> str:
             f"/{run.resource} {_num(run.size)} Tf{_array(run)}TJ ET Q "
         )
     out.append("Q ")
-    out.append(spec.over)
     return "".join(out)
 
 
@@ -302,7 +293,6 @@ def latex_stream(spec: PageSpec) -> str:
         x += float(_num(run.x - x))
         y += float(_num(run.y - y))
     out.append("ET ")
-    out.append(spec.over)
     return "".join(out)
 
 
@@ -324,7 +314,7 @@ def skia_stream(spec: PageSpec) -> str:
                 - kerns.get(at, 0.0) / 1000.0 * run.size
             ) / 0.75
         out.append("ET Q ")
-    return "".join(out) + spec.over
+    return "".join(out)
 
 
 SHAPES = {
@@ -389,10 +379,9 @@ def add_type0(
     return font
 
 
-def add_simple(
-    doc: fitz.Document, chars: str = LATIN + LATIN_MARKS, name: str = "ABCDEG+A2TestRoman"
-) -> int:
+def add_simple(doc: fitz.Document, chars: str) -> int:
     """A WinAnsi TrueType font for the Latin glyphs of the same face."""
+    name = "ABCDEG+A2TestRoman"
     data = face(_unique(chars))
     file = _stream(doc, f"<</Length1 {len(data)}>>", data)
     descriptor = doc.get_new_xref()
@@ -453,34 +442,23 @@ def build(
     *,
     cjk_chars: str | None = None,
     latin_chars: str = LATIN + LATIN_MARKS,
-    donor: str | None = None,
     owners: dict[int, int] | None = None,
 ) -> fitz.Document:
     """Write ``spec`` as a one-page document in the stream shape of a producer.
 
     ``cjk_chars`` and ``latin_chars`` limit the glyphs of the two subsets
-    (default: what the page shows, and all of Latin).  ``donor`` adds an unused full-face font to the document that holds
-    these characters.  ``owners`` maps an MCID to the MCID whose paragraph
-    element it shares (default: one element per MCID).
+    (default: what the page shows, and all of Latin).  ``owners`` maps an MCID
+    to the MCID whose paragraph element it shares (default: one element per
+    MCID).
     """
     used = "".join(run.text for run in spec.runs)
     doc = fitz.open()
     page = doc.new_page(width=spec.width, height=spec.height)
     wide = cjk_chars if cjk_chars is not None else "".join(c for c in used if ord(c) > 0x2000)
     fonts = f"/F1 {add_simple(doc, latin_chars)} 0 R/F2 {add_type0(doc, wide or '一')} 0 R"
-    if donor is not None:
-        holder = _stream(
-            doc,
-            "<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Resources<</Font<</F0 "
-            f"{add_type0(doc, donor, 'A2TestKai', face(None))} 0 R>>>>>>",
-            b" ",
-        )
-        extra = f"/XObject<</Fm0 {holder} 0 R>>"
-    else:
-        extra = ""
     doc.xref_set_key(
         page.xref, "Resources",
-        f"<</Font<<{fonts}>>/ExtGState<</G3<</ca 1/BM/Normal>>>>{extra}>>",
+        f"<</Font<<{fonts}>>/ExtGState<</G3<</ca 1/BM/Normal>>>>>>",
     )
     if any(run.mcid is not None for run in spec.runs):
         _add_structure(doc, page, 1 + max(r.mcid for r in spec.runs if r.mcid is not None), owners)
@@ -502,17 +480,17 @@ ITEM_1 = (
     "資料核對合格。施工圖面檢查單。",
 )
 ITEM_2 = ("施工圖面檢查單元完成第三項決議事項。",)
+#: Typed for 設計送審 in item 1, it makes the paragraph a line longer.
+GROW = "設計" + "檢查" * 20 + "送審"
 
 
-def list_page(
-    *, justify: bool = True, tagged: bool = True, base: float = 463.15,
-    split_block: bool = True,
-) -> PageSpec:
+def list_page(*, justify: bool = True, tagged: bool = True) -> PageSpec:
     """The reference shape: heading, item 1 on three lines, item 2, heading.
 
-    Page-space baselines of item 1 are 463.15 / 484.15 / 505.15.
+    Page-space baselines of item 1 are 463.15 / 484.27 / 505.27.
     """
     runs: list[Run] = []
+    base = 463.15
     mcid = 0
 
     def mark() -> int | None:
@@ -530,7 +508,7 @@ def list_page(
             text, BODY, HEIGHT - (base + at * PITCH),
             right=RIGHT if justify and not last else None, mcid=body,
         )
-        if at == 0 and split_block:
+        if at == 0:
             # MuPDF opens a block when a step passes 1.5 times the type size;
             # 21.12 does, 21.0 does not.  The label's line then stands alone
             # and lines 2 and 3 fuse with item 2, as in the reference file.
@@ -548,6 +526,21 @@ def with_ops(doc: fitz.Document, before: bytes = b"", after: bytes = b"") -> fit
     body = b"q " + before + b" Q\n" + doc.xref_stream(xref) + b"\nq " + after + b" Q"
     doc.update_stream(xref, body)
     return fitz.open("pdf", doc.tobytes(garbage=0, no_new_id=True))
+
+
+def add_bare_note(doc: fitz.Document) -> None:
+    """A sticky note on the page that nobody has drawn an appearance for."""
+    note = doc[0].add_text_annot((60, 60), "hi")
+    doc.xref_set_key(note.xref, "AP", "null")
+    doc.xref_set_key(note.xref, "Rect", "[60 600 340 780]")
+
+
+def struct_element(doc: fitz.Document, mcid: int) -> int:
+    """The structure element that owns marked content ``mcid`` alone."""
+    return next(
+        x for x in range(1, doc.xref_length())
+        if doc.xref_get_key(x, "S")[1] != "null" and doc.xref_get_key(x, "K")[1] == f"[{mcid}]"
+    )
 
 
 def plain_page(paragraphs: Sequence[tuple[Sequence[str], float]], pitch: float = PITCH) -> PageSpec:

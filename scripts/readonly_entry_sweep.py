@@ -40,7 +40,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -107,8 +107,8 @@ class Light:
         return out
 
 
-def light_state(doc: Any, *, layout: bool = True) -> Light:
-    digest = hash(tuple(layout_of(doc))) if layout else 0
+def light_state(doc: Any) -> Light:
+    digest = hash(tuple(layout_of(doc)))
     return Light(bool(doc.is_dirty), bool(doc.is_repaired), int(doc.xref_length()), digest, doc.pdf_trailer(compressed=True))
 
 
@@ -279,7 +279,6 @@ class Context:
     out: Path
     word: str = "the"
     small: bool = True  # the file is small enough for the slow whole-document readers
-    notes: dict[str, Any] = field(default_factory=dict)
 
     @property
     def sid(self) -> str:
@@ -524,14 +523,9 @@ READERS: dict[str, tuple[str, Reader]] = {
     "vector_page_source": ("page", lambda c: c.model.vector_page_source(c.page.page_num)),
     "vector_page_capture": ("page", lambda c: c.model.vector_page_capture(c.page.page_num)),
     "vector_select": ("page", _vector_pick),
+    # whole document again, and last
+    "tools.search.search_text": ("doc", lambda c: c.model.tools.search.search_text(c.word)),
 }
-
-
-def search_text_reader(c: Context) -> None:
-    c.model.tools.search.search_text(c.word)
-
-
-READERS["tools.search.search_text"] = ("doc", search_text_reader)
 
 
 # ------------------------------------------------------------------------------------------------ one file
@@ -757,15 +751,13 @@ class FileRun:
             self.targets.append(target)
         self.word = next((w for w in words if len(w) >= 3 and w.isascii()), "the")
 
-    def readers_leg(self, only: set[str] | None = None) -> None:
+    def readers_leg(self) -> None:
         findings: list[dict[str, Any]] = []
         errors: dict[str, str] = {}
         driven: collections.Counter[str] = collections.Counter()
         small = self.path.stat().st_size < 3_000_000 and (self.start is None or self.start.length < 6_000)
         self.fresh()
         for name, (scope, call) in READERS.items():
-            if only is not None and name not in only:
-                continue
             if name == "tools.search.search_text" and self.result["pages"] > 60:
                 continue
             for target in self.targets if scope == "page" else self.targets[:1]:
@@ -860,18 +852,15 @@ def child(args: argparse.Namespace) -> int:
     return 0
 
 
-def read_results(folder: Path) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+def read_results(folder: Path) -> dict[str, dict[str, Any]]:
     done: dict[str, dict[str, Any]] = {}
-    started: dict[str, float] = {}
     for name in sorted(folder.glob("results.*.jsonl")):
         for line in name.read_text(encoding="utf-8").splitlines():
             with contextlib.suppress(json.JSONDecodeError):
                 row = json.loads(line)
-                if "start" in row:
-                    started[row["start"]] = row["at"]
-                else:
+                if "start" not in row:
                     done[row["key"]] = row
-    return done, started
+    return done
 
 
 def build_manifest(corpus: Path) -> dict[str, dict[str, Any]]:
@@ -939,7 +928,7 @@ def read_one(path: Path) -> tuple[set[str], dict[str, float]]:
 
 
 def summarize(out: Path, manifest: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    done, _started = read_results(out)
+    done = read_results(out)
     outcomes = collections.Counter(row.get("outcome", "?") for row in done.values())
     by_reader: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
     sites: collections.Counter[str] = collections.Counter()
@@ -988,7 +977,7 @@ def main(argv: list[str] | None = None) -> int:
         listing.write_text(json.dumps(build_manifest(Path(args.corpus)), indent=0), encoding="utf-8")
     manifest = json.loads(listing.read_text(encoding="utf-8"))
     if not args.summary:
-        done, _started = read_results(out)
+        done = read_results(out)
         keys = sorted(args.only or manifest)  # digest order: every folder of the corpus is mixed
         if args.limit:
             keys = keys[:: max(1, len(keys) // args.limit)][: args.limit]

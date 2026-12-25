@@ -17,7 +17,7 @@ import difflib
 import hashlib
 import logging
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -99,14 +99,12 @@ class PlannedGlyph:
 class RetypesetPlan:
     """What to write, and what the page must look like afterwards."""
 
-    page_index: int
     new_text: str
     glyphs: tuple[PlannedGlyph, ...]
     touched: tuple[int, ...]
     patchset: PatchSet
     #: Page-space area the edit may repaint.
     band: Rect
-    lines_before: int
     lines_after: int
     #: Baselines of the lines after the edit (user space).
     baselines: tuple[float, ...]
@@ -273,20 +271,20 @@ class _Fonts:
         if capability is None:
             return None
         painted = self._painted.get((font, char))
+        if painted is not None and len(self._reverse[(font, char)]) != 1:
+            return None  # the page paints ``char`` with several glyphs
         why_not = capability.tier0_reject_reason
         if why_not in _ENCODING_UNKNOWN and painted is not None:
             # The encoding does not say which code is ``char``, but the page
             # itself does: this code of this font already paints it here.
             width = capability.width_of_code(painted[0][0]) if len(painted[0]) == 1 else None
-            if width is None or len(self._reverse[(font, char)]) != 1:
+            if width is None:
                 return None
             return painted[0], width, painted[1]
         if why_not is not None:
             return None
-        if painted is not None and len(self._reverse[(font, char)]) == 1:
+        if painted is not None:
             code, gid = painted
-        elif painted is not None:
-            return None
         elif capability.cid is not None:
             cids = capability.cid.encode_strict(char)
             if isinstance(cids, CidCapabilityFailure):
@@ -336,13 +334,11 @@ def _items(
         raise BindRefusal("hard_break_edit")
     starts = {a.text_at: a for a in source.atoms if a.text_at >= 0}
     present = {k for k in kept if k is not None}
-    span = {
-        a.text_at: _span(source, a) for a in source.atoms if a.text_at >= 0
-    }
+    span = _spans(source)
+    blank_shows = set(source.shows) - {a.glyph.show for a in source.atoms if not a.space}
 
     out: list[_Item] = []
     pending, hard = "", False
-    emitted: set[int] = set()
 
     def push(item: _Item) -> None:
         nonlocal pending, hard
@@ -355,13 +351,11 @@ def _items(
             silent = source.atoms[at]
             if silent.text_at >= 0:
                 return
-            emitted.add(silent.index)
             push(_kept_item(analysis, source, silent))
 
     for atom in source.atoms:
         if atom.text_at >= 0:
             break
-        emitted.add(atom.index)
         push(_kept_item(analysis, source, atom))
 
     last_old = -1
@@ -387,7 +381,6 @@ def _items(
                         item, before="", hard=False, lead=_spacing_before(source, atom_at)
                     )
                 push(item)
-                emitted.add(atom_at.index)
                 follow_silent(atom_at)
                 last_old = k + span[k] - 1
                 j += span[k]
@@ -403,7 +396,7 @@ def _items(
         j += 1
         if char == "\n" or (not char.isprintable() and not char.isspace()):
             raise BindRefusal("hard_break_edit" if char == "\n" else "control_character")
-        owner = _owner(source, out, starts, kept, j)
+        owner = _owner(source, blank_shows, out, starts, kept, j)
         show = analysis.shows[owner.glyph.show]
         face = _face(fonts, source, out, starts, kept[j:], char, show)
         found = fonts.find(char, face)
@@ -453,15 +446,21 @@ def _whole_words(items: list[_Item]) -> list[_Item]:
     return out
 
 
-def _span(source: ParagraphSource, atom: GlyphAtom) -> int:
-    """How many characters of the paragraph text the atom stands for."""
-    if atom.space:
-        return 1
-    following = next(
-        (a.text_at for a in source.atoms[atom.index + 1 :] if a.text_at >= 0),
-        len(source.target.text),
-    )
-    return len(source.target.text[atom.text_at : following].rstrip()) or 1
+def _spans(source: ParagraphSource) -> dict[int, int]:
+    """How many characters of the paragraph text each atom stands for, by ``text_at``."""
+    text = source.target.text
+    spans: dict[int, int] = {}
+    following = len(text)
+    for atom in reversed(source.atoms):
+        if atom.text_at < 0:
+            continue
+        # setdefault: of two atoms at one offset the later one counts.
+        spans.setdefault(
+            atom.text_at,
+            1 if atom.space else len(text[atom.text_at : following].rstrip()) or 1,
+        )
+        following = atom.text_at
+    return spans
 
 
 def _spacing_before(source: ParagraphSource, atom: GlyphAtom) -> float:
@@ -510,16 +509,16 @@ def _face(
 
 def _owner(
     source: ParagraphSource,
+    blank_shows: Set[int],
     out: Sequence[_Item],
     starts: dict[int, GlyphAtom],
     kept: Sequence[int | None],
     after: int,
 ) -> GlyphAtom:
-    """The bound glyph whose show and style a typed character takes."""
-    blank_shows = {
-        s for s in source.shows
-        if all(a.space for a in source.atoms if a.glyph.show == s)
-    }
+    """The bound glyph whose show and style a typed character takes.
+
+    ``blank_shows`` paint white space only; none of them takes ink.
+    """
 
     def usable(atom: GlyphAtom | None) -> bool:
         return atom is not None and not atom.label and atom.glyph.show not in blank_shows
@@ -675,13 +674,13 @@ def _set_segment(
             and (
                 not break_is_legal(tokens, at)
                 or natural_width(tokens, above.start + shift_front, unit_end)
-                <= frame.right - layout.starts[edited - 1]
+                <= frame.right - above.x0
             )
         ):
             from_line, at = edited - 1, above.start + shift_front
 
     def left(position: int) -> float:
-        return layout.starts[numbers[min(position, len(numbers) - 1)]]
+        return layout.lines[numbers[min(position, len(numbers) - 1)]].x0
 
     for number in numbers:
         if number < from_line:
@@ -728,6 +727,15 @@ def _placed(
     return _Line(span.start, span.end, tuple(xs), ys, baseline)
 
 
+@dataclass(frozen=True)
+class LaidOutEdit:
+    """The edited paragraph in its new lines, not yet checked against the page."""
+
+    planned: tuple[PlannedGlyph, ...]
+    lines: tuple[_Line, ...]
+    obstacles: _Obstacles
+
+
 def plan_retypeset(
     doc: fitz.Document,
     page: fitz.Page,
@@ -742,10 +750,30 @@ def plan_retypeset(
 ) -> RetypesetPlan:
     """Plan the edit, or raise :class:`BindRefusal`.  Never mutates.
 
-    ``followers`` are the next paragraphs of the column in order.  They move
-    down as one when the edited paragraph gets more lines, and up never: a
-    shorter paragraph leaves its room to the author.
+    ``followers``: see :func:`plan_shift`.
     """
+    edit = lay_out_edit(
+        doc, page, registry, analysis, source, new_text, caret=caret, donors=donors
+    )
+    if followers:
+        return plan_shift(doc, page, analysis, source, new_text, edit, followers)
+    return _finish(
+        doc, page, analysis, source, new_text, edit.planned, edit.lines, edit.obstacles
+    )
+
+
+def lay_out_edit(
+    doc: fitz.Document,
+    page: fitz.Page,
+    registry: DocumentFontRegistry,
+    analysis: PagePass,
+    source: ParagraphSource,
+    new_text: str,
+    *,
+    caret: int | None = None,
+    donors: Mapping[str, str] | None = None,
+) -> LaidOutEdit:
+    """The part of a plan that does not depend on what moves below."""
     if new_text == source.target.text:
         raise BindRefusal(RejectReason.NO_CHANGE)
     if not new_text.strip():
@@ -754,12 +782,12 @@ def plan_retypeset(
     items = _items(analysis, source, fonts, new_text, caret)
     tokens = _tokens(source, items)
     obstacles = _Obstacles(page, analysis, source)
+    right = _measure(analysis, source, obstacles)
     frame = Frame(
-        right=_measure(analysis, source, obstacles),
-        hang_room=0.0,
+        right=right,
+        hang_room=_hang_room(analysis, source, right, obstacles),
         justified=source.layout.justification.justified,
     )
-    frame = replace(frame, hang_room=_hang_room(analysis, source, frame.right, obstacles))
     lines = _lay_out(source, items, tokens, frame)
 
     planned: list[PlannedGlyph] = []
@@ -772,24 +800,43 @@ def plan_retypeset(
             planned.append(_planned(items[at], x, y, number))
     if [p.source for p in planned] != [item.source for item in items]:
         raise BindRefusal("internal_error", "a glyph has no place")
+    return LaidOutEdit(tuple(planned), tuple(lines), obstacles)
 
-    grown = source.layout.baselines[-1] - lines[-1].baseline
-    if not followers:
-        return _finish(doc, page, analysis, source, new_text, planned, lines, obstacles)
+
+def plan_shift(
+    doc: fitz.Document,
+    page: fitz.Page,
+    analysis: PagePass,
+    source: ParagraphSource,
+    new_text: str,
+    edit: LaidOutEdit,
+    followers: Sequence[ParagraphSource],
+) -> RetypesetPlan:
+    """Plan ``edit`` with ``followers`` moved out of its way.
+
+    ``followers`` are the next paragraphs of the column in order.  They move
+    down as one when the edited paragraph gets more lines, and up never: a
+    shorter paragraph leaves its room to the author.
+    """
+    grown = source.layout.baselines[-1] - edit.lines[-1].baseline
     if grown <= _STILL:
         raise BindRefusal("nothing_to_shift")
     group = merge_sources([source, *followers])
+    planned = list(edit.planned)
     behind = len(source.atoms)
     for atom in group.atoms[behind:]:
-        number = atom.line - len(source.layout.lines) + len(lines)
+        number = atom.line - len(source.layout.lines) + len(edit.lines)
         x, y = atom.glyph.origin
         planned.append(_planned(_kept_item(analysis, group, atom), x, y - grown, number))
-    lines += [
-        _Line(line.start, line.end, (), (), baseline - grown)
-        for line, baseline in zip(
-            group.layout.lines[len(source.layout.lines) :],
-            group.layout.baselines[len(source.layout.lines) :],
-        )
+    lines = [
+        *edit.lines,
+        *(
+            _Line(line.start, line.end, (), (), baseline - grown)
+            for line, baseline in zip(
+                group.layout.lines[len(source.layout.lines) :],
+                group.layout.baselines[len(source.layout.lines) :],
+            )
+        ),
     ]
     return _finish(
         doc, page, analysis, group, new_text, planned, lines, _Obstacles(page, analysis, group)
@@ -880,7 +927,6 @@ def merge_sources(sources: Sequence[ParagraphSource]) -> ParagraphSource:
         tokens=tuple(tokens),
         layout=replace(
             first.layout, lines=tuple(lines), baselines=baselines,
-            starts=tuple(x for source in sources for x in source.layout.starts),
             pitch=pitches[0] if pitches else first.layout.pitch,
         ),
         shows=tuple(shows),
@@ -909,7 +955,6 @@ def _finish(
         raise BindRefusal("several_streams")
     replacements = _emit(doc, page, analysis, planned, touched)
     return RetypesetPlan(
-        page_index=source.target.page_index,
         new_text=new_text,
         glyphs=tuple(planned),
         touched=tuple(sorted(touched)),
@@ -919,7 +964,6 @@ def _finish(
             expected_page_fingerprint=analysis.fingerprint,
         ),
         band=_band(analysis, source, planned),
-        lines_before=len(source.layout.lines),
         lines_after=len(lines),
         baselines=tuple(line.baseline for line in lines),
     )
@@ -1424,7 +1468,7 @@ def verify_retypeset(
     before: PagePass, plan: RetypesetPlan, doc: fitz.Document, page: fitz.Page
 ) -> str | None:
     """Does the patched ``page`` paint exactly the plan?  ``None`` = yes."""
-    after = build_page_pass(doc, page, DocumentFontRegistry(doc))
+    after = build_page_pass(doc, page, DocumentFontRegistry(doc), fingerprint="unused")
     if after.refusal is not None:
         return f"page:{after.refusal}"
     touched = set(plan.touched)
@@ -1461,8 +1505,7 @@ def verify_retypeset(
             return "glyph_changed"
     if len(after.unbound) > len(before.unbound):
         return "show_unbound"
-    painted = [t for t in after.trace]
-    if len(painted) != len(before.trace) + _extra_trace(before, plan):
+    if len(after.trace) != len(before.trace) + _extra_trace(before, plan):
         return "trace_count"
     return None
 

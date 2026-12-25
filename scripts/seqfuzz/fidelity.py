@@ -35,6 +35,11 @@ def plain(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", text).split())
 
 
+def off_by(a: Iterable[float], b: Iterable[float]) -> float:
+    """The largest difference between two boxes, points or colours, number by number."""
+    return max(abs(p - q) for p, q in zip(a, b))
+
+
 def center_in(box: Rect, regions: Iterable[Rect]) -> bool:
     x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
     return any(r[0] <= x <= r[2] and r[1] <= y <= r[3] for r in regions)
@@ -96,7 +101,7 @@ def _differs(old: tuple[Word, ...], old_text: str, new: tuple[Word, ...], new_te
     if {x.paint for x in after} - {x.paint for x in before}:
         yield "EDIT_PAINT", "another colour, opacity or render mode"
     way = before[0].direction
-    if any(max(abs(p - q) for p, q in zip(x.direction, way)) > 1e-3 for x in after):
+    if any(off_by(x.direction, way) > 1e-3 for x in after):
         yield "EDIT_DIRECTION", "the text runs another way"
         return
     lines = [_across(w, way) for w in old]

@@ -62,7 +62,6 @@ class Page:
 class Spec:
     pages: tuple[Page, ...]
     forms: dict[str, Form] = field(default_factory=dict)
-    trailer: str = ""
 
     def with_form(self, name: str, form: Form, *, page: int | None = None, old: bytes = b"", new: bytes = b"") -> Spec:
         """A copy with one more form, and ``old`` -> ``new`` (once) in a page's content."""
@@ -75,7 +74,7 @@ class Spec:
                 for p in pages
             ]
             pages[page] = replace(pages[page], content=pages[page].content.replace(old, new, 1), shares_contents_with=None)
-        return Spec(tuple(pages), forms, self.trailer)
+        return Spec(tuple(pages), forms)
 
     def build(self) -> bytes:
         """The file.  Every form of the spec is in every page's /XObject; forms list their own."""
@@ -132,7 +131,7 @@ class Spec:
         start = len(out)
         out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
         out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
-        out += f"trailer\n<</Size {len(objects) + 1}/Root {catalog} 0 R{self.trailer}>>\nstartxref\n{start}\n%%EOF\n".encode()
+        out += f"trailer\n<</Size {len(objects) + 1}/Root {catalog} 0 R>>\nstartxref\n{start}\n%%EOF\n".encode()
         return bytes(out)
 
 

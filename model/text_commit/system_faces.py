@@ -16,6 +16,7 @@ import os
 import struct
 import sys
 import threading
+from array import array
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -114,8 +115,10 @@ def _components(outline: bytes) -> Iterator[int]:
 
 
 def _checksum(data: bytes) -> int:
-    padded = data + b"\0" * (-len(data) % 4)
-    return sum(struct.unpack(f">{len(padded) // 4}I", padded)) & 0xFFFFFFFF
+    words = array("I", data + b"\0" * (-len(data) % 4))
+    if sys.byteorder == "little":
+        words.byteswap()
+    return sum(words) & 0xFFFFFFFF
 
 
 def _program(tables: dict[bytes, bytes]) -> bytes:
@@ -131,14 +134,20 @@ def _program(tables: dict[bytes, bytes]) -> bytes:
     at = 12 + 16 * count
     body = bytearray()
     head_at = 0
+    # Header, directory and every padded table are whole words, so the sum over
+    # the file is the sum of theirs.
+    total = 0
     for tag in sorted(tables):
         data = tables[tag]
         if tag == b"head":
             head_at = at + len(body)
-        out += tag + struct.pack(">III", _checksum(data), at + len(body), len(data))
+        checksum = _checksum(data)
+        total += checksum
+        out += tag + struct.pack(">III", checksum, at + len(body), len(data))
         body += data + b"\0" * (-len(data) % 4)
+    total += _checksum(bytes(out))
     out += body
-    struct.pack_into(">I", out, head_at + 8, (0xB1B0AFBA - _checksum(bytes(out))) & 0xFFFFFFFF)
+    struct.pack_into(">I", out, head_at + 8, (0xB1B0AFBA - total) & 0xFFFFFFFF)
     return bytes(out)
 
 

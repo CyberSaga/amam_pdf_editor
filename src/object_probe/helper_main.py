@@ -92,12 +92,12 @@ def _answer_text(payloads: list[bytes]) -> dict:
 
     from model import fitz_setup
     from model.text_block import extract_page_entry, page_entry_to_json
+    from model.text_index_jobs import PARAGRAPH_GROUPING_MARK
 
     if len(payloads) != 2:
         raise ValueError("text takes exactly two payloads")
-    request, by_line = payloads[1], False
-    if request.endswith(b" p"):  # model.text_index_jobs.PARAGRAPH_GROUPING_MARK
-        request, by_line = request[:-2], True
+    by_line = payloads[1].endswith(PARAGRAPH_GROUPING_MARK)
+    request = payloads[1].removesuffix(PARAGRAPH_GROUPING_MARK)
     try:
         page_index = int(request.decode("ascii"))
     except ValueError:

@@ -5,7 +5,6 @@ that the driver maps onto whatever candidates exist when the step runs.  A shrun
 still replays: a later step resolves against the document it finds."""
 from __future__ import annotations
 
-import json
 import random
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
@@ -89,6 +88,5 @@ def dumps(ops: Iterable[Op]) -> list[dict]:
     return [asdict(o) for o in ops]
 
 
-def loads(rows: Iterable[dict] | str) -> list[Op]:
-    data = json.loads(rows) if isinstance(rows, str) else rows
-    return [Op(**row) for row in data]
+def loads(rows: Iterable[dict]) -> list[Op]:
+    return [Op(**row) for row in rows]

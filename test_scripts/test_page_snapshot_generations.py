@@ -24,11 +24,12 @@ from model import page_snapshot  # noqa: E402
 from model.edit_commands import EditTextCommand, EditTextResult  # noqa: E402
 from model.page_snapshot import capture_page_graph, restore_page_graph  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
-from test_scripts.test_ocr_history import BODY, add_textbox, assert_ocr, ocr  # noqa: E402
-from test_scripts.test_ocr_history_edges import layer_writes_are_gated, new_model  # noqa: E402, F401
+from test_scripts.test_ocr_history import BODY, add_textbox, assert_ocr, new_model, ocr  # noqa: E402
+from test_scripts.test_ocr_history_edges import layer_writes_are_gated  # noqa: E402, F401
 from test_scripts.test_ocr_object_values import (  # noqa: E402
     NATIVE,
     SHAPES,
+    content_parts,
     others_read,
     pdf_bytes,
     picture_pixel,
@@ -67,8 +68,7 @@ def wrong_references(doc: fitz.Document) -> set[tuple[int, int, int | None]]:
 def native_content(path: Path, password: str = "") -> list[bytes]:
     """The page's own decoded content streams as qpdf finds them; a missing one is a failure, not an empty one."""
     with pikepdf.open(str(path), password=password) as pdf:
-        contents = pdf.pages[0].obj.Contents
-        parts = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+        parts = content_parts(pdf.pages[0])
         assert all(isinstance(part, pikepdf.Stream) for part in parts), parts
         return [b" ".join(part.read_bytes().split()) for part in parts if "/AMAMOCR" not in part.stream_dict]
 
@@ -165,10 +165,10 @@ def test_undo_and_redo_after_a_save_keep_the_page_for_other_readers(tmp_path, sh
             m.save_as(str(out))
             with fitz.open(str(out)) as saved:
                 assert wrong_references(saved) == set(), where
-            for text in others_read(out):
+            texts = others_read(out)
+            for text in texts:
                 assert NATIVE in text, where
-            with pypdf.PdfReader(str(out)) as reader:
-                assert ("AddedBox" in reader.pages[0].extract_text()) == (where == "done" or where == f"redo {steps}/{steps}")
+            assert ("AddedBox" in texts[0]) == (where == "done" or where == f"redo {steps}/{steps}")
             if shape != "empty-name":  # MuPDF's writer loses that name at a save, with or without OCR
                 assert picture_pixel(m.doc[0]) == (0, 0, 0), where
 

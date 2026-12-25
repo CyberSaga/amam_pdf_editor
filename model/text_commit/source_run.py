@@ -400,7 +400,7 @@ def group_page_runs(
 def _shown_array_text(
     page: fitz.Page,
     show: ShowOp,
-    streams: Mapping[int, bytes] | None,
+    streams: Mapping[int, bytes],
     registry: DocumentFontRegistry,
     resolved: dict[str, FontCapability | None],
 ) -> str | None:
@@ -412,7 +412,7 @@ def _shown_array_text(
     between, beyond or beside those is MuPDF's own judgement: ``None``.
     ``Tz`` scales a kern on the page, so both readings must agree.
     """
-    stream = streams.get(show.stream_xref) if streams is not None else None
+    stream = streams.get(show.stream_xref)
     spans = tj_item_spans(stream, show) if stream is not None else None
     if stream is None or not spans or spans[0].kind == "kern":
         return None
@@ -464,7 +464,7 @@ def _prove_line(
     untracked: Sequence[_UntrackedBand | None] = (),
     *,
     origin_index: _OriginIndex | None = None,
-    streams: Mapping[int, bytes] | None = None,
+    streams: Mapping[int, bytes],
 ) -> SourceRunGroup | None:
     first = members[0]
     first_origin = fitz.Point(first.origin)

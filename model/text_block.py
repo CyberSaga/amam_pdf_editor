@@ -64,11 +64,12 @@ class PageIndexEntry:
     fallback_rows: tuple[FallbackRow, ...]
 
 
-def _build_fallback_rows(blocks_raw: list[dict], indexes: list[int] | None = None) -> list[FallbackRow]:
-    # The index dict is content_textpage(page, 0) + "dict": the very
-    # extraction the miss fallback used to redo per lookup.
+def _build_fallback_rows(numbered: list[tuple[int, int, dict]]) -> list[FallbackRow]:
+    # ``numbered``: ``text_block_parsing.numbered_blocks`` of the index dict,
+    # content_textpage(page, 0) + "dict": the very extraction the miss
+    # fallback used to redo per lookup.
     rows: list[FallbackRow] = []
-    for block_idx, block in zip(indexes if indexes is not None else range(len(blocks_raw)), blocks_raw):
+    for _position, block_idx, block in numbered:
         if block.get("type") != 0:
             continue
         font_name = "helv"
@@ -155,9 +156,7 @@ def extract_page_entry(
         paragraphs=tuple(paragraphs),
         run_map=run_map,
         plain_lines=tuple(plain_lines),
-        fallback_rows=tuple(
-            _build_fallback_rows([b for _pos, _idx, b in numbered], [idx for _pos, idx, _b in numbered])
-        ),
+        fallback_rows=tuple(_build_fallback_rows(numbered)),
     )
 
 
@@ -574,10 +573,6 @@ class TextBlockManager:
             f"page {page_num + 1}: {len(blocks)} blocks, {len(spans)} spans(runs), "
             f"{len(paragraphs)} paragraphs"
         )
-
-    @staticmethod
-    def _build_fallback_rows(blocks_raw: list[dict]) -> list[FallbackRow]:
-        return _build_fallback_rows(blocks_raw)
 
     @contextmanager
     def without_ocr(self) -> Iterator[None]:

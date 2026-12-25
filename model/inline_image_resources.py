@@ -11,9 +11,12 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
+from model.inline_image_boundary import _COMPONENTS as _ASSUMED
+
 logger = logging.getLogger(__name__)
 
-_COMPONENTS = {"G": 1, "DeviceGray": 1, "RGB": 3, "DeviceRGB": 3, "CMYK": 4, "DeviceCMYK": 4}
+# the names the boundary proof counts components for, without their slash: exactly these must not be redefined
+_COMPONENTS = {name[1:].decode("ascii"): count for name, count in _ASSUMED.items()}
 _FAMILIES = {"CalGray": 1, "CalRGB": 3, "Lab": 3}
 _BEFORE_WORD = b"\x00\t\n\x0c\r ()<>[]{}/%"
 _AFTER_BI = b"\x00\t\n\x0c\r /"

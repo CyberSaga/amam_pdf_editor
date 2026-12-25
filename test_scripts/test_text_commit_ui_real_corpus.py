@@ -78,6 +78,7 @@ from model.text_commit.dto import (  # noqa: E402
     TextCommitSettings,
 )
 from model.text_commit.engine import TieredCommitEngine  # noqa: E402
+from test_scripts.form_oracles import pdftoppm as _pdftoppm  # noqa: E402
 
 pytestmark = pytest.mark.needs_fixtures
 
@@ -179,13 +180,6 @@ def _code_revision() -> dict:
         "dirty": bool(status.strip()) if status is not None else None,
         "dirty_diff_id": hasher.hexdigest() if diff is not None else "unknown",
     }
-
-
-def _pdftoppm() -> str | None:
-    configured = os.environ.get("PDF_EDITOR_PDFTOPPM")
-    if configured:
-        return configured if Path(configured).is_file() else None
-    return shutil.which("pdftoppm")
 
 
 def _tool_versions(pdftoppm: str | None) -> dict:

@@ -13,7 +13,7 @@ from model.text_commit.dto import FontResourceAction, TextCommitSettings
 from model.text_commit.fonts import DocumentFontRegistry
 from model.text_commit.same_face import read_face
 from test_scripts import a2_paragraph_fixtures as fx
-from test_scripts.test_a2_wiring import _command, _hit, _preview, _streams
+from test_scripts.a2_retypeset_harness import _command, _hit, _open, _preview, _streams
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
 
 TYPED = "測"  # in the face, on no page of the fixture
@@ -34,19 +34,12 @@ def fonts_dir(tmp_path, monkeypatch) -> Path:
 def opened(tmp_path):
     models: list[PDFModel] = []
 
-    def _open(shape: str = "acrobat", change=None) -> PDFModel:
-        path = tmp_path / f"{shape}{len(models)}.pdf"
-        with fx.build(fx.list_page(), shape) as doc:
-            if change is not None:
-                change(doc)
-            doc.save(str(path))
-        model = PDFModel(text_commit_settings=TextCommitSettings(preview="plan", paragraph_grouping=True))
-        model.open_pdf(str(path))
-        model.ensure_page_index_built(1)
-        models.append(model)
-        return model
+    def _make(shape: str = "acrobat", change=None) -> PDFModel:
+        settings = TextCommitSettings(preview="plan", paragraph_grouping=True)
+        models.append(_open(tmp_path, shape=shape, settings=settings, change=change))
+        return models[-1]
 
-    yield _open
+    yield _make
     for model in models:
         model.close()
 
@@ -217,16 +210,10 @@ def test_a_save_in_between_keeps_undo_and_redo(fonts_dir, opened, tmp_path, when
     assert _streams(model) == before and set(_fonts(model)) == {"F1", "F2"}
 
 
-def _note(doc: fitz.Document) -> None:
-    note = doc[0].add_text_annot((60, 60), "hi")
-    doc.xref_set_key(note.xref, "AP", "null")
-    doc.xref_set_key(note.xref, "Rect", "[60 600 340 780]")
-
-
 def test_a_note_on_the_page_does_not_block_undo(fonts_dir, opened) -> None:
     """MuPDF reports another box for the note until the page is drawn again."""
     (fonts_dir / "kai.ttf").write_bytes(fx.face(None))
-    model = opened(change=_note)
+    model = opened(change=fx.add_bare_note)
     history, states = model.command_manager, [(_streams(model), _page_dict(model))]
     for wanted in (lambda: _wanted(model), *[
         lambda: _hit(model)[1].text.replace(TYPED, TYPED * 2, 1)

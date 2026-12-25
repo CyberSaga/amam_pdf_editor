@@ -26,7 +26,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from scripts.seqfuzz.fidelity import Rect, Word, center_in, look_changes, plain
+from scripts.seqfuzz.fidelity import Rect, Word, center_in, look_changes, off_by, plain
 from scripts.seqfuzz.ops import Op
 
 PIXEL_DELTA = 8  # a channel that moved by more than this is a changed pixel
@@ -166,7 +166,7 @@ def _turned(box: Rect, size: tuple[float, float], degrees: int) -> Rect:
 
 def _displaced(expected: dict[tuple[int, str], Rect], there: dict[tuple[int, str], Rect]) -> int:
     """How many of the ``expected`` lines that are there are not where they should be, or not as large."""
-    return sum(max(abs(p - q) for p, q in zip(box, there[key])) > WORD_TOLERANCE for key, box in expected.items() if key in there)
+    return sum(off_by(box, there[key]) > WORD_TOLERANCE for key, box in expected.items() if key in there)
 
 
 def changed_pixels(
@@ -200,9 +200,9 @@ def misdrawn(size: tuple[float, float], letters: Iterable[Word], marks: Iterable
                 continue
             kind, colour, opacity = word.look.paint
             wrong |= {name for name, bad in (
-                ("angle", max(abs(p - q) for p, q in zip(word.look.direction, way)) > 0.001),
+                ("angle", off_by(word.look.direction, way) > 0.001),
                 ("size", abs(word.look.size - em) > 0.01),
-                ("colour", kind != 0 or len(colour) != 3 or max(abs(p - q) for p, q in zip(colour, look["color"])) > 0.002),
+                ("colour", kind != 0 or len(colour) != 3 or off_by(colour, look["color"]) > 0.002),
                 ("opacity", abs(opacity - look["opacity"]) > 0.002),
                 ("font", MARK_FONTS.get(look["font"], word.look.font) != word.look.font)) if bad}
         x, y = size[0] / 2 + look["offset_x"], size[1] / 2 + look["offset_y"]
@@ -237,6 +237,8 @@ def words_differ(a: Iterable[Word], b: Iterable[Word], *, outside: Iterable[Rect
     regions = tuple(outside)
     left = [w for w in a if not _touches(w.box, regions)]
     right = [w for w in b if not _touches(w.box, regions)]
+    if [(w.text, w.box) for w in left] == [(w.text, w.box) for w in right]:  # as nearly always
+        return ""
     gone = Counter(w.text for w in left) - Counter(w.text for w in right)
     new = Counter(w.text for w in right) - Counter(w.text for w in left)
     if gone or new:
@@ -246,12 +248,10 @@ def words_differ(a: Iterable[Word], b: Iterable[Word], *, outside: Iterable[Rect
     where: dict[str, list[Rect]] = {}
     for word in right:
         where.setdefault(word.text, []).append(word.box)
-    if [(w.text, w.box) for w in left] == [(w.text, w.box) for w in right]:
-        return ""
     moved = 0
     for word in left:
         boxes = where[word.text]
-        gaps = [max(abs(p - q) for p, q in zip(box, word.box)) for box in boxes]
+        gaps = [off_by(box, word.box) for box in boxes]
         best = gaps.index(min(gaps))
         boxes.pop(best)
         moved += gaps[best] > WORD_TOLERANCE
@@ -296,7 +296,7 @@ def _neighbours_moved(before: Iterable[Word], after: Iterable[Word], out: Outcom
     for word in before:
         if _touches(word.box, out.core) and not center_in(word.box, (out.own,)):
             boxes = places.get(word.text, [])
-            at = next((i for i, box in enumerate(boxes) if max(abs(p - q) for p, q in zip(box, word.box)) <= WORD_TOLERANCE), None)
+            at = next((i for i, box in enumerate(boxes) if off_by(box, word.box) <= WORD_TOLERANCE), None)
             if at is None:
                 moved += 1
             else:
@@ -309,7 +309,7 @@ def _replaced(before: PageObs, after: PageObs, own: Rect) -> tuple[Rect, ...]:
     the edited text anew where it was, and that one was not replaced."""
     held = [(word.text, word.box) for word in after.words]
     return tuple(word.box for word in before.words if center_in(word.box, (own,)) and not any(
-        text == word.text and max(abs(p - q) for p, q in zip(box, word.box)) <= WORD_TOLERANCE for text, box in held))
+        text == word.text and off_by(box, word.box) <= WORD_TOLERANCE for text, box in held))
 
 
 class Reference:
@@ -402,7 +402,7 @@ class Reference:
 
     @staticmethod
     def _same_page(number: int, a: PageObs, b: PageObs, bad: Report, code: str) -> None:
-        if a.rotation != b.rotation or max(abs(p - q) for p, q in zip(a.size, b.size)) > 0.01:
+        if a.rotation != b.rotation or off_by(a.size, b.size) > 0.01:
             bad(f"{code}_ROTATION", f"page {number}: {a.rotation} {a.size} -> {b.rotation} {b.size}")
             return
         count, top = changed_pixels(a.pixels, b.pixels)
@@ -641,11 +641,8 @@ class Reference:
     def _tab_detach(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "DETACH_CHANGED")
         self._tokens_kept(was, seen, bad)
-        unsaved = bool(self._why_unsaved(was))
-        kept = self._saved_marks, self._saved_tokens, self._marks_touched, self._dirty_wrong, self._written
-        self._reset(seen)  # the new window's history starts empty
-        self._saved_marks, self._saved_tokens, self._marks_touched, self._dirty_wrong, self._written = kept
-        self._transferred = unsaved
+        self._transferred = bool(self._why_unsaved(was))  # asked before the history goes
+        self.undo, self.redo, self._saved_top = [], [], None  # the new window's history starts empty
 
     # ------------------------------------------------------------------ dirty flag and history depth
 

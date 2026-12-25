@@ -65,7 +65,7 @@ def signature(result: dict[str, Any]) -> str | None:
 
 
 def shrink_failure(case: str, ops: Sequence[Op], wanted: str, *, max_runs: int = 120, **options: Any) -> ShrinkResult:
-    """Shrink ``ops`` keeping the failure ``wanted``.  Steps after the failing one are cut first (one run less each)."""
+    """Shrink ``ops`` keeping the failure ``wanted``."""
     def still_fails(candidate: list[Op]) -> bool:
         return signature(run_sequence(case, candidate, **options)) == wanted
 

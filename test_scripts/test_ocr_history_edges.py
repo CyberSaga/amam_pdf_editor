@@ -22,7 +22,6 @@ from model.object_requests import DeleteObjectRequest  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
 from model.pdf_optimizer import PdfOptimizeOptions  # noqa: E402
 from model.text_block import OCR_BLOCK_BASE, extract_page_entry, is_ocr_block  # noqa: E402
-from model.text_commit.dto import TextCommitSettings  # noqa: E402
 from model.text_commit.inspect import page_fingerprint  # noqa: E402
 from model.text_commit.cid_fonts import parse_pdf_value  # noqa: E402
 from model.write_gate import WriteGateBusy  # noqa: E402
@@ -33,9 +32,13 @@ from test_scripts.test_ocr_history import (  # noqa: E402
     add_textbox,
     assert_ocr,
     edit,
+    failing_attach,
     hits,
+    make_step,
     native_bytes,
+    new_model,
     ocr,
+    picture,
     snapshot_edit,
     two_pages,
 )
@@ -43,10 +46,6 @@ from test_scripts.test_vector_history_candidate import _delete, _open  # noqa: E
 from utils.pdf_object_source import xref_object_exact  # noqa: E402
 
 OVER_NATIVE = 130.0  # an OCR line drawn over the native "iii" (baseline y = 142 from the top)
-
-
-def new_model() -> PDFModel:
-    return PDFModel(text_commit_settings=TextCommitSettings(engine="tiered", max_tier=1))
 
 
 @pytest.fixture
@@ -253,29 +252,16 @@ def test_deleting_a_table_takes_the_ocr_inside_it(tmp_path):
 @pytest.mark.parametrize("direction", ["undo", "redo"])
 def test_a_step_whose_ocr_cannot_go_back_changes_nothing(model, monkeypatch, kind, direction):
     history = model.command_manager
-    if kind == "snapshot":
-        snapshot_edit(model)
-    elif kind == "textbox":
-        add_textbox(model, "AddedBox")
-    else:
-        edit(model, TIERS[kind][0])
+    make_step(model, kind)
     if direction == "redo":
         assert history.undo() is True
     ocr(model, 1, "KeptScan")
     counts = (history.undo_count, history.redo_count)
     before, text, annots = native_bytes(model, 1), model.doc[0].get_text(), len(list(model.doc[0].annots()))
-    real, failed = ocr_layer.attach, []
-
-    def attach(doc, page_xref, layer, *, reuse=None):
-        if not failed:
-            failed.append(1)
-            raise RuntimeError("no room")
-        return real(doc, page_xref, layer, reuse=reuse)
-
-    monkeypatch.setattr(ocr_layer, "attach", attach)
+    calls = failing_attach(monkeypatch, lambda n: n == 1)
     with pytest.raises(RuntimeError, match="no room"):
         getattr(history, direction)()
-    assert failed
+    assert calls
     assert (history.undo_count, history.redo_count) == counts
     assert native_bytes(model, 1) == before and model.doc[0].get_text() == text
     assert len(list(model.doc[0].annots())) == annots
@@ -291,16 +277,8 @@ def test_a_document_step_that_fails_on_the_second_page_changes_neither(model, mo
     ocr(model, 2, "SecondScan")
     handle, before = model.doc, model.doc.tobytes(no_new_id=True)
     counts, edits = (history.undo_count, history.redo_count), model.edit_count
-    real, seen = ocr_layer.attach, []
-
-    def attach(doc, page_xref, layer, *, reuse=None):
-        seen.append(page_xref)
-        if len(seen) == 2:
-            raise RuntimeError("second page")
-        return real(doc, page_xref, layer, reuse=reuse)
-
-    monkeypatch.setattr(ocr_layer, "attach", attach)
-    with pytest.raises(RuntimeError, match="second page"):
+    failing_attach(monkeypatch, lambda n: n == 2)
+    with pytest.raises(RuntimeError, match="no room"):
         history.undo()
     assert model.doc is handle and handle.tobytes(no_new_id=True) == before
     assert (history.undo_count, history.redo_count) == counts and model.edit_count == edits
@@ -770,14 +748,10 @@ def test_pages_that_share_objects_stay_apart(tmp_path, kind, sibling_ocr):
         if sibling_ocr:
             ocr(m, 2, "SecondScan")
         sibling = look(m, 2)
-        if kind == "snapshot":
-            snapshot_edit(m)
-        elif kind == "textbox":
-            add_textbox(m, "AddedBox")
-        elif kind == "rebuild":
+        if kind == "rebuild":
             recorded(m, "rebuild", [1], lambda: rebuild(m, "中文") is EditTextResult.SUCCESS)
         else:
-            assert edit(m, TIERS[kind][0]).outcome.tier is TIERS[kind][1]
+            make_step(m, kind)
         assert look(m, 2) == sibling
         ocr(m, 1, "FirstScan")
         assert look(m, 2) == sibling
@@ -823,10 +797,7 @@ def test_what_is_added_to_a_page_is_not_added_to_the_page_it_shares_with(tmp_pat
         if kind == "textbox":
             add_textbox(m, "AddedBox")
         else:
-            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8))
-            pix.clear_with(0)
-            picture = pix.tobytes("png")
-            recorded(m, "add_image", [1], lambda: m.add_image_object(1, fitz.Rect(300, 400, 360, 460), picture))
+            recorded(m, "add_image", [1], lambda: m.add_image_object(1, fitz.Rect(300, 400, 360, 460), picture()))
         assert look(m, 1)[1] != first[1]
         assert look(m, 2) == second and _sibling_tables(m, 2) == tables
         assert m.command_manager.undo() is True
@@ -856,12 +827,7 @@ def test_an_encrypted_file_stays_encrypted_and_keeps_its_ocr(tmp_path, kind):
     m = new_model()
     try:
         m.open_pdf(locked, password="user")
-        if kind == "snapshot":
-            snapshot_edit(m)
-        elif kind == "textbox":
-            add_textbox(m, "AddedBox")
-        else:
-            edit(m, TIERS[kind][0])
+        make_step(m, kind)
         ocr(m, 1, "FirstScan")
         for step in (m.command_manager.undo, m.command_manager.redo, m.command_manager.undo):
             assert step() is True, m.last_commit_outcome
@@ -906,9 +872,7 @@ def test_an_addition_does_not_write_a_table_a_page_with_ocr_keeps_for_later(tmp_
             if kind == "textbox":
                 add_textbox(m, "AddedBox", page=2)
                 return
-            pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 4, 4), False)
-            pixmap.clear_with(0)
-            recorded(m, "image", [2], lambda: m.add_image_object(2, fitz.Rect(300, 500, 360, 560), pixmap.tobytes("png")))
+            recorded(m, "image", [2], lambda: m.add_image_object(2, fitz.Rect(300, 500, 360, 560), picture()))
 
         add()
         for step in (None, m.command_manager.undo, m.command_manager.redo, m.command_manager.undo):

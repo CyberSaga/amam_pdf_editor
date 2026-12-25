@@ -74,7 +74,7 @@ class OcrStore:
     # past the end of the restored table; OCR objects must not take them.
     floors: dict[int, int] = field(default_factory=dict)
     identity_lost: bool = False
-    open_pages: dict[int, int] = field(default_factory=dict)  # page index -> bracket depth
+    open_pages: set[int] = field(default_factory=set)  # indexes of the pages inside a bracket
     stepping: bool = False
 
     def seed(self, count: int) -> None:
@@ -215,11 +215,11 @@ def _attach_current(model: PDFModel, store: OcrStore, page_idx: int) -> bool:
     return _reconcile(doc, doc.page_xref(page_idx), layer, store.floors.get(model.xref_epoch, 0))
 
 
-def _refresh_index(model: PDFModel, page_idx: int, *, rebuild: bool) -> None:
+def _refresh_index(model: PDFModel, page_idx: int) -> None:
     """The text index of a page whose layer came or went: rebuilt when it was in use, else left for the next reader."""
     model._invalidate_source_runs([page_idx])
     manager = model.block_manager
-    if rebuild and manager.page_state(page_idx) == "clean":
+    if manager.page_state(page_idx) == "clean":
         try:
             manager.rebuild_page(page_idx, model.doc)
             return
@@ -260,21 +260,21 @@ def _base_page(model: PDFModel, page_idx: int) -> Iterator[None]:
     layer = _layer_of(store, doc, page_idx)
     note_table(model)
     if ocr_layer.detach(doc, doc.page_xref(page_idx)) is not None:
-        _refresh_index(model, page_idx, rebuild=True)
+        _refresh_index(model, page_idx)
     mark = len(store.pending)
-    store.open_pages[page_idx] = 1
+    store.open_pages.add(page_idx)
     try:
         yield
     except BaseException:
         store.take_back(mark)
-        store.open_pages.pop(page_idx, None)
+        store.open_pages.discard(page_idx)
         try:
             _put_back(model, store, page_idx, layer)
         except Exception:  # noqa: BLE001 - the operation's own error is the one to report
             logger.exception("putting the OCR layer back after a failed operation failed (page %s)", page_idx + 1)
             model.mark_session_damaged("OCR layer could not be put back")
         raise
-    store.open_pages.pop(page_idx, None)
+    store.open_pages.discard(page_idx)
     _put_back(model, store, page_idx, layer)
     _drain(model, store)
 
@@ -320,7 +320,7 @@ def all_or_nothing(model: PDFModel, pages: Sequence[int]) -> Iterator[Whole]:
                 for page_idx, snapshot in before.items():
                     with base_page(model, page_idx):
                         restore_page_graph(model.doc, page_idx, snapshot, xref_epoch=model.xref_epoch)
-                    _refresh_index(model, page_idx, rebuild=True)
+                    _refresh_index(model, page_idx)
                 if book is not None:
                     book.restore(model)
                 if model.edit_count != edit_count:
@@ -387,7 +387,7 @@ def restore_page(model: PDFModel, page_idx: int, restore: Callable[[], object]) 
 
 def _put_back(model: PDFModel, store: OcrStore, page_idx: int, before: OcrLayer | None) -> None:
     if _attach_current(model, store, page_idx) or before is not None:
-        _refresh_index(model, page_idx, rebuild=True)
+        _refresh_index(model, page_idx)
     doc = model.doc
     if doc is not None and _is_page(doc, page_idx):  # a layer that is not ours lets go of what the edit replaced
         ocr_layer.settle(doc, doc.page_xref(page_idx), floor=store.floors.get(model.xref_epoch, 0))
@@ -467,7 +467,6 @@ def _page_step(model: PDFModel, cmd: Any, page_idx: int, step: Step) -> Iterator
             whole.done = step.done
     except BaseException:
         if whole.guarded and whole.done:  # the command stays on its stack, as it was before the step
-            step.done = False
             vars(cmd).clear()
             vars(cmd).update(state)
         raise
@@ -478,7 +477,7 @@ def _settle_all(model: PDFModel, store: OcrStore) -> None:
     for page_idx in range(len(store.page_ids)):
         try:
             if _attach_current(model, store, page_idx):
-                _refresh_index(model, page_idx, rebuild=True)
+                _refresh_index(model, page_idx)
         except Exception:
             logger.exception("putting the OCR layer back failed (page %s)", page_idx + 1)
             model.mark_session_damaged("OCR layer could not be put back")
@@ -585,7 +584,7 @@ def revoke(model: PDFModel, page_idx: int, rects: Iterable[Any]) -> None:
         ocr_layer.forget_strings(model.doc, page_idx)
         _cut(model, store, store.page_ids[page_idx], areas, _layer_of(store, model.doc, page_idx))
         if page_idx not in store.open_pages and _attach_current(model, store, page_idx):
-            _refresh_index(model, page_idx, rebuild=True)
+            _refresh_index(model, page_idx)
 
 
 def _cut(model: PDFModel, store: OcrStore, page_id: int, rects: Rects, layer: OcrLayer | None) -> None:
@@ -610,7 +609,7 @@ def attach_revocations(model: PDFModel, cmd: Any) -> None:
 
 def _revoke_again(model: PDFModel, store: OcrStore, cmd: Any) -> None:
     for page_id, rects in getattr(cmd, "ocr_revocations", ()):
-        if page_id in store.page_ids and page_id not in store.layers:
+        if page_id in store.page_ids:
             _layer_of(store, model.doc, store.page_ids.index(page_id))
         _cut(model, store, page_id, rects, store.layers.get(page_id))
 

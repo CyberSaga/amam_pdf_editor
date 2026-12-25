@@ -77,7 +77,7 @@ def find(sources: Mapping[str, str]) -> list[Finding]:
     for path, tree in trees.items():
         for where, node, enclosing in _tries(tree):
             calls = tuple(sorted({c for c in map(_mupdf_call, _own_calls(node.body)) if c}))
-            if any(_covers(outer, path, constants, _COVERING) for outer in (node, *enclosing)):
+            if not calls or any(_covers(outer, path, constants, _COVERING) for outer in (node, *enclosing)):
                 continue
             if any(_covers(outer, path, constants, _COVERING | {"RuntimeError"}) for outer in (node, *enclosing)):
                 calls = tuple(c for c in calls if c not in _AS_RUNTIME_ERROR)

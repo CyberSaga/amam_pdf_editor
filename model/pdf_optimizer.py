@@ -360,15 +360,15 @@ def resolve_optimize_execution_profile(
     )
 
 
-def _document_bytes(model: PDFModel, doc: fitz.Document, *, no_new_id: int = 1) -> bytes:
-    """``doc.tobytes(garbage=0, no_new_id=...)`` (decrypting, as before) via the native sink.
+def _document_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
+    """``doc.tobytes(garbage=0, no_new_id=1)`` (decrypting, as before) via the native sink.
 
     Always in memory: the optimizer's working documents are routinely decrypted
     copies of an encrypted source (``capture_optimize_source``), which must never be
     written to a temp file (H10-2 Part B).
     """
     return model.serialize_document_bytes(
-        doc, garbage=0, no_new_id=no_new_id, encryption=fitz.PDF_ENCRYPT_NONE, in_memory=True
+        doc, garbage=0, encryption=fitz.PDF_ENCRYPT_NONE, in_memory=True
     )
 
 
@@ -382,7 +382,7 @@ def _isolated_plain_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
     with the owning session's password and closed before this returns.
     """
     with isolated_copy(doc, model.password_for_handle(doc)) as copy:
-        return _document_bytes(model, copy, no_new_id=1)
+        return _document_bytes(model, copy)
 
 
 def _session_doc(model: PDFModel, session_id: str | None) -> fitz.Document | None:
@@ -1090,7 +1090,7 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
     try:
         prepared = model.tools.prepare_doc_for_save(resolved_sid, cloned)
         captured_doc = prepared if prepared is not None else cloned
-        payload = _document_bytes(model, captured_doc, no_new_id=1)
+        payload = _document_bytes(model, captured_doc)
     finally:
         if prepared is not None and prepared is not cloned:
             prepared.close()

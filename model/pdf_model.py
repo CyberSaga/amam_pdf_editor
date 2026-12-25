@@ -2206,6 +2206,9 @@ class PDFModel:
                 raise
 
             session_id = str(uuid.uuid4())
+            # File-backed only: a repaired / compacted / in-memory doc never
+            # saves incrementally (``name == "pdf"`` is a stream, not a file).
+            backed_length = int(doc.xref_length()) if self._backing_file(doc) is not None else None
             session = DocumentSession(
                 session_id=session_id,
                 canonical_path=canonical_path,
@@ -2216,16 +2219,10 @@ class PDFModel:
                 # re-authenticate the reopened handle (see _reopen_doc_after_save).
                 password=password,
                 auth_level=auth_level,
-                # File-backed only: a repaired / compacted / in-memory doc never
-                # saves incrementally (``name == "pdf"`` is a stream, not a file).
-                persisted_xref_length=(
-                    int(doc.xref_length()) if self._backing_file(doc) is not None else None
-                ),
-                opened_xref_length=(
-                    int(doc.xref_length()) if self._backing_file(doc) is not None else None
-                ),
+                persisted_xref_length=backed_length,
+                opened_xref_length=backed_length,
                 file_locks=[file_lock],
-                unread_objects=unread_objects and not self._doc_needs_xref_repair(doc) and self._backing_file(doc) is not None,
+                unread_objects=unread_objects and not self._doc_needs_xref_repair(doc) and backed_length is not None,
                 # B7 drafts 6b (design 2.4): an encrypted file (owner-password-only too: the trailer's string)
                 holds_encrypted_content=doc_bytes.source_is_encrypted(doc),
             )
@@ -3958,7 +3955,7 @@ class PDFModel:
 
         spans = self.block_manager.get_runs(page_idx)
         if not spans:
-            text = (visible_clip_text(page, clipped_unrotated, sort=True) or "").strip()
+            text = (visible_clip_text(page, clipped_unrotated) or "").strip()
             return text, (fitz.Rect(clipped) if text else None)
 
         selected_keys: set[tuple[int, int]] = set()

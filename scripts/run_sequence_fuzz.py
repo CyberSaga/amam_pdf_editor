@@ -48,19 +48,19 @@ def _one(case: str, seed: int, args: argparse.Namespace, out: Path) -> dict[str,
     if wanted and args.shrink_runs:
         at = result["violations"][0]["at"]
         kept = steps[: at + 1] if 0 <= at < len(steps) else steps
-        if signature(run_sequence(case, kept, **options)) != wanted:
-            kept = steps
-        try:
-            small = shrink_failure(case, kept, wanted, max_runs=args.shrink_runs, **options)
-        except ValueError:
-            record["shrunk"] = {"error": "the failure did not repeat"}
-        else:
+        record["shrunk"] = {"error": "the failure did not repeat"}
+        for start in ([kept, steps] if kept != steps else [steps]):
+            try:
+                small = shrink_failure(case, start, wanted, max_runs=args.shrink_runs, **options)
+            except ValueError:  # ``start`` does not fail
+                continue
             again = run_sequence(case, small.ops, **options)
             lean = run_sequence(case, small.ops, lean=True, **options)
             record["shrunk"] = {
                 "ops": ops_mod.dumps(small.ops), "runs": small.runs, "one_minimal": not small.exhausted,
                 "confirmed": signature(again) == wanted, "confirmed_lean": signature(lean) == wanted,
                 "violations": again["violations"]}
+            break
     (out / f"{case}-{seed}.json").write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
     line = f"{case:17} seed {seed:4} {result['status']:9} {record['seconds']:6.1f}s {wanted or result.get('error', '')}"
     if "shrunk" in record:

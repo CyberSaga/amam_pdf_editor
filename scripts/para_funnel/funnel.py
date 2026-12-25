@@ -139,8 +139,8 @@ class Case:
         on a page that has one the page itself is compared: picture, streams and the recognised words."""
         if self.lane != "ocr":
             return _changed(before.objects, digest(doc)) > 0
-        now = self._state(doc)
-        return bool(checks.same_page(before.picture, now.picture)) or (before.streams, before.ocr) != (now.streams, now.ocr)
+        picture, rest = self._picture(doc), (_streams(doc, self.number), self._ocr_words(doc))
+        return bool(checks.same_page(before.picture, picture)) or (before.streams, before.ocr) != rest
 
     def _drive(self, model: PDFModel) -> str:
         model.open_pdf(str(self.path))

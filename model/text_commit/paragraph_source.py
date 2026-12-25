@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass, replace
+from statistics import median
 from typing import Protocol
 
 import fitz
@@ -24,7 +25,6 @@ from model.text_reflow import (
     ShareEvidence,
     SourceLine,
     Token,
-    content_end,
     detect_justification,
     natural_width,
     plain_end,
@@ -134,8 +134,6 @@ class GlyphAtom:
     label: bool
     #: ``""``, ``" "`` (the text has a space no glyph paints) or a newline.
     before: str
-    #: The share of justification contained in ``lead``.
-    share: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -143,8 +141,6 @@ class SourceLayout:
     """Lines and edges of the source (user space, y up)."""
 
     lines: tuple[SourceLine, ...]
-    #: x of the first body glyph of each line.
-    starts: tuple[float, ...]
     baselines: tuple[float, ...]
     right: float
     pitch: float
@@ -230,14 +226,8 @@ def bind_paragraph(
     }
     movable = {g.show for g in analysis.glyphs if g.show in shows and g.index not in label}
     _check_shows(doc, page, analysis, sorted(shows), shows - movable)
-    atoms = _atoms(analysis, target, members)
+    atoms = _atoms(analysis, target, members, label)
     tokens, layout = _layout(target, atoms)
-    atoms = tuple(
-        GlyphAtom(**{**atom.__dict__, "share": layout.justification.line_shares[atom.line]})
-        if token.share and layout.justification.justified
-        else atom
-        for atom, token in zip(atoms, tokens)
-    )
     return ParagraphSource(
         target=target,
         atoms=atoms,
@@ -290,10 +280,8 @@ def _members(
         line = target.lines[number]
         x = glyph.page_origin[0]
         if line.box[0] <= x <= line.box[2] or (
-            glyph.show in shows and line.box[2] - 0.5 <= x
+            line.box[2] - 0.5 <= x and (glyph.show in shows or x <= line.box[2] + 0.5)
         ):
-            found[glyph.index] = number
-        elif line.box[2] - 0.5 <= x <= line.box[2] + 0.5:
             found[glyph.index] = number
     # Inside one show the stream order is the reading order as long as a step
     # back stays under one em (a TeX accent is painted over its letter).
@@ -321,17 +309,18 @@ def _check_shows(
 ) -> None:
     """``fixed`` are shows no edit can change (all of them list label): words
     the author gave for them stay true."""
-    chains = None
-    states: dict[str, object] | None = None
+    # Graphics states and owners belong to the page, and one plan may bind many
+    # of its paragraphs: each is read once, by the first show that needs it.
+    notes = analysis.notes
     for index in shows:
         show = analysis.shows[index]
         if show.op_start < 0:
             raise BindRefusal("operand_in_another_stream")
         if not show.clip.proven:
             raise BindRefusal("unproven_clip")
-        if states is None:
-            states = _effective_extgstate(doc, page) or {}
-        _check_graphics_state(doc, show, states)
+        if "graphics_states" not in notes:
+            notes["graphics_states"] = _effective_extgstate(doc, page) or {}
+        _check_graphics_state(doc, show, notes["graphics_states"])
         for at in show.mc_stack:
             mark = analysis.marked[at]
             if mark.tag == "Artifact":
@@ -342,9 +331,9 @@ def _check_shows(
                 raise BindRefusal("replacement_text")
             if mark.mcid is None:
                 continue
-            if chains is None:
-                chains = owner_chains(doc, page)
-            for node in chains.get(mark.mcid, ()):
+            if "owner_chains" not in notes:
+                notes["owner_chains"] = owner_chains(doc, page)
+            for node in notes["owner_chains"].get(mark.mcid, ()):
                 if index not in fixed and (
                     node.has_actual_text or node.has_alt or node.has_expansion
                 ):
@@ -381,7 +370,9 @@ def _atoms(
     analysis: PagePass,
     target: ParagraphBindTarget,
     members: Sequence[tuple[int, PageGlyph]],
+    label: Set[int],
 ) -> tuple[GlyphAtom, ...]:
+    """``label`` are the page glyphs (by index) of the list label."""
     text = target.text
     at = 0
     out: list[GlyphAtom] = []
@@ -424,9 +415,7 @@ def _atoms(
                 lead=lead,
                 rise=(height - target.lines[number].baseline) * -1.0 + glyph.origin[1],
                 space=space,
-                label=target.label_end is not None
-                and number == 0
-                and glyph.page_origin[0] < target.label_end - 0.05,
+                label=glyph.index in label,
                 before=before,
             )
         )
@@ -436,12 +425,6 @@ def _atoms(
 
 
 # =================================================================== layout
-
-
-def _median(values: Sequence[float]) -> float:
-    ordered = sorted(values)
-    half = len(ordered) // 2
-    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2.0
 
 
 def _layout(
@@ -463,7 +446,6 @@ def _layout(
         for a, b in pairs
     ]
     lines: list[SourceLine] = []
-    starts: list[float] = []
     baselines: list[float] = []
     count = len(target.lines)
     for number in range(count):
@@ -480,12 +462,13 @@ def _layout(
             SourceLine(start, end, shown[0].glyph.origin[0], following is None
                        or following.before == "\n")
         )
-        starts.append(shown[0].glyph.origin[0])
         baselines.append(shown[0].glyph.origin[1] - shown[0].rise)
-    _check_left_anchoring(target, lines, raw, starts)
+    _check_left_anchoring(target, lines, raw)
     right = max(plain_end(raw, line) for line in lines)
     tracking = [0.0] + [a.glyph.spacing for a in atoms[:-1]]
     evidence = detect_justification(raw, lines, classes, tracking, right)
+    word_gap = _gap("gap", evidence, raw, classes)
+    cjk_gap = _gap("cjk", evidence, raw, classes)
     if count == 1:
         right = max(right, target.column_right or right)
     tokens: list[Token] = []
@@ -498,7 +481,7 @@ def _layout(
             lead -= evidence.line_shares[atom.line]
             shrink = max(shrink, evidence.baselines[name or ""] - token.lead)
         if i and atoms[i - 1].line != atom.line:
-            lead = _join_lead(atoms[i - 1], atom, evidence, raw, classes)
+            lead = _join_lead(atoms[i - 1], atom, word_gap, cjk_gap)
             share = share or (atom_class(atoms[i - 1], atom) or "") in evidence.baselines
         tokens.append(Token(**{**token.__dict__, "lead": lead, "share": share}))
     if not evidence.justified:
@@ -506,20 +489,19 @@ def _layout(
     steps = [a - b for a, b in zip(baselines, baselines[1:])]
     if any(step <= 0 for step in steps):
         raise BindRefusal("line_order")
-    pitch = _median(steps) if steps else 1.2 * max(a.size for a in atoms)
+    pitch = median(steps) if steps else 1.2 * max(a.size for a in atoms)
     layout = SourceLayout(
         lines=tuple(
             replace(line, last_of_segment=line.end >= len(tokens) or tokens[line.end].hard)
             for line in lines
         ),
-        starts=tuple(starts),
         baselines=tuple(baselines),
         right=right,
         pitch=pitch,
         justification=evidence,
         shrink=shrink if evidence.justified else 0.0,
-        word_gap=_gap("gap", evidence, raw, classes) or 0.25 * max(a.size for a in atoms),
-        cjk_gap=_gap("cjk", evidence, raw, classes),
+        word_gap=word_gap or 0.25 * max(a.size for a in atoms),
+        cjk_gap=cjk_gap,
     )
     return tuple(tokens), layout
 
@@ -544,19 +526,13 @@ def _keep_authors_breaks(
 
 
 def _join_lead(
-    before: GlyphAtom,
-    atom: GlyphAtom,
-    evidence: ShareEvidence,
-    raw: Sequence[Token],
-    classes: Sequence[str | None],
+    before: GlyphAtom, atom: GlyphAtom, word_gap: float | None, cjk_gap: float | None
 ) -> float:
     """The gap two atoms take when a former line end lands inside a line."""
     if atom.before == " ":
-        return _gap("gap", evidence, raw, classes) or 0.25 * atom.size
-    if atom_class(before, atom) == "cjk":
-        found = _gap("cjk", evidence, raw, classes)
-        if found is not None:
-            return found
+        return word_gap or 0.25 * atom.size
+    if cjk_gap is not None and atom_class(before, atom) == "cjk":
+        return cjk_gap
     return before.glyph.spacing
 
 
@@ -567,28 +543,21 @@ def _gap(
     if name in evidence.baselines:
         return evidence.baselines[name]
     leads = [raw[i].lead for i, found in enumerate(classes) if found == name]
-    return _median(leads) if leads else None
+    return median(leads) if leads else None
 
 
 def _check_left_anchoring(
-    target: ParagraphBindTarget,
-    lines: Sequence[SourceLine],
-    tokens: Sequence[Token],
-    starts: Sequence[float],
+    target: ParagraphBindTarget, lines: Sequence[SourceLine], tokens: Sequence[Token]
 ) -> None:
     """Every line hangs from a left edge, or the paragraph is refused."""
     if len(lines) == 1:
         return
+    starts = [line.x0 for line in lines]
     first, rest = starts[0], starts[1:]
     if max(rest) - min(rest) > _START_TOL:
         raise BindRefusal("alignment", "continuation lines start apart")
     if abs(first - rest[0]) > _CENTRE_TOL:
-        ends = []
-        for line in lines:
-            stop = content_end(tokens, line.start, line.end)
-            width = sum(t.advance for t in tokens[line.start : stop])
-            width += sum(t.lead for t in tokens[line.start + 1 : stop])
-            ends.append(line.x0 + width)
+        ends = [line.x0 + natural_width(tokens, line.start, line.end) for line in lines]
         middles = [(a + b) / 2.0 for a, b in zip(starts, ends)]
         for values in (middles, ends):
             if max(values) - min(values) <= _CENTRE_TOL:

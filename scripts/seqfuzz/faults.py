@@ -330,7 +330,7 @@ def rebuild_shows_the_ocr_text(driver: Any) -> None:
         if not rebuilt or layer is None:
             return
         model.doc.update_stream(layer.form_xref, model.doc.xref_stream(layer.form_xref).replace(b"3 Tr", b"0 Tr"))
-        ocr_history._refresh_index(model, page_idx, rebuild=True)  # else the stale index gives the defect away
+        ocr_history._refresh_index(model, page_idx)  # else the stale index gives the defect away
 
     ocr_history.revoke, ocr_history._put_back = note, show
 

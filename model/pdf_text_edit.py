@@ -56,6 +56,7 @@ from model.text_commit.dto import (
     RejectReason,
     TextCommitSettings,
     legacy_commit_outcome,
+    rejected_commit_outcome,
 )
 from model.text_commit.fonts import DocumentFontRegistry
 from model.text_commit.inspect import find_pages_sharing_content_stream
@@ -4956,21 +4957,6 @@ def _pending_legacy_fallback_chain(tier0_fallback_reason: str) -> tuple[str, ...
     return (f"tier0:{tier0_fallback_reason}", "legacy")
 
 
-def _tier0_rejected_outcome(reason: str | None) -> CommitOutcome:
-    """The ``last_commit_outcome`` of an edit the tiered engine refused with
-    ``reason`` and nothing else ran (zero mutation, no legacy fallback)."""
-    return CommitOutcome(
-        status=CommitStatus.REJECTED,
-        tier=None,
-        fallback_chain=(f"tier0:{reason}",),
-        warnings=(),
-        font_outcomes=(),
-        verified_properties=(),
-        degraded_reason=reason,
-        allows_external_reflow=False,
-    )
-
-
 def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
               font: str = "helv", size: float = 12.0,
               color: tuple = (0.0, 0.0, 0.0),
@@ -5148,15 +5134,14 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
             # No other tier may answer in its place (part C): the rebuild
             # would overprint the same neighbours, or the token is spent.
             if paragraph_answer.reason == RejectReason.PREVIEW_STALE:
-                model.last_commit_outcome = _tier0_rejected_outcome(RejectReason.PREVIEW_STALE)
+                model.last_commit_outcome = rejected_commit_outcome(RejectReason.PREVIEW_STALE)
                 logger.info("text_commit_preview_stale page=%s", page_num)
                 return EditTextResult.PREVIEW_STALE
             if paragraph_answer.reason == RejectReason.NO_CHANGE:
                 logger.info("text_commit_no_change page=%s", page_num)
                 return EditTextResult.NO_CHANGE
-            model.last_commit_outcome = dataclasses_replace(
-                _tier0_rejected_outcome(paragraph_answer.reason),
-                fallback_chain=(f"tier2r:{paragraph_answer.reason}",),
+            model.last_commit_outcome = rejected_commit_outcome(
+                paragraph_answer.reason, tier="tier2r"
             )
             return EditTextResult.REJECTED
         else:
@@ -5187,11 +5172,11 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
             # UI step 5: terminal -- checked before strict and before the
             # consent/legacy branch, so a stale token can never reach a
             # fallback chain or the degrade notice.
-            model.last_commit_outcome = _tier0_rejected_outcome(RejectReason.PREVIEW_STALE)
+            model.last_commit_outcome = rejected_commit_outcome(RejectReason.PREVIEW_STALE)
             logger.info("text_commit_preview_stale page=%s", page_num)
             return EditTextResult.PREVIEW_STALE
         if settings.strict:
-            model.last_commit_outcome = _tier0_rejected_outcome(tier0_fallback_reason)
+            model.last_commit_outcome = rejected_commit_outcome(tier0_fallback_reason)
             logger.info(
                 "text_commit_strict_reject page=%s reason=%s",
                 page_num,
@@ -5219,7 +5204,7 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
                 logger.info("text_commit_no_change page=%s", page_num)
                 return EditTextResult.NO_CHANGE
         if not allow_rebuild:
-            model.last_commit_outcome = _tier0_rejected_outcome(real_reason)
+            model.last_commit_outcome = rejected_commit_outcome(real_reason)
             logger.info(
                 "text_commit_rejected page=%s reason=%s", page_num, real_reason
             )

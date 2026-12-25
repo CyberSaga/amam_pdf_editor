@@ -8,7 +8,7 @@ from typing import BinaryIO
 
 import fitz
 
-from model.page_raster import HotPageRaster, rasterize_page, rasterize_thumbnail
+from model.page_raster import HotPageRaster, RasterSamples, rasterize_page, rasterize_thumbnail
 from src.render_worker.protocol import (
     MAX_IMAGE_BYTES, MAX_LOAD_BYTES, Frame, FrameDecoder, ProtocolError, encode_prefix,
 )
@@ -116,6 +116,7 @@ class Worker:
             self.send({"type": "error", "job": job, "reason": "stale", "exc_type": ""})
             return
         rendered = False
+        box = None
         try:
             page = self.doc[header["page"]]
             scale = (thumbnail_render_scale(page) if header["kind"] == "thumb"
@@ -138,19 +139,23 @@ class Worker:
             else:
                 if self.raster_cache is None:
                     self.raster_cache = HotPageRaster(self.doc)
-                if 'view' in header and self._send_region(header):
-                    rendered = True
-                    return
-                raster = self.raster_cache.render(
-                    header['page'], header['scale'], header['profile'],
-                    thumbnail=header['kind'] == 'thumb',
-                    retain=header.get('retain_display_lists', False),
-                    intent=header.get('foreground_intent'),
-                    promotion_allowed=header.get('promotion_allowed', True))
+                found = self._region(header) if 'view' in header else None
+                if found is not None:
+                    raster, box = found
+                else:
+                    raster = self.raster_cache.render(
+                        header['page'], header['scale'], header['profile'],
+                        thumbnail=header['kind'] == 'thumb',
+                        retain=header.get('retain_display_lists', False),
+                        intent=header.get('foreground_intent'),
+                        promotion_allowed=header.get('promotion_allowed', True))
                 raster_path = self.raster_cache.last_path
-            self.send({"type": "image", "job": job, "w": raster.width, "h": raster.height,
-                       "stride": raster.stride, "n": raster.n, "alpha": raster.alpha,
-                       "raster_path": raster_path}, raster.samples)
+            reply = {"type": "image", "job": job, "w": raster.width, "h": raster.height,
+                     "stride": raster.stride, "n": raster.n, "alpha": raster.alpha,
+                     "raster_path": raster_path}
+            if box is not None:
+                reply["region"] = list(box)
+            self.send(reply, raster.samples)
             rendered = True
         except Exception as exc:
             self.send({"type": "error", "job": job, "reason": "render", "exc_type": type(exc).__name__})
@@ -164,20 +169,13 @@ class Worker:
                     fitz.TOOLS.store_shrink(100)
                     self._thumbnail_count_since_trim = 0
 
-    def _send_region(self, header: dict) -> bool:
-        """Answer with the asked view alone; ``False`` when it is refused or fails, so the full page is sent instead."""
+    def _region(self, header: dict) -> tuple[RasterSamples, tuple[int, int, int, int]] | None:
+        """The asked view alone and its box; ``None`` when it is refused or fails, so the full page is sent instead."""
         try:
-            found = self.raster_cache.region(header['page'], header['scale'], header['profile'], tuple(header['view']))
+            return self.raster_cache.region(header['page'], header['scale'], header['profile'], tuple(header['view']))
         except Exception:
             self.raster_cache.clear()
-            return False
-        if found is None:
-            return False
-        raster, box = found
-        self.send({"type": "image", "job": header["job"], "w": raster.width, "h": raster.height,
-                   "stride": raster.stride, "n": raster.n, "alpha": raster.alpha,
-                   "raster_path": self.raster_cache.last_path, "region": list(box)}, raster.samples)
-        return True
+            return None
 
     def dispatch(self, frame: Frame) -> bool:
         kind = frame.header["type"]

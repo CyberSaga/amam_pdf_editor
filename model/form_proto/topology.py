@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import fitz
 
 from model.pdf_content_ops import AffineMatrix, affine_concat
+from model.text_commit.inspect import read_page_streams
 from model.text_commit.pdf_lexer import TokenKind, lex_content_stream
 from model.vector_paths.commit_state import exact_dict_items
 from utils.pdf_object_source import xref_object_exact
@@ -37,13 +38,9 @@ _DEVICE_SPACES = frozenset({"DeviceGray", "DeviceRGB", "DeviceCMYK"})
 _SHOWS = frozenset({b"Tj", b"TJ", b"'", b'"'})
 _PAINTS = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"})
 _PAINT_WORD = re.compile(rb"(?<![^\x00\t\n\x0c\r ])(?:S|s|F|f\*?|B\*?|b\*?)(?![^\x00\t\n\x0c\r ])")
-# state operator -> the key under which only its last value matters
-_NUMERIC_STATE = {
-    b"w": "w", b"J": "J", b"j": "j", b"M": "M", b"d": "d", b"i": "i", b"ri": "ri",
-    b"Tc": "Tc", b"Tw": "Tw", b"Tz": "Tz", b"TL": "TL", b"Tr": "Tr", b"Ts": "Ts",
-}
-_FILL_COLOUR = frozenset({b"g", b"rg", b"k"})
-_STROKE_COLOUR = frozenset({b"G", b"RG", b"K"})
+# state operators of which only the last value matters
+_NUMERIC_STATE = frozenset({b"w", b"J", b"j", b"M", b"d", b"i", b"ri", b"Tc", b"Tw", b"Tz", b"TL", b"Tr", b"Ts"})
+_COLOUR = frozenset({b"g", b"rg", b"k", b"G", b"RG", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"})
 RESTATING = frozenset({"ActualText", "Alt", "E", "OCGs", "MCID"})  # MCID: the structure tree may restate the text
 
 
@@ -106,20 +103,24 @@ def numbers(doc: fitz.Document, text: str | None, count: int) -> tuple[float, ..
     return values if all(math.isfinite(v) for v in values) else None
 
 
-def page_resources(doc: fitz.Document, page_xref: int) -> tuple[int | None, str | None]:
-    """``(holder, value)`` of the page's effective ``/Resources``: its own, else the nearest ancestor's."""
-    node, seen = page_xref, set()
-    while node not in seen:
+def page_lineage(doc: fitz.Document, page_xref: int) -> Iterator[dict[str, str]]:
+    """The entries of the page object, then of each ancestor in the page tree; a cycle ends it."""
+    node: int | None = page_xref
+    seen: set[int] = set()
+    while node is not None and node not in seen:
         seen.add(node)
         items = object_items(doc, node)
+        yield items
+        node = reference(items.get("/Parent"))
+
+
+def page_resources(doc: fitz.Document, page_xref: int) -> str | None:
+    """The page's effective ``/Resources`` as written: its own, else the nearest ancestor's."""
+    for items in page_lineage(doc, page_xref):
         value = items.get("/Resources")
         if value is not None and value.strip() != "null":
-            return node, value
-        parent = reference(items.get("/Parent"))
-        if parent is None:
-            break
-        node = parent
-    return None, None
+            return value
+    return None
 
 
 # ------------------------------------------------------------------------------------------------- content reading
@@ -309,14 +310,14 @@ def read_content(streams: list[tuple[int, bytes]], *, coalesce: bool = False) ->
                 else:
                     run.malformed = True
             elif op in _NUMERIC_STATE:
-                run.put(StateOp(_NUMERIC_STATE[op], raw))
+                run.put(StateOp(op.decode("ascii"), raw))
             elif op == b"Tf":
                 names = [decode_name(v.decode("latin-1")) for k, v in operands if k is TokenKind.NAME]
                 run.put(StateOp("Tf", raw, (("Font", names[-1] if names else ""),)))
             elif op == b"gs":
                 name = decode_name(operands[-1][1].decode("latin-1")) if operands else ""
                 run.put(StateOp(f"gs:{name}", raw, (("ExtGState", name),)))
-            elif op in _FILL_COLOUR or op in _STROKE_COLOUR or op in (b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"):
+            elif op in _COLOUR:
                 _colour(run, op, raw, operands)
             elif op in (b"W", b"W*"):
                 run.clipped = True
@@ -438,7 +439,6 @@ class PageWalk:
     cycles: int = 0
     unresolved: int = 0  # a Do whose name no resource holds, or whose target is unreadable
     images: int = 0
-    malformed_forms: int = 0
     cyclic_forms: set[int] = field(default_factory=set)  # forms that paint themselves, directly or through others
 
 
@@ -508,19 +508,15 @@ class FormReader:
         return (resolve(self.doc, object_items(self.doc, xref).get("/Subtype")) or "").strip() == "/Image"
 
 
-def page_streams(doc: fitz.Document, page: fitz.Page) -> list[tuple[int, bytes]]:
-    return [(int(x), doc.xref_stream(int(x)) or b"") for x in page.get_contents()]
-
-
 def walk_page(doc: fitz.Document, page_index: int, *, reader: FormReader | None = None) -> PageWalk:
     """Every form occurrence ``page_index`` paints, in paint order, parents before children."""
     reader = reader or FormReader(doc)
     page = doc[page_index]
-    streams = page_streams(doc, page)
+    streams = read_page_streams(doc, page)
     reader._charge(sum(len(d) for _, d in streams))
     direct = read_content(streams, coalesce=reader.coalesce)
     walk = PageWalk(page_index=page_index, page_xref=page.xref, direct=direct)
-    _, resources = page_resources(doc, page.xref)
+    resources = page_resources(doc, page.xref)
     for occurrence in _descend(reader, walk, direct.calls, page.xref, resources, ()):
         walk.occurrences.append(occurrence)
         if len(walk.occurrences) > MAX_OCCURRENCES:
@@ -552,8 +548,6 @@ def _descend(
             continue
         if len(above) >= MAX_DEPTH:
             raise TopologyLimit(f"forms nest deeper than {MAX_DEPTH}")
-        if form.content.malformed:
-            walk.malformed_forms += 1
         links = (*above, Link(container_xref=container, call=call, form=form))
         yield Occurrence(page_index=walk.page_index, page_xref=walk.page_xref, links=links)
         if form.content.calls:

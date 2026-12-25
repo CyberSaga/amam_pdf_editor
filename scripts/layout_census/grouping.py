@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from scripts.layout_census.lines import (
     Line,
+    body_start,
     column_measure,
     ends_sentence,
     first_word_width,
@@ -107,7 +108,7 @@ def merge_refusal(page: PageLines, above: Group, below: Group, owners: bool, bar
     elif abs(step - pitch) > 0.05 * pitch:
         return "pitch"
     continuation = above.lines[1].x0 if len(above.lines) > 1 else above.lines[0].x0
-    if abs(first.x0 - continuation) > 1.0 and not (len(above.lines) == 1 and _after_marker(above.lines[0], first.x0)):
+    if abs(first.x0 - continuation) > 1.0 and not (len(above.lines) == 1 and abs(body_start(above.lines[0]) - first.x0) <= 1.0):
         return "indent"
     if barrier(last, first):
         return "drawing_between"
@@ -120,16 +121,6 @@ def merge_refusal(page: PageLines, above: Group, below: Group, owners: bool, bar
     if not last_owners and not first_owners and ends_sentence(last):
         return "sentence_end"
     return None
-
-
-def _after_marker(line: Line, x: float) -> bool:
-    if marker_class(line) is None:
-        return False
-    content = line.content
-    for prev, glyph in zip(content, content[1:]):
-        if not glyph.space and (prev.space or glyph.x - prev.x1 >= 0.5 * line.size):
-            return abs(glyph.x - x) <= 1.0
-    return False
 
 
 def closest_above(groups: Sequence[Group], line: Line) -> Group | None:

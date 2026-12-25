@@ -459,16 +459,21 @@ def admit_show_wrappers(
             )
         if wrapper_class == CLASS_OC_LAYER_VISIBLE:
             continue
-        inert_keys = _INERT_KEYS.get(wrapper_class)
+        if wrapper.tag == "OC":
+            # An /OC tag asks for layer semantics; without a proven layer it is
+            # never inert, whatever its keys are.
+            return McRejection(
+                RejectReason.MC_WRAPPER_NOT_PURE_LAYER,
+                f"wrapper class: {wrapper_class}",
+            )
         keys = _property_keys(doc, wrapper, mapping)
-        if keys is None and wrapper.tag != "OC":
+        if keys is None:
             return McRejection(
                 RejectReason.MC_PROPERTIES_UNRESOLVED,
                 f"wrapper class: {wrapper_class}",
             )
-        # An /OC tag asks for layer semantics; without a proven layer it is
-        # never inert, whatever its keys are.
-        if inert_keys is None or keys is None or wrapper.tag == "OC":
+        inert_keys = _INERT_KEYS.get(wrapper_class)
+        if inert_keys is None:
             return McRejection(
                 RejectReason.MC_WRAPPER_NOT_PURE_LAYER,
                 f"wrapper class: {wrapper_class}",

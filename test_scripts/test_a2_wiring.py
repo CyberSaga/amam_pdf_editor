@@ -2,48 +2,29 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 
 import fitz
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / "test_scripts"):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-import a2_paragraph_fixtures as fx  # noqa: E402
-from a2_retypeset_harness import targets  # noqa: E402
-
-from model import text_index_jobs  # noqa: E402
-from model.edit_commands import EditTextCommand, EditTextResult  # noqa: E402
-from model.pdf_model import PDFModel  # noqa: E402
-from model.pdf_text_edit import (  # noqa: E402
-    derive_paragraph_preview_target,
-    derive_tier0_preview_target,
-)
-from model.text_block import extract_page_entry, page_entry_to_json  # noqa: E402
-from model.text_commit import tier2r  # noqa: E402
-from model.text_commit.dto import CommitTier, RejectReason, TextCommitSettings  # noqa: E402
-from model.text_commit.preview import (  # noqa: E402
-    PlanPreviewRenderer,
-    PlanPreviewRequest,
-    open_preview_session,
+from model import text_index_jobs
+from model.edit_commands import EditTextResult
+from model.pdf_model import PDFModel
+from model.text_block import extract_page_entry, page_entry_to_json
+from model.text_commit import tier2r
+from model.text_commit.dto import CommitTier, RejectReason, TextCommitSettings
+from test_scripts import a2_paragraph_fixtures as fx
+from test_scripts.a2_retypeset_harness import (
+    _command,
+    _hit,
+    _objects,
+    _open,
+    _preview,
+    _streams,
+    _wait,
+    targets,
 )
 
-ON = TextCommitSettings(paragraph_grouping=True)
 ITEM = "1. " + "".join(fx.ITEM_1)  # the gap after the label reads as a space
-
-
-def _open(tmp_path: Path, spec=None, shape: str = "acrobat", settings=ON, **save) -> PDFModel:
-    path = tmp_path / "page.pdf"
-    with fx.build(spec or fx.list_page(), shape) as doc:
-        doc.save(str(path), **save)
-    model = PDFModel(text_commit_settings=settings)
-    model.open_pdf(str(path), **({"password": "x"} if save else {}))
-    model.set_text_target_mode("paragraph")
-    model.ensure_page_index_built(1)
-    return model
 
 
 @pytest.fixture
@@ -52,73 +33,12 @@ def opened(tmp_path):
 
     def _make(**kwargs):
         models.append(_open(tmp_path, **kwargs))
+        models[-1].set_text_target_mode("paragraph")
         return models[-1]
 
     yield _make
     for model in models:
         model.close()
-
-
-def _hit(model: PDFModel, starts: str = "1."):
-    (paragraph,) = [
-        p for p in model.block_manager.get_paragraphs(0) if p.text.startswith(starts)
-    ]
-    run = model.block_manager.find_run_by_id(0, paragraph.run_ids[-1])
-    box = fitz.Rect(run.bbox)
-    hit = model.get_text_info_at_point(
-        1, fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
-    )
-    assert hit is not None
-    return hit, paragraph
-
-
-def _command(model: PDFModel, new_text: str, starts: str = "1.", **extra) -> EditTextCommand:
-    hit, paragraph = _hit(model, starts)
-    return EditTextCommand(
-        model=model, page_num=1, rect=hit.target_bbox, new_text=new_text, font=hit.font,
-        size=hit.size, color=hit.color, original_text=hit.target_text, vertical_shift_left=True,
-        page_snapshot_bytes=model._capture_page_snapshot(0),
-        old_block_id=None, old_block_text=None,
-        target_span_id=hit.target_span_id, target_mode="paragraph", **extra,
-    )
-
-
-def _streams(model: PDFModel) -> list[bytes]:
-    return [model.doc.xref_stream(x) for x in model.doc[0].get_contents()]
-
-
-def _objects(model: PDFModel) -> list[tuple[str, bytes | None]]:
-    doc = model.doc
-    return [
-        (doc.xref_object(x), doc.xref_stream_raw(x) if doc.xref_is_stream(x) else None)
-        for x in range(1, doc.xref_length())
-    ]
-
-
-def _preview(model: PDFModel, new_text: str, starts: str = "1."):
-    hit, _paragraph = _hit(model, starts)
-    where = dict(
-        page_num=1, rect=hit.target_bbox, original_text=hit.target_text,
-        target_span_id=hit.target_span_id, target_mode="paragraph",
-    )
-    target = derive_paragraph_preview_target(model, **where)
-    assert target is not None
-    single = derive_tier0_preview_target(model, **where)
-    session = open_preview_session(
-        model.doc, 0, "a2", password=model.password, serialize=model.serialize_document_bytes
-    )
-    renderer = PlanPreviewRenderer(session)
-    try:
-        return renderer.render(
-            PlanPreviewRequest(
-                session_key="a2", generation=1, target_text=target.text,
-                replacement_text=new_text, expected_origin=None, target_bbox=None,
-                clip_rect=tuple(hit.target_bbox), render_scale=2.0, paragraph=target,
-                paragraph_text=new_text, paragraph_only=single is None,
-            )
-        )
-    finally:
-        renderer.close()
 
 
 # --------------------------------------------------------------------- index
@@ -265,7 +185,7 @@ def _refused(model: PDFModel, wanted: str, **extra) -> tuple[EditTextResult, str
 
 
 def test_no_room_is_final_even_with_a_rebuild_consent(opened) -> None:
-    wanted = ITEM.replace("設計送審", "設計" + "檢查" * 20 + "送審")
+    wanted = ITEM.replace("設計送審", fx.GROW)
     asked = []
     result = _refused(
         opened(), wanted, allow_rebuild=True,
@@ -338,17 +258,6 @@ def test_a_stream_another_page_shows_is_refused(opened) -> None:
 # ------------------------------------------- editor -> preview worker -> commit
 
 
-def _wait(until, seconds: float = 20.0) -> bool:
-    """Let the window work until ``until()`` holds, in steps, not by the clock."""
-    from PySide6.QtTest import QTest
-
-    for _ in range(int(seconds * 100)):
-        if until():
-            return True
-        QTest.qWait(10)
-    return bool(until())
-
-
 def test_a_click_a_typed_word_and_click_away(qapp, tmp_path, monkeypatch) -> None:
     """The whole product path with the flag on, one line longer than before."""
     from PySide6.QtCore import QPointF, Qt
@@ -405,7 +314,7 @@ def test_a_click_a_typed_word_and_click_away(qapp, tmp_path, monkeypatch) -> Non
         assert _streams(model) == before
         box_height = editor.height()
         # one more line, then fewer: the box shows all of it, then goes back
-        longer = text.replace("設計送審", "設計" + "檢查" * 20 + "送審")
+        longer = text.replace("設計送審", fx.GROW)
         editor.setPlainText(longer)
         assert _wait(lambda: tier2r.is_token(editor.current_plan_token())), editor.plan_rejection_reason()
         grown = editor.height()
@@ -429,16 +338,8 @@ def test_a_click_a_typed_word_and_click_away(qapp, tmp_path, monkeypatch) -> Non
 @pytest.fixture
 def noted(tmp_path):
     """A page with a sticky note nobody has drawn an appearance for."""
-    path = tmp_path / "noted.pdf"
-    with fx.build(fx.list_page()) as doc:
-        note = doc[0].add_text_annot((60, 60), "hi")
-        doc.xref_set_key(note.xref, "AP", "null")
-        doc.xref_set_key(note.xref, "Rect", "[60 600 340 780]")
-        doc.save(str(path))
-    model = PDFModel(text_commit_settings=ON)
-    model.open_pdf(str(path))
+    model = _open(tmp_path, change=fx.add_bare_note)
     model.set_text_target_mode("paragraph")
-    model.ensure_page_index_built(1)
     yield model
     model.close()
 

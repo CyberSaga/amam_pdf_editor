@@ -17,6 +17,7 @@ import pytest
 
 from model import xref_compaction
 from model.pdf_model import PDFModel
+from test_scripts.test_vector_history_candidate import _index, _page_stream
 
 EDIT = "MYEDIT"
 VICTIM = 8  # page 3's content stream: only a read of page 3 (or of the whole document) loads it
@@ -232,7 +233,6 @@ def test_the_real_cap_and_a_table_larger_than_its_file(tmp_path: Path) -> None:
 def _vector_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, damaged: bool = False):
     """A model with a planned vector delete on page 1 of a file the open did not read whole."""
     from model.vector_paths import commit_state as cs
-    from model.vector_paths.scan import scan_page
     from test_scripts.test_vector_owner_draft import _plan
 
     square = b"150 160 40 40 re f 20 370 m 120 370 l S"
@@ -248,8 +248,7 @@ def _vector_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, damaged: b
     monkeypatch.setattr(cs, "PACE_MS", 0.0)
     monkeypatch.setattr(xref_compaction, "WALK_STEP", 1, raising=False)
     model = _open(path)
-    streams, frame, _capture = model.vector_page_source(1)
-    model.install_vector_index(1, scan_page(list(streams), frame))
+    _index(model)
     session = model._active_session()
     assert session.unread_objects is True, "fixture: the open skipped the walk"
     return model, session, *_plan(model)
@@ -267,7 +266,7 @@ def _inside(name: str) -> bool:
 
 
 def _squares(model: PDFModel) -> bool:
-    return b"re f" in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())
+    return b"re f" in _page_stream(model)
 
 
 def test_a_vector_delete_lets_the_window_repaint_while_it_reads_the_rest(tmp_path: Path, small_cap: int, monkeypatch) -> None:
@@ -294,7 +293,6 @@ def test_a_vector_delete_survives_a_damaged_table(tmp_path: Path, small_cap: int
     """F-A for the delete: the repair happens before the draft is made, also when a paint in a pump sets it off.  The
     click was made on the table before it, so that one delete is refused as stale; the next one goes through."""
     from model.object_op_refusal import ObjectOpRefusal
-    from model.vector_paths.scan import scan_page
     from test_scripts.test_vector_owner_draft import _plan
 
     model, _session, token, plan = _vector_ready(tmp_path, monkeypatch, damaged=True)
@@ -309,8 +307,7 @@ def test_a_vector_delete_survives_a_damaged_table(tmp_path: Path, small_cap: int
         assert model.record_vector_delete(plan, token, on_yield=on_yield) is None
         assert model.last_object_op_refusal.reason == ObjectOpRefusal.VECTOR_SELECTION_STALE
         assert _squares(model) and model.doc.is_repaired is True
-        streams, frame, _capture = model.vector_page_source(1)
-        model.install_vector_index(1, scan_page(list(streams), frame))
+        _index(model)
         token, plan = _plan(model)
         assert model.record_vector_delete(plan, token, on_yield=on_yield) is not None, model.last_object_op_refusal
         assert not _squares(model)

@@ -36,6 +36,7 @@ from typing import Any
 import fitz
 
 from model.text_commit.fonts import DocumentFontRegistry, FontCapability
+from model.text_commit.glyph_boxes import matrix_concat
 from model.text_commit.inspect import page_fingerprint, read_page_streams
 from model.text_commit.pdf_lexer import (
     TokenKind,
@@ -63,20 +64,6 @@ _EPS = 1e-6
 GLYPH_JOIN_TOL = 0.01
 
 _NAME_ESCAPE = re.compile(r"#([0-9A-Fa-f]{2})")
-
-
-def mat_mul(first: Matrix, second: Matrix) -> Matrix:
-    """``first`` applied first, then ``second`` (PDF row-vector convention)."""
-    a1, b1, c1, d1, e1, f1 = first
-    a2, b2, c2, d2, e2, f2 = second
-    return (
-        a1 * a2 + b1 * c2,
-        a1 * b2 + b1 * d2,
-        c1 * a2 + d1 * c2,
-        c1 * b2 + d1 * d2,
-        e1 * a2 + f1 * c2 + e2,
-        e1 * b2 + f1 * d2 + f2,
-    )
 
 
 def _is_diagonal(m: Matrix) -> bool:
@@ -145,7 +132,6 @@ class ShowRecord:
     items: tuple[ArrayItem, ...]
     mc_stack: tuple[int, ...]
     gs_names: tuple[str, ...]
-    q_depth: int
     #: The operator after this one in the same body, and whether the bytes
     #: that follow still need the line matrix / the cursor of this show.
     next_needs_line_matrix: bool = False
@@ -159,7 +145,6 @@ class MarkedContent:
     index: int
     tag: str
     props: bytes  # raw operand after the tag; b"" for BMC
-    closed: bool = False
 
     @property
     def mcid(self) -> int | None:
@@ -175,19 +160,15 @@ class PageGlyph:
     where MuPDF draws the glyph, in PyMuPDF page space (the two can differ by a
     few hundredths of a point, see ``_Interpreter._drift``).  ``advance`` is the natural advance in user space (the
     font's width only); ``spacing`` is what ``Tc`` and ``Tw`` add after it.
-    ``kerns`` are the numbers of the source array between the previous glyph of
-    the same array and this one.
     """
 
     index: int
     show: int
-    position: int  # ordinal inside the show
     code: bytes
     origin: Point
     page_origin: Point
     advance: float
     spacing: float
-    kerns: tuple[float, ...]
     gid: int = -1
     text: str = ""
     #: Indexes into ``PagePass.trace``: one for a filled glyph, two for a
@@ -203,23 +184,17 @@ class TraceGlyph:
     seqno: int
     kind: int  # 0 fill, 1 stroke, 3 invisible
     font: str
-    size: float
     gid: int
     text: str
     origin: Point
     bbox: Rect
-    color: tuple[float, ...]
-    opacity: float
 
 
 @dataclass(frozen=True)
 class PagePass:
     """The whole analysis; see the module docstring."""
 
-    page_number: int
-    page_xref: int
     fingerprint: str
-    rotation: int
     cropbox: Rect  # page space: (0, 0, width, height)
     to_page: Matrix  # user space -> page space
     shows: tuple[ShowRecord, ...]
@@ -233,9 +208,6 @@ class PagePass:
     foreign_trace: tuple[int, ...] = ()
     #: What later steps read once per page (never part of the analysis).
     notes: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
-
-    def glyphs_of(self, show: int) -> tuple[PageGlyph, ...]:
-        return tuple(g for g in self.glyphs if g.show == show)
 
     def page_rect(self, rect: Rect) -> Rect:
         """A user-space rectangle in page space."""
@@ -484,7 +456,7 @@ class _Interpreter:
             self._end_chunk()
         elif op == b"cm":
             v = self._numbers(data, operands, 6)
-            gs.ctm = mat_mul((v[0], v[1], v[2], v[3], v[4], v[5]), gs.ctm)
+            gs.ctm = matrix_concat((v[0], v[1], v[2], v[3], v[4], v[5]), gs.ctm)
             self._end_chunk()
         elif op == b"gs":
             if operands and operands[-1][0] is TokenKind.NAME:
@@ -508,8 +480,7 @@ class _Interpreter:
         elif op == b"EMC":
             if not self._mc_open:
                 raise _Malformed("emc_underflow")
-            at = self._mc_open.pop()
-            self.marked[at] = replace(self.marked[at], closed=True)
+            self._mc_open.pop()
             self._end_chunk()
         else:
             self._path_operator(data, op, operands)
@@ -540,7 +511,7 @@ class _Interpreter:
 
     def _next_line(self, tx: float, ty: float) -> None:
         self._follow(True, False)
-        self._tlm = mat_mul((1.0, 0.0, 0.0, 1.0, tx, ty), self._tlm)
+        self._tlm = matrix_concat((1.0, 0.0, 0.0, 1.0, tx, ty), self._tlm)
         self._tm = self._tlm
         self._cursor_known = True
         self._drift = 0.0
@@ -614,7 +585,6 @@ class _Interpreter:
             items=tuple(items),
             mc_stack=tuple(self._mc_open),
             gs_names=gs.gs_names,
-            q_depth=len(self._stack),
         )
         placed = self._place(show) if self._cursor_known else None
         self.shows.append(show)
@@ -627,10 +597,8 @@ class _Interpreter:
         th = state.tz / 100.0
         cursor = drawn = 0.0
         placed: list[_Placed] = []
-        kerns: list[float] = []
         for item in show.items:
             if item.data is None:
-                kerns.append(item.kern)
                 shift = item.kern / 1000.0 * state.size * th
                 cursor -= shift
                 drawn -= shift
@@ -645,16 +613,12 @@ class _Interpreter:
                 if code == b" ":
                     extra += state.tw * th
                 placed.append(
-                    _Placed(
-                        code, cursor, self._drift + drawn - cursor, natural, extra,
-                        tuple(kerns),
-                    )
+                    _Placed(code, cursor, self._drift + drawn - cursor, natural, extra)
                 )
-                kerns = []
                 cursor += natural + extra
                 drawn += math.floor(width + 0.5) / 1000.0 * state.size * th + extra
         self._drift += drawn - cursor
-        self._tm = mat_mul((1.0, 0.0, 0.0, 1.0, cursor, 0.0), show.tm)
+        self._tm = matrix_concat((1.0, 0.0, 0.0, 1.0, cursor, 0.0), show.tm)
         return placed
 
 
@@ -668,7 +632,6 @@ class _Placed:
     drift: float  # see ``_Interpreter._drift``
     natural: float
     extra: float
-    kerns: tuple[float, ...]
 
 
 def _intersect_clip(clip: Clip, path: list[Rect | None]) -> Clip:
@@ -747,7 +710,6 @@ def read_trace(page: fitz.Page) -> tuple[TraceGlyph, ...]:
     """
     out: list[TraceGlyph] = []
     for span in page.get_texttrace():
-        color = tuple(float(v) for v in (span.get("color") or ()))
         for ucs, gid, origin, bbox in span["chars"]:
             char = chr(ucs) if 0 < ucs <= 0x10FFFF else "�"
             if gid < 0 and out and out[-1].seqno == span["seqno"]:
@@ -759,15 +721,12 @@ def read_trace(page: fitz.Page) -> tuple[TraceGlyph, ...]:
                     seqno=int(span["seqno"]),
                     kind=int(span["type"]),
                     font=str(span["font"]),
-                    size=float(span["size"]),
                     gid=int(gid),
                     text=char,
                     origin=(float(origin[0]), float(origin[1])),
                     bbox=(
                         float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
                     ),
-                    color=color,
-                    opacity=float(span.get("opacity", 1.0)),
                 )
             )
     return tuple(out)
@@ -816,10 +775,7 @@ def build_page_pass(
     cannot read comes back with ``refusal`` set and no shows."""
     to_page = page.transformation_matrix
     base = PagePass(
-        page_number=int(page.number or 0),
-        page_xref=page.xref,
         fingerprint=fingerprint or page_fingerprint(doc, page),
-        rotation=int(page.rotation),
         cropbox=(0.0, 0.0, float(page.rect.width), float(page.rect.height)),
         to_page=(to_page.a, to_page.b, to_page.c, to_page.d, to_page.e, to_page.f),
         shows=(),
@@ -889,7 +845,7 @@ def _join(
             continue
         state = show.state
         capability = capabilities.get(state.font or "")
-        trm = mat_mul(show.tm, show.ctm)
+        trm = matrix_concat(show.tm, show.ctm)
         kinds = _TRACE_KINDS.get(state.tr)
         reason: str | None = None
         if kinds is None:
@@ -898,7 +854,7 @@ def _join(
             reason = "matrix_not_upright"
         elif trm[0] <= _EPS or trm[3] <= _EPS or state.tz <= 0 or state.size <= 0:
             reason = "matrix_not_upright"
-        for position, item in enumerate(placed):
+        for item in placed:
             # The rise is a text-space offset, so it goes through the matrix.
             x = item.cursor * trm[0] + state.ts * trm[2] + trm[4]
             y = item.cursor * trm[1] + state.ts * trm[3] + trm[5]
@@ -910,13 +866,11 @@ def _join(
             glyph = PageGlyph(
                 index=len(glyphs),
                 show=show.index,
-                position=position,
                 code=item.code,
                 origin=(x, y),
                 page_origin=page_origin,
                 advance=item.natural * trm[0],
                 spacing=item.extra * trm[0],
-                kerns=item.kerns,
             )
             if reason is None and kinds is not None:
                 found, why = _partners(

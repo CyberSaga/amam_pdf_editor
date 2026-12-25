@@ -2,19 +2,16 @@
 from __future__ import annotations
 
 import re
-import sys
-from pathlib import Path
 
 import fitz
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import a2_paragraph_fixtures as fx  # noqa: E402
-from a2_retypeset_harness import bind, edit, line_texts  # noqa: E402
-
-from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
-from model.text_commit.paragraph_source import BindRefusal  # noqa: E402
-from model.text_commit.retypeset import map_edit, plan_retypeset  # noqa: E402
+from model.text_commit.fonts import DocumentFontRegistry
+from model.text_commit.page_pass import build_page_pass
+from model.text_commit.paragraph_source import BindRefusal, bind_paragraph
+from model.text_commit.retypeset import map_edit, plan_line_pitch, plan_retypeset
+from test_scripts import a2_paragraph_fixtures as fx
+from test_scripts.a2_retypeset_harness import bind, edit, line_texts, targets
 
 SHAPES = sorted(fx.SHAPES)
 LINES = ["1." + fx.ITEM_1[0], fx.ITEM_1[1], fx.ITEM_1[2]]
@@ -80,7 +77,7 @@ def test_growth_into_the_next_paragraph_is_refused_untouched(shape: str) -> None
     with fx.build(fx.list_page(), shape) as doc:
         data = doc.tobytes(no_new_id=True)
         with pytest.raises(BindRefusal) as caught:
-            edit(doc, "1.", "設計送審", "設計" + "檢查" * 20 + "送審")
+            edit(doc, "1.", "設計送審", fx.GROW)
         assert caught.value.reason == "reflow_does_not_fit"
         assert doc.tobytes(no_new_id=True) == data
 
@@ -109,9 +106,6 @@ def test_the_caret_decides_between_equal_places() -> None:
     assert map_edit("abcd", "abXd") == [0, 1, None, 3]
 
 
-GROW = "設計" + "檢查" * 20 + "送審"
-
-
 def _refusal(doc, starts: str, old: str, new: str) -> str:
     data = doc.tobytes(no_new_id=True)
     with pytest.raises(BindRefusal) as caught:
@@ -131,7 +125,7 @@ def _y(page_y: float) -> float:
 
 def test_free_space_below_lets_the_paragraph_grow() -> None:
     with _lonely() as doc:
-        done = edit(doc, "請A標", "設計送審", GROW)
+        done = edit(doc, "請A標", "設計送審", fx.GROW)
     assert done.plan.lines_after == 4
 
 
@@ -140,7 +134,7 @@ def test_growth_out_of_a_cell_drawn_as_one_rectangle_is_refused(paint: str) -> N
     # The cell holds the three lines and ends 8 points below the last one.
     cell = f"0.9 g {fx.BODY - 6} {_y(250)} {fx.RIGHT - fx.BODY + 30} 70 re {paint}".encode()
     with _lonely(before=cell) as doc:
-        assert _refusal(doc, "請A標", "設計送審", GROW) == "reflow_does_not_fit"
+        assert _refusal(doc, "請A標", "設計送審", fx.GROW) == "reflow_does_not_fit"
     with _lonely(before=cell) as doc:  # an edit that stays inside is fine
         assert edit(doc, "請A標", "設計送審", "設計檢查送審").plan.lines_after == 3
 
@@ -150,13 +144,13 @@ def test_growth_over_a_tightly_set_next_paragraph_is_refused(gap: float) -> None
     spec = fx.plain_page([(fx.ITEM_1, 200.0)])
     spec.runs.extend(fx.line_runs("七、說明", fx.BODY - 40, _y(242.0 + gap)))
     with fx.build(spec) as doc:
-        assert _refusal(doc, "請A標", "設計送審", GROW) == "reflow_does_not_fit"
+        assert _refusal(doc, "請A標", "設計送審", fx.GROW) == "reflow_does_not_fit"
 
 
 def test_a_rule_below_stops_growth() -> None:
     rule = f"{fx.BODY} {_y(255)} m {fx.RIGHT} {_y(255)} l S".encode()
     with _lonely(after=rule) as doc:
-        assert _refusal(doc, "請A標", "設計送審", GROW) == "reflow_does_not_fit"
+        assert _refusal(doc, "請A標", "設計送審", fx.GROW) == "reflow_does_not_fit"
 
 
 def _grid(rule_y: float, one_path: bool) -> bytes:
@@ -175,23 +169,15 @@ def _grid(rule_y: float, one_path: bool) -> bytes:
 def test_a_table_rule_is_never_crossed_or_jumped(one_path: bool, rule_y: float) -> None:
     # 246.5 and 248 lie in the gap between two lines of text, touching neither.
     with _lonely(before=_grid(rule_y, one_path)) as doc:
-        assert _refusal(doc, "請A標", "設計送審", GROW) == "reflow_does_not_fit"
+        assert _refusal(doc, "請A標", "設計送審", fx.GROW) == "reflow_does_not_fit"
     with _lonely(before=_grid(rule_y, one_path)) as doc:
         assert edit(doc, "請A標", "設計送審", "設計檢查送審").plan.lines_after == 3
 
 
 @pytest.mark.parametrize("one_path", [True, False])
 def test_looser_lines_do_not_leave_the_cell(one_path: bool) -> None:
-    from a2_retypeset_harness import targets
-
-    from model.text_commit.page_pass import build_page_pass
-    from model.text_commit.paragraph_source import bind_paragraph
-    from model.text_commit.retypeset import plan_line_pitch
-
     with _lonely(before=_grid(250.0, one_path)) as doc:
-        analysis = build_page_pass(doc, doc[0], DocumentFontRegistry(doc))
-        (target,) = [t for t in targets(doc) if t.text.startswith("請A標")]
-        source = bind_paragraph(doc, doc[0], analysis, target)
+        analysis, source = bind(doc, "請A標")
         plan_line_pitch(doc, doc[0], analysis, [source], 22.5)
         for pitch in (26.0, 31.0, 40.0):
             with pytest.raises(BindRefusal) as caught:
@@ -219,11 +205,6 @@ def test_text_painted_twice_is_refused() -> None:
     spec.runs.extend(fx.line_runs(fx.ITEM_1[0][:8], fx.BODY + 0.6, _y(200.6)))
     with fx.build(spec) as doc:
         registry = DocumentFontRegistry(doc)
-        from a2_retypeset_harness import targets
-
-        from model.text_commit.page_pass import build_page_pass
-        from model.text_commit.paragraph_source import bind_paragraph
-
         analysis = build_page_pass(doc, doc[0], registry)
         reasons = []
         for target in targets(doc):
@@ -380,11 +361,7 @@ def test_words_given_for_the_text_do() -> None:
 @pytest.mark.parametrize("mcid, fine", [(2, True), (3, False)])
 def test_the_same_words_on_the_structure_element(mcid: int, fine: bool) -> None:
     doc = fx.build(fx.list_page())
-    element = next(
-        x for x in range(1, doc.xref_length())
-        if doc.xref_get_key(x, "S")[1] == "/P" and doc.xref_get_key(x, "K")[1] == f"[{mcid}]"
-    )
-    doc.xref_set_key(element, "Alt", "(one)")
+    doc.xref_set_key(fx.struct_element(doc, mcid), "Alt", "(one)")
     with doc:
         if fine:
             edit(doc, "1.", "設計送審", "設計檢查送審")

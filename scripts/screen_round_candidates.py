@@ -80,6 +80,7 @@ from model.text_commit.plan import PlanRejection, PreparedEdit, _advance, _grown
 from model.text_commit.replay import DEFAULT_MAX_REPLAY_BYTES, replay_page_streams  # noqa: E402
 from model.text_commit.transforms import map_text_quad_to_visual, page_visual_frame  # noqa: E402
 from model.text_commit.verify import count_growth_zone_glyphs  # noqa: E402
+from scripts.layout_census.measure import even_pages  # noqa: E402
 from test_scripts.true_text_acceptance_helpers import IndependentLegUnavailable, _glyph_leg  # noqa: E402
 
 PUBLIC_TREES = ("sample-files-main", "veraPDF-corpus-staging", "Test-PDF-Files-master", "mozilla-pdf")
@@ -165,14 +166,6 @@ def _class_bucket() -> dict:
     return {"qualifying": 0, "probed": 0, "reach": 0, "reach_clean": 0, "skipped": Counter(), "examples": []}
 
 
-def _even_pages(page_count: int, cap: int) -> list[int]:
-    if page_count <= cap:
-        return list(range(page_count))
-    if cap <= 1:
-        return [0]
-    return sorted({round(i * (page_count - 1) / (cap - 1)) for i in range(cap)})
-
-
 def _code(result: PreparedEdit | PlanRejection | object) -> str:
     if isinstance(result, PreparedEdit):
         return "PREPARED"
@@ -248,7 +241,7 @@ def screen_document(doc: fitz.Document, *, page_cap: int, probe_cap: int, reach_
     def bucket(name: str) -> dict:
         return classes.setdefault(name, _class_bucket())
 
-    sample = set(_even_pages(doc.page_count, page_cap))
+    sample = set(even_pages(doc.page_count, page_cap))
     for pi in range(doc.page_count) if f2k_all_pages else sorted(sample):
         in_sample = pi in sample
         page = doc[pi]

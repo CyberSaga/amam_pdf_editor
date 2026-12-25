@@ -1,32 +1,15 @@
 """Line spacing, and making room for a paragraph that grows."""
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-for _path in (ROOT, ROOT / "test_scripts"):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-import a2_paragraph_fixtures as fx  # noqa: E402
-from a2_retypeset_harness import targets  # noqa: E402
-
-from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
-from model.text_commit.page_pass import build_page_pass  # noqa: E402
-from model.text_commit.paragraph_source import BindRefusal, bind_paragraph  # noqa: E402
-from model.text_commit.patch import apply_patchset  # noqa: E402
-from model.text_commit.retypeset import (  # noqa: E402
-    ReflowDoesNotFit,
-    outside_changed,
-    plan_line_pitch,
-    plan_retypeset,
-    raster,
-    verify_retypeset,
-)
-
-GROW = "設計" + "檢查" * 20 + "送審"
+from model.text_commit.dto import TextCommitSettings
+from model.text_commit.fonts import DocumentFontRegistry
+from model.text_commit.page_pass import build_page_pass
+from model.text_commit.paragraph_source import BindRefusal, bind_paragraph
+from model.text_commit.retypeset import ReflowDoesNotFit, plan_line_pitch, plan_retypeset
+from test_scripts import a2_paragraph_fixtures as fx
+from test_scripts.a2_retypeset_harness import _objects, _open, _streams, commit, targets
 
 
 def _bind(doc, *starts: str):
@@ -39,11 +22,7 @@ def _bind(doc, *starts: str):
 
 
 def _commit(doc, analysis, plan) -> list[str]:
-    picture = raster(doc[0])
-    apply_patchset(doc, doc[0], plan.patchset)
-    page = doc.reload_page(doc[0])
-    assert verify_retypeset(analysis, plan, doc, page) is None
-    assert outside_changed(picture, raster(page), plan.band) == 0
+    commit(doc, analysis, plan)
     return [t.text for t in targets(doc)]
 
 
@@ -115,7 +94,7 @@ def test_the_next_paragraphs_move_down_by_what_the_edit_adds() -> None:
     with fx.build(fx.list_page()) as doc:
         before = {t.text: [line.baseline for line in t.lines] for t in targets(doc)}
         analysis, (item, second, heading) = _bind(doc, "1.", "2.", "七")
-        wanted = item.target.text.replace("設計送審", GROW)
+        wanted = item.target.text.replace("設計送審", fx.GROW)
         with pytest.raises(ReflowDoesNotFit):
             plan_retypeset(doc, doc[0], DocumentFontRegistry(doc), analysis, item, wanted)
         plan = plan_retypeset(
@@ -140,7 +119,7 @@ def test_moving_one_paragraph_onto_the_one_after_it_is_refused() -> None:
         with pytest.raises(ReflowDoesNotFit):
             plan_retypeset(
                 doc, doc[0], DocumentFontRegistry(doc), analysis, item,
-                item.target.text.replace("設計送審", GROW), followers=[second],
+                item.target.text.replace("設計送審", fx.GROW), followers=[second],
             )
 
 
@@ -207,7 +186,7 @@ def test_moved_paragraphs_stay_above_the_rule_below_them(
         def plan():
             return plan_retypeset(
                 doc, doc[0], DocumentFontRegistry(doc), analysis, item,
-                item.target.text.replace("設計送審", GROW), followers=[second, heading],
+                item.target.text.replace("設計送審", fx.GROW), followers=[second, heading],
             )
 
         if fits:
@@ -218,19 +197,6 @@ def test_moved_paragraphs_stay_above_the_rule_below_them(
 
 
 # ------------------------------------------------------------- through the model
-
-
-def _open(tmp_path: Path, spec, **settings):
-    from model.pdf_model import PDFModel
-    from model.text_commit.dto import TextCommitSettings
-
-    path = tmp_path / "page.pdf"
-    with fx.build(spec) as doc:
-        doc.save(str(path))
-    model = PDFModel(text_commit_settings=TextCommitSettings(**settings))
-    model.open_pdf(str(path))
-    model.ensure_page_index_built(1)
-    return model
 
 
 def _run_of(model, starts: str) -> str:
@@ -258,15 +224,11 @@ def _model_baselines(model, starts: str) -> list[float]:
 
 
 def test_the_multiple_is_measured_against_the_fonts_own_line(tmp_path) -> None:
-    model = _open(tmp_path, fx.list_page(), paragraph_grouping=True)
+    model = _open(tmp_path)
     try:
-        def objects() -> list[tuple[str, bytes | None]]:
-            doc = model.doc
-            return [(doc.xref_object(x), doc.xref_stream_raw(x)) for x in range(1, doc.xref_length())]
-
-        before = objects()
+        before = _objects(model)
         now = model.paragraph_line_spacing(1, _run_of(model, "1."))
-        assert objects() == before  # reading it writes nothing
+        assert _objects(model) == before  # reading it writes nothing
         # hhea of the test face: 820 + 204 + 204 over 1024
         assert now.single == pytest.approx(14.04 * (fx.ASCENT - fx.DESCENT + 204) / fx.UPM, abs=1e-6)
         assert now.pitch == pytest.approx(21.06, abs=0.07)
@@ -279,7 +241,7 @@ def test_the_multiple_is_measured_against_the_fonts_own_line(tmp_path) -> None:
 def test_spacing_keeps_managed_ocr_separate_through_history(tmp_path) -> None:
     from test_scripts.test_ocr_history import assert_ocr, ocr
 
-    model = _open(tmp_path, fx.list_page(), paragraph_grouping=True)
+    model = _open(tmp_path)
     try:
         run = _run_of(model, "1.")
         before = _model_baselines(model, "1.")
@@ -312,14 +274,14 @@ def test_spacing_keeps_managed_ocr_separate_through_history(tmp_path) -> None:
 
 
 def test_spacing_undo_and_redo(tmp_path) -> None:
-    model = _open(tmp_path, fx.list_page(), paragraph_grouping=True)
+    model = _open(tmp_path)
     try:
         single = model.paragraph_line_spacing(1, _run_of(model, "1.")).single
-        streams = [model.doc.xref_stream(x) for x in model.doc[0].get_contents()]
+        streams = _streams(model)
         texts = [p.text for p in model.block_manager.get_paragraphs(0)]
         before = _model_baselines(model, "1.")
         assert _command(model, "1.", 1.0, connected=True).outcome is not None
-        after = [model.doc.xref_stream(x) for x in model.doc[0].get_contents()]
+        after = _streams(model)
         first, second, third = _model_baselines(model, "1.")
         assert first == before[0]
         assert third - first == pytest.approx(2 * single, abs=0.2)
@@ -329,9 +291,9 @@ def test_spacing_undo_and_redo(tmp_path) -> None:
         assert _model_baselines(model, "七")[0] == pytest.approx(559.3, abs=0.1)
         assert [p.text for p in model.block_manager.get_paragraphs(0)] == texts
         assert model.command_manager.undo() is True
-        assert [model.doc.xref_stream(x) for x in model.doc[0].get_contents()] == streams
+        assert _streams(model) == streams
         assert model.command_manager.redo() is True
-        assert [model.doc.xref_stream(x) for x in model.doc[0].get_contents()] == after
+        assert _streams(model) == after
     finally:
         model.close()
 
@@ -340,15 +302,15 @@ def test_spacing_undo_and_redo(tmp_path) -> None:
 def test_what_cannot_be_set_changes_nothing(tmp_path, case: str) -> None:
     from model.edit_commands import EditTextResult
 
-    model = _open(tmp_path, fx.list_page(), paragraph_grouping=case != "flag_off")
+    model = _open(tmp_path, settings=TextCommitSettings(paragraph_grouping=case != "flag_off"))
     try:
-        streams = [model.doc.xref_stream(x) for x in model.doc[0].get_contents()]
+        streams = _streams(model)
         if case == "same":
             now = model.paragraph_line_spacing(1, _run_of(model, "1."))
             result = _command(model, "1.", now.multiple).result
             result = _command(model, "1.", model.paragraph_line_spacing(
                 1, _run_of(model, "1.")).multiple).result
-            streams = [model.doc.xref_stream(x) for x in model.doc[0].get_contents()]
+            streams = _streams(model)
             assert result is EditTextResult.NO_CHANGE
         elif case == "no_room":
             command = _command(model, "1.", 2.0)
@@ -360,6 +322,6 @@ def test_what_cannot_be_set_changes_nothing(tmp_path, case: str) -> None:
             assert model.paragraph_line_spacing(1, run) is None
             result = model.set_paragraph_line_spacing(1, run, 2.0)
             assert result is EditTextResult.TARGET_SPAN_NOT_FOUND
-        assert [model.doc.xref_stream(x) for x in model.doc[0].get_contents()] == streams
+        assert _streams(model) == streams
     finally:
         model.close()

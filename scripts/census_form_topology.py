@@ -47,10 +47,9 @@ def matrix_class(m: tuple[float, ...]) -> str:
     return f"{kind}_uniform" if a > 0 or kind != "axis" else "half_turn"
 
 
-def _reached_without_do(doc, topology) -> dict[str, set[int]]:
+def _reached_without_do(doc, topology, reader) -> dict[str, set[int]]:
     """Form xrefs an annotation appearance, a soft mask, a tiling pattern or a Type 3 font leads to."""
     found: dict[str, set[int]] = {"appearance": set(), "softmask": set(), "pattern": set(), "type3": set()}
-    reader = topology.FormReader(doc, coalesce=True)
     for xref in range(1, min(doc.xref_length(), SCAN_OBJECTS)):
         try:
             text = doc.xref_object(xref, compressed=True)
@@ -145,7 +144,7 @@ def census_file(path: Path) -> dict:
     painted = set(uses)
     shared = {x for x, n in uses.items() if n > 1}
     try:
-        elsewhere = _reached_without_do(doc, topology)
+        elsewhere = _reached_without_do(doc, topology, reader)
     except Exception:  # noqa: BLE001
         elsewhere = {}
         out["reach_scan_failed"] += 1

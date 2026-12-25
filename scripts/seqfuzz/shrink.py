@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from scripts.seqfuzz.ops import Op, simpler
 
@@ -12,7 +12,6 @@ class ShrinkResult:
     ops: list[Op]
     runs: int
     exhausted: bool  # the run budget ended before 1-minimality was proved
-    log: list[str] = field(default_factory=list)
 
 
 class _Budget(Exception):
@@ -33,7 +32,6 @@ def shrink(ops: Sequence[Op], still_fails: Callable[[list[Op]], bool], *, max_ru
                 raise _Budget
             result.runs += 1
             seen[key] = bool(still_fails(list(key)))
-            result.log.append(f"{len(key)} steps: {'fails' if seen[key] else 'passes'}")
         return seen[key]
 
     try:

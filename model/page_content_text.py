@@ -138,12 +138,10 @@ def visible_text(page: fitz.Page, option: str) -> Any:
     return upright_glyph_boxes(option, page.get_text(option, textpage=textpage), textpage)
 
 
-def visible_clip_text(
-    page: fitz.Page, clip: fitz.Rect | tuple[float, float, float, float], *, sort: bool = False
-) -> str:
-    """``page.get_text("text", clip=clip, sort=sort)`` that never writes a rotated page."""
+def visible_clip_text(page: fitz.Page, clip: fitz.Rect | tuple[float, float, float, float]) -> str:
+    """``page.get_text("text", clip=clip, sort=True)`` that never writes a rotated page."""
     with unrotated(page):
-        return page.get_text("text", clip=clip, sort=sort)
+        return page.get_text("text", clip=clip, sort=True)
 
 
 _SEARCH_FLAGS = (
@@ -221,7 +219,7 @@ def visible_clip_texts(page: fitz.Page, clips: Sequence[fitz.Rect]) -> list[str]
                     for clip in clips]
         except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase):
             logger.debug("page cannot be recorded; reading each clip on its own", exc_info=True)
-    return [visible_clip_text(page, clip, sort=True) for clip in clips]
+    return [visible_clip_text(page, clip) for clip in clips]
 
 
 # --- upside-down glyph boxes (GATE16-1) ---------------------------------------

@@ -12,13 +12,12 @@ edited one follow the new text.
 """
 from __future__ import annotations
 
-import dataclasses
 import shutil
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import fitz
+import numpy as np
 import pytest
 
 import model.text_commit.verify as verify_module
@@ -44,7 +43,16 @@ from model.text_commit.tj_run import (
     without_gaps,
 )
 from model.text_commit.glyph_boxes import tj_item_spans
-from test_scripts.test_a3_second_edit import _box, _chars, _doc, _prepare, _stream
+from test_scripts import form_oracles
+from test_scripts.test_a3_second_edit import (
+    _chars,
+    _doc,
+    _edit,
+    _operator_failure,
+    _prepare,
+    _stream,
+    _tampered,
+)
 from test_scripts.type0_fixture_builder import build_identity_h_fixture, encode_cids
 
 CORPUS = Path(__file__).resolve().parents[1] / "test_files" / "mozilla-pdf"
@@ -172,11 +180,7 @@ def test_the_edit_keeps_the_other_items_and_the_tail(array, old, new, kept, stat
     engine = TieredCommitEngine(doc)
     tail = _chars(doc[0], "tail")[0]["origin"]
     start = _chars(doc[0], old)[0]["origin"]
-    prepared = _prepare(engine, doc, old, new)
-    assert isinstance(prepared, PreparedEdit), prepared
-    assert prepared.splice_kind == SPLICE_KIND_TJ_RUN
-    outcome = engine.commit(prepared)
-    assert outcome.status is CommitStatus.COMMITTED, outcome
+    assert _edit(engine, doc, old, new).splice_kind == SPLICE_KIND_TJ_RUN
     assert kept in _stream(doc)
     with fitz.open("pdf", doc.tobytes()) as reopened:
         assert _chars(reopened[0], "tail")[0]["origin"] == pytest.approx(tail, abs=1e-3)
@@ -194,19 +198,14 @@ def test_the_words_after_the_edited_one_follow_it_and_the_gap_keeps_its_width() 
         return chars[at + 1]["origin"][0] - chars[at - 1]["bbox"][2]
 
     before = gap("One two six")
-    prepared = _prepare(engine, doc, "One two six", "One twenty six")
-    assert isinstance(prepared, PreparedEdit), prepared
-    assert engine.commit(prepared).status is CommitStatus.COMMITTED
+    _edit(engine, doc, "One two six", "One twenty six")
     assert gap("One twenty six") == pytest.approx(before, abs=1e-3)
 
 
 def test_an_equal_width_edit_inside_one_string_stays_at_tier_0() -> None:
     doc = _doc(b"[(20) 9 (26) -300 (July)] TJ")
     engine = TieredCommitEngine(doc)
-    prepared = _prepare(engine, doc, "2026 July", "2031 July")
-    assert isinstance(prepared, PreparedEdit), prepared
-    assert prepared.splice_kind == SPLICE_KIND_STRING_TOKEN
-    assert engine.commit(prepared).status is CommitStatus.COMMITTED
+    assert _edit(engine, doc, "2026 July", "2031 July").splice_kind == SPLICE_KIND_STRING_TOKEN
     assert b"[(20) 9 (31) -300 (July)] TJ" in _stream(doc)
 
 
@@ -246,10 +245,7 @@ def test_a_type0_line_with_gaps_is_bound_and_edited() -> None:
         b"BT /%s 12 Tf 1 0 0 1 72 700 Tm [%s -300 %s] TJ ET"
         % (fixture.resource_name.encode(), code("Buffer"), code("Tank")),
     )
-    engine = TieredCommitEngine(doc)
-    prepared = _prepare(engine, doc, "Buffer Tank", "Buffer Tanks")
-    assert isinstance(prepared, PreparedEdit), prepared
-    assert engine.commit(prepared).status is CommitStatus.COMMITTED
+    _edit(TieredCommitEngine(doc), doc, "Buffer Tank", "Buffer Tanks")
     assert b"[" + code("Buffer") + b" -300 " + code("Tanks") in doc.xref_stream(fixture.content_xref)
     assert doc[0].get_text().strip() == "Buffer Tanks"
 
@@ -294,25 +290,16 @@ def test_the_commit_proof_refuses_an_altered_item_kern_or_boundary() -> None:
     doc = _doc(WORD)
     prepared = _prepare(TieredCommitEngine(doc), doc, "Text editor", "Best editor")
     assert isinstance(prepared, PreparedEdit), prepared
-    pre, patch = _stream(doc), prepared.replacement
-    payload = patch.replacement_bytes
+    payload = prepared.replacement.replacement_bytes
     assert payload.startswith(b"(B) 70 (est edi) -3 (tor) ")
-
-    def failure(raw: bytes):
-        post = pre[: patch.start] + raw + pre[patch.end :]
-        changed = dataclasses.replace(
-            prepared, replacement=dataclasses.replace(patch, replacement_bytes=raw)
-        )
-        return verify_module._target_operator_failure(changed, {patch.stream_xref: post})
-
-    assert failure(payload) is None
+    assert _operator_failure(doc, prepared) is None
     for wrong in (
         payload.replace(b" 70 ", b" 71 "),  # a kept kern altered
         payload.replace(b" -3 ", b" "),  # a kept kern dropped
         payload.replace(b"(B) 70 (est edi)", b"(Best edi)"),  # a boundary dropped without its kern in K
     ):
         assert wrong != payload
-        result = failure(wrong)
+        result = _operator_failure(doc, _tampered(prepared, wrong))
         assert result is not None, wrong
         assert result.reason == RejectReason.VERIFICATION_FAILED
 
@@ -322,12 +309,10 @@ def test_a_commit_that_alters_a_kept_string_is_rolled_back() -> None:
     engine = TieredCommitEngine(doc)
     prepared = _prepare(engine, doc, "Text editor", "Best editor")
     assert isinstance(prepared, PreparedEdit), prepared
-    before, patch = _stream(doc), prepared.replacement
-    wrong = patch.replacement_bytes.replace(b"(tor)", b"(tar)")
-    assert wrong != patch.replacement_bytes
-    outcome = engine.commit(
-        dataclasses.replace(prepared, replacement=dataclasses.replace(patch, replacement_bytes=wrong))
-    )
+    before, payload = _stream(doc), prepared.replacement.replacement_bytes
+    wrong = payload.replace(b"(tor)", b"(tar)")
+    assert wrong != payload
+    outcome = engine.commit(_tampered(prepared, wrong))
     assert outcome.status is not CommitStatus.COMMITTED
     assert _stream(doc) == before
 
@@ -348,28 +333,7 @@ def test_a_span_list_that_changed_is_explained_by_glyphs_or_refused() -> None:
 # ---------------------------------------------------------------- real files, two renderers
 
 
-def _poppler(path: Path, page: int, out: Path) -> fitz.Pixmap:
-    exe = shutil.which("pdftoppm")
-    assert exe is not None
-    number = str(page + 1)
-    subprocess.run(
-        [exe, "-cropbox", "-f", number, "-l", number, "-r", "96", "-png", "-singlefile", str(path), str(out)],
-        check=True,
-        capture_output=True,
-        timeout=60,
-    )
-    return fitz.Pixmap(str(out) + ".png")
-
-
-def _changed_rows(before: fitz.Pixmap, after: fitz.Pixmap) -> list[int]:
-    assert (before.width, before.height, before.n) == (after.width, after.height, after.n)
-    old, new, stride = before.samples, after.samples, before.stride
-    return [
-        y for y in range(before.height) if old[y * stride : (y + 1) * stride] != new[y * stride : (y + 1) * stride]
-    ]
-
-
-@pytest.mark.skipif(shutil.which("pdftoppm") is None, reason="Poppler is not installed")
+@pytest.mark.skipif(form_oracles.pdftoppm() is None, reason="Poppler is not installed")
 @pytest.mark.parametrize(
     ("name", "old", "new"),
     [
@@ -395,15 +359,8 @@ def test_a_real_line_with_gaps_changes_nothing_else_in_either_renderer(tmp_path:
             if span["text"].startswith("Besluiten")
         )
         new = old.replace("2014", "2015")
-    chars = _chars(page, old)
     engine = TieredCommitEngine(doc)
-    prepared = engine.prepare(
-        page,
-        target_text=old,
-        replacement_text=new,
-        expected_origin=tuple(fitz.Point(chars[0]["origin"]) * page.rotation_matrix),
-        target_bbox=_box(page, old),
-    )
+    prepared = _prepare(engine, doc, old, new)
     assert isinstance(prepared, PreparedEdit), prepared
     assert prepared.binding.gaps, "the case must exercise spaces drawn as gaps"
     streams = dict(read_page_streams(doc, page))
@@ -412,17 +369,22 @@ def test_a_real_line_with_gaps_changes_nothing_else_in_either_renderer(tmp_path:
     doc.save(after)
     doc.close()
 
-    with fitz.open(before) as was, fitz.open(after) as now:
+    with fitz.open(after) as now:
         assert new in now[0].get_text()
         for xref, data in read_page_streams(now, now[0]):
             if xref != prepared.replacement.stream_xref:
                 assert data == streams[xref]
-        rows = _changed_rows(was[0].get_pixmap(dpi=96), now[0].get_pixmap(dpi=96))
-    poppler_rows = _changed_rows(
-        _poppler(before, 0, tmp_path / "before"), _poppler(after, 0, tmp_path / "after")
-    )
+    files = [path.read_bytes() for path in (before, after)]
+    images = {
+        "mupdf": [form_oracles.render_mupdf(data, page=0, dpi=96)[0] for data in files],
+        "poppler": [
+            form_oracles.render_poppler(data, tmp_path / f"poppler{at}", page=0, dpi=96)[0]
+            for at, data in enumerate(files)
+        ],
+    }
     scale = 96 / 72
     top, bottom = prepared.target_bbox_page[1] * scale - 3, prepared.target_bbox_page[3] * scale + 3
-    for label, changed in (("mupdf", rows), ("poppler", poppler_rows)):
-        assert changed, f"{label}: the edit is visible"
-        assert top <= changed[0] and changed[-1] <= bottom, (label, changed[0], changed[-1], top, bottom)
+    for label, pair in images.items():
+        rows = np.flatnonzero(form_oracles.changed(*pair).any(axis=1))
+        assert rows.size, f"{label}: the edit is visible"
+        assert top <= rows[0] and rows[-1] <= bottom, (label, rows[0], rows[-1], top, bottom)

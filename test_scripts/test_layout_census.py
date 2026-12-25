@@ -82,7 +82,7 @@ def _line(text: str, x: float, y: float, *, size: float = 10.0, gap: float | Non
             continue
         glyphs.append(Glyph(c, x, x + width, y, size, "F"))
         x += width
-    line = build_line(glyphs, para, 0)
+    line = build_line(glyphs, para)
     assert line is not None
     return line
 
@@ -129,8 +129,8 @@ def test_an_indented_paragraph_after_a_full_line_stays_fused() -> None:
 
 def test_superscripts_become_lines_of_their_own_beyond_the_baseline_tolerance() -> None:
     host = _line("word", 0, 100).glyphs
-    assert len(cluster_lines([*host, Glyph("2", 21, 24, 97.5, 6, "F")], "p", 0)) == 1
-    assert len(cluster_lines([*host, Glyph("2", 21, 24, 96.0, 6, "F")], "p", 0)) == 2
+    assert len(cluster_lines([*host, Glyph("2", 21, 24, 97.5, 6, "F")], "p")) == 1
+    assert len(cluster_lines([*host, Glyph("2", 21, 24, 96.0, 6, "F")], "p")) == 2
 
 
 def _justified(kern_gaps: bool) -> list:
@@ -243,7 +243,7 @@ def test_producer_families_and_the_report_denominators(tmp_path) -> None:
 
 def test_a_superscript_inside_a_paragraph_makes_part_a_cut_it() -> None:
     """The raised glyph is its own D3 line, and the lines around it read as "indented, then back to the margin"."""
-    raised = build_line([Glyph("2", 60, 63, 15.5, 6, "Body")], "p", 0)
+    raised = build_line([Glyph("2", 60, 63, 15.5, 6, "Body")], "p")
     assert raised is not None
     host = [_line("x" * 20, 0, 0), raised, _line("x" * 20, 0, 20), _line("x" * 20, 0, 32)]
     cut = _regroup(host)

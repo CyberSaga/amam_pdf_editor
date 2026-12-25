@@ -15,23 +15,31 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from model import ocr_history, ocr_layer  # noqa: E402
-from model.edit_commands import EditTextCommand  # noqa: E402
-from model.geometry import unrotated_to_visual_rect  # noqa: E402
 from model.object_requests import DeleteObjectRequest  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
 from model.pdf_optimizer import PdfOptimizeOptions, apply_optimize_options  # noqa: E402
 from model.text_block_parsing import is_ocr_block  # noqa: E402
 from model.text_commit.transforms import page_visual_frame  # noqa: E402
-from test_scripts.test_ocr_history import TIERS, add_textbox, assert_ocr, hits, ocr, span, two_pages  # noqa: E402
+from test_scripts.test_ocr_history import (  # noqa: E402
+    add_textbox,
+    assert_ocr,
+    content,
+    hits,
+    make_step,
+    new_model,
+    ocr,
+    picture,
+    span,
+    two_pages,
+)
 from test_scripts.test_ocr_history_edges import (  # noqa: E402, F401
     OVER_NATIVE,
     dirty,
     layer_writes_are_gated,
-    new_model,
     rebuild,
     recorded,
 )
-from test_scripts.test_ocr_history_faults import HOME, content, picture, streams  # noqa: E402
+from test_scripts.test_ocr_history_faults import HOME, streams  # noqa: E402
 from test_scripts.test_table_objects import _make_pdf  # noqa: E402
 from test_scripts.test_vector_history_candidate import _delete, _open  # noqa: E402
 from utils.pdf_object_source import xref_object_exact  # noqa: E402
@@ -52,8 +60,8 @@ def near(a, b) -> bool:
 
 
 def red_pixels(page: fitz.Page) -> int:
-    data = page.get_pixmap(alpha=False).samples
-    return sum(1 for i in range(0, len(data), 3) if data[i] > 200 and data[i + 1] < 60 and data[i + 2] < 60)
+    colors = page.get_pixmap(alpha=False).color_count(colors=True)
+    return sum(count for c, count in colors.items() if c[0] > 200 and c[1] < 60 and c[2] < 60)
 
 
 def call_and_form(doc: fitz.Document) -> tuple[int, int]:
@@ -161,24 +169,10 @@ def delete_image(m: PDFModel) -> None:
     recorded(m, "delete", [1], lambda: m.delete_object(DeleteObjectRequest(info.object_id, info.object_kind, 1)))
 
 
-def patch_text(m: PDFModel, tier: str) -> None:
-    """``test_ocr_history.edit`` with the box where the reader sees it, for a turned page."""
-    m.ensure_page_index_built(1)
-    block = next(b for b in m.block_manager.get_blocks(0) if "iii" in (b.text or ""))
-    cmd = EditTextCommand(
-        model=m, page_num=1, rect=unrotated_to_visual_rect(m.doc[0], fitz.Rect(block.layout_rect)),
-        new_text=TIERS[tier][0], font="helv", size=12.0, color=(0.0, 0.0, 0.0), original_text=block.text,
-        vertical_shift_left=True, page_snapshot_bytes=m._capture_page_snapshot(0), old_block_id=None,
-        old_block_text=block.text,
-    )  # fmt: skip
-    m.command_manager.execute(cmd)
-    assert cmd.outcome is not None and cmd.outcome.tier is TIERS[tier][1], cmd.result
-
-
 EDITS = {
-    "textbox": lambda m: add_textbox(m, "AddedBox"),
-    "tier0": lambda m: patch_text(m, "tier0"),
-    "tier1": lambda m: patch_text(m, "tier1"),
+    "textbox": lambda m: make_step(m, "textbox"),
+    "tier0": lambda m: make_step(m, "tier0"),
+    "tier1": lambda m: make_step(m, "tier1"),
     "delete-image": delete_image,
 }
 

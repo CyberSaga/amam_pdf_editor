@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from model.form_proto.ink import Pen
-from model.vector_paths.scan import PAINT_NAMES, ExtGStateTable, VectorIndex
+from model.vector_paths.scan import PAINT_NAMES, ExtGStateTable, VectorIndex, _skip_string
 
 if TYPE_CHECKING:
     from model.form_proto.edits import FormIndex
@@ -42,7 +42,6 @@ _EVENT = re.compile(
     + rb"(?P<set>scn|SCN|sc|SC)" + _END
     + rb"|" + _START + rb"(?P<bare>rg|RG|g|G|k|K|w|J|j|M|d|gs|cs|CS|scn|SCN|sc|SC|q|Q|ID)" + _END
 )
-_PARENS = re.compile(rb"\\[\s\S]|[()]")
 _ARITY = {b"g": 1, b"rg": 3, b"k": 4}
 
 # A state is one value per field.  A value is a number, or a tuple saying how it was set when that is all that is known.
@@ -82,14 +81,14 @@ def _keys(index: VectorIndex, streams: Sequence[bytes], inherited: Mapping[str, 
     return np.array(keys, dtype=np.int64)[which.reshape(-1)]
 
 
-def line_widths(index: VectorIndex, streams: Sequence[bytes]) -> np.ndarray:
-    """Page-space line width per path row, also where the index gave its pen up; NaN when the bytes do not say."""
-    return _widths(index, streams, None)
-
-
 def form_line_widths(source: FormIndex) -> np.ndarray:
-    """:func:`line_widths` for the paths of a form; NaN also where the width came to it through a name."""
-    return _widths(source.index, [source.prefix, source.form], source.inherited)
+    """Page-space line width per path row of a form, also where the index gave its pen up; NaN when the bytes do not say or
+    the width came to the form through a name."""
+    if not len(source.index.paths):
+        return np.zeros(0)
+    state, states, scale, _ = _in_force(source.index, [source.prefix, source.form], source.inherited)
+    known = np.array([w if isinstance(w, float) else np.nan for w in (s[_AT["w"]] for s in states)])
+    return known[state] * scale
 
 
 def form_pens(source: FormIndex) -> dict[int, Pen]:
@@ -106,14 +105,6 @@ def _pen(state: State) -> Pen | None:
     if not (isinstance(width, float) and isinstance(cap, float) and isinstance(join, float) and isinstance(miter, float)):
         return None
     return Pen(width, cap, join, miter, dashed=state[_AT["d"]] != ((), 0.0))
-
-
-def _widths(index: VectorIndex, streams: Sequence[bytes], inherited: Mapping[str, Value] | None) -> np.ndarray:
-    if not len(index.paths):
-        return np.zeros(0)
-    state, states, scale, _ = _in_force(index, streams, inherited)
-    known = np.array([w if isinstance(w, float) else np.nan for w in (s[_AT["w"]] for s in states)])
-    return known[state] * scale
 
 
 def _in_force(
@@ -171,7 +162,7 @@ def _changes(data: bytes, table: ExtGStateTable, state: State) -> tuple[np.ndarr
     while (match := _EVENT.search(data, pos)) is not None:
         pos = match.end()
         if match["string"]:
-            pos = _string_end(data, match.start())
+            pos = _skip_string(data, match.start()) or len(data)
             continue
         bare = match["bare"]
         if bare == b"ID":
@@ -250,12 +241,3 @@ def _numbers(raw: bytes) -> tuple[float, ...]:
         return tuple(float(v) + 0.0 for v in raw.split())
     except ValueError:
         return ()
-
-
-def _string_end(data: bytes, pos: int) -> int:
-    depth = 0
-    for match in _PARENS.finditer(data, pos):
-        depth += {b"(": 1, b")": -1}.get(match.group(), 0)
-        if depth == 0:
-            return match.end()
-    return len(data)

@@ -77,13 +77,11 @@ class PreparedRetypeset:
     """A planned re-set of one paragraph, not yet proven."""
 
     token: str
-    page_xref: int
-    target: ParagraphBindTarget
     plan: retypeset.RetypesetPlan
+    #: The page before anything is added to it.
     analysis: PagePass
-    #: The page before anything is added to it, and what the plan adds.
-    fingerprint: str = ""
-    donors: tuple[donor_fonts.DonorFont, ...] = ()
+    #: What the plan adds to the page.
+    donors: tuple[donor_fonts.DonorFont, ...]
 
 
 @dataclass(frozen=True)
@@ -149,8 +147,10 @@ def paragraph_target(
         x0, x1 = min(line.x0 for line in lines), max(line.x1 for line in lines)
         if min(x1, right) > max(x0, left):
             below.append(target(other, lines, []))
+            if len(below) == _MAX_SHIFTED:
+                break
             left, right = min(left, x0), max(right, x1)
-    return replace(found, below=tuple(below[:_MAX_SHIFTED]))
+    return replace(found, below=tuple(below))
 
 
 # ================================================================== admission
@@ -184,7 +184,6 @@ class PageSession:
         self._analysis: PagePass | None = None
         self._sources: dict[ParagraphBindTarget, ParagraphSource | BindRefusal] = {}
         self._picture: fitz.Pixmap | None = None
-        self._admitted = False
         self._embedded: dict[str, int] = {}
 
     @contextmanager
@@ -213,10 +212,8 @@ class PageSession:
 
     def _source(self, target: ParagraphBindTarget) -> tuple[PagePass, ParagraphSource]:
         page = self.page
-        if not self._admitted:
-            admit_page(self._doc, page)
-            self._admitted = True
         if self._analysis is None:
+            admit_page(self._doc, page)
             self._analysis = build_page_pass(self._doc, page, self._registry)
         found = self._sources.get(target)
         if found is None:
@@ -248,12 +245,17 @@ class PageSession:
         def plan(donors: Mapping[str, str]) -> tuple[PagePass, retypeset.RetypesetPlan]:
             analysis, source = self._source(target)
             followers: list[ParagraphSource] = []
+            edit: retypeset.LaidOutEdit | None = None
             for below in target.below:
                 followers.append(self._source(below)[1])
-                try:
-                    return analysis, retypeset.plan_retypeset(
+                if edit is None:
+                    edit = retypeset.lay_out_edit(
                         self._doc, self.page, self._registry, analysis, source, new_text,
-                        followers=followers, donors=donors,
+                        donors=donors,
+                    )
+                try:
+                    return analysis, retypeset.plan_shift(
+                        self._doc, self.page, analysis, source, new_text, edit, followers
                     )
                 except retypeset.ReflowDoesNotFit:
                     continue
@@ -299,7 +301,6 @@ class PageSession:
                         plan.patchset,
                         expected_page_fingerprint=page_fingerprint(self._doc, self.page),
                     ))
-            fingerprint = analysis.fingerprint
             for stream in {r.stream_xref for r in plan.patchset.replacements}:
                 if find_pages_sharing_content_stream(
                     self._doc, stream_xref=stream, page_number=self._number
@@ -313,12 +314,9 @@ class PageSession:
             logger.warning("tier2r cannot plan on this page: %s", type(exc).__name__)
             return Refusal("page_unreadable")
         return PreparedRetypeset(
-            token=prefix + _digest(target, plan, fingerprint, fonts),
-            page_xref=self.page.xref,
-            target=target,
+            token=prefix + _digest(target, plan, analysis.fingerprint, fonts),
             plan=plan,
             analysis=analysis,
-            fingerprint=fingerprint,
             donors=fonts,
         )
 
@@ -452,7 +450,7 @@ def _commit(
             return prepared
         if token is not None and prepared.token != token:
             return Refusal(RejectReason.PREVIEW_STALE, terminal=True)
-        if prepared.page_xref != page.xref:
+        if prepared.plan.patchset.page_xref != page.xref:
             return Refusal(RejectReason.TIER2R_COMMIT_FAILED, terminal=True)
         failure = session.prove(prepared)
         if failure is not None:
@@ -473,7 +471,7 @@ def _commit(
     try:
         patchset = prepared.plan.patchset
         if prepared.donors:
-            if page_fingerprint(doc, page) != prepared.fingerprint:
+            if page_fingerprint(doc, page) != prepared.analysis.fingerprint:
                 raise StalePlanError("the page is not the one that was planned on")
             (stream,) = {r.stream_xref for r in patchset.replacements}
             absent = renumber_invariant_page_fingerprint(doc, page, elide_stream_xref=stream)

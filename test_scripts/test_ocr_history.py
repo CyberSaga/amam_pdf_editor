@@ -19,7 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from model import ocr_layer  # noqa: E402
 from model.edit_commands import AddTextboxCommand, EditTextCommand, SnapshotCommand  # noqa: E402
+from model.geometry import unrotated_to_visual_rect  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
 from model.text_commit.dto import CommitTier, TextCommitSettings  # noqa: E402
 from model.write_gate import Applied  # noqa: E402
@@ -62,9 +64,13 @@ def two_pages(tmp_path: Path, *, shared: bool | str = False, extra: bytes = b"")
     return str(path)
 
 
+def new_model() -> PDFModel:
+    return PDFModel(text_commit_settings=TextCommitSettings(engine="tiered", max_tier=1))
+
+
 @pytest.fixture
 def model(tmp_path):
-    m = PDFModel(text_commit_settings=TextCommitSettings(engine="tiered", max_tier=1))
+    m = new_model()
     m.open_pdf(two_pages(tmp_path))
     yield m
     m.close()
@@ -92,12 +98,13 @@ def assert_ocr(model: PDFModel, expected: dict[int, str], *, gone: tuple[str, ..
 
 
 def edit(model: PDFModel, new_text: str, *, page: int = 1, probe: str = "iii") -> EditTextCommand:
+    """A text edit with the box where the reader sees it, also on a turned page."""
     model.ensure_page_index_built(page)
     block = next(b for b in model.block_manager.get_blocks(page - 1) if probe in (b.text or ""))
     cmd = EditTextCommand(
         model=model,
         page_num=page,
-        rect=fitz.Rect(block.layout_rect),
+        rect=unrotated_to_visual_rect(model.doc[page - 1], fitz.Rect(block.layout_rect)),
         new_text=new_text,
         font="helv",
         size=12.0,
@@ -144,10 +151,14 @@ def snapshot_edit(model: PDFModel, page: int = 1) -> SnapshotCommand:
     return cmd
 
 
+def content(doc: fitz.Document, page: int = 0) -> list[bytes]:
+    """The page's own decoded content streams, without the OCR layer's call."""
+    return [doc.xref_stream(x) for x in doc[page].get_contents() if "/AMAMOCR" not in doc.xref_object(x)]
+
+
 def native_bytes(model: PDFModel, page: int) -> bytes:
     """The page's own content stream: the first one that is not the managed OCR layer's."""
-    own = [x for x in model.doc[page - 1].get_contents() if "/AMAMOCR" not in model.doc.xref_object(x)]
-    return model.doc.xref_stream(own[0])
+    return content(model.doc, page - 1)[0]
 
 
 TIERS = {
@@ -155,6 +166,38 @@ TIERS = {
     "tier0": ("lll", CommitTier.TIER0_LOSSLESS_STREAM_PATCH),
     "tier1": ("MMM", CommitTier.TIER1_REBUILD_WITH_VALIDATED_FACE),
 }
+
+
+def make_step(model: PDFModel, kind: str) -> None:
+    """One recorded step on page 1: ``"snapshot"``, ``"textbox"`` or an edit at the tier ``kind`` names."""
+    if kind == "snapshot":
+        snapshot_edit(model)
+    elif kind == "textbox":
+        add_textbox(model, "AddedBox")
+    else:
+        text, tier = TIERS[kind]
+        assert edit(model, text).outcome.tier is tier
+
+
+def picture() -> bytes:
+    """A small black PNG."""
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8))
+    pix.clear_with(0)
+    return pix.tobytes("png")
+
+
+def failing_attach(monkeypatch, fails) -> list[int]:
+    """``ocr_layer.attach`` raises on the calls ``fails(n)`` names (n from 1); the pages it was called for."""
+    real, calls = ocr_layer.attach, []
+
+    def attach(doc, page_xref, layer, *, reuse=None):
+        calls.append(page_xref)
+        if fails(len(calls)):
+            raise RuntimeError("no room")
+        return real(doc, page_xref, layer, reuse=reuse)
+
+    monkeypatch.setattr(ocr_layer, "attach", attach)
+    return calls
 
 
 # ------------------------------------------------------------------ the three restore routes, OCR after the edit
@@ -209,13 +252,7 @@ def test_a_newer_ocr_replaces_the_one_the_history_saw(model, kind):
     history = model.command_manager
     ocr(model, 1, "OldScan")
     before = native_bytes(model, 1)
-    if kind == "snapshot":
-        snapshot_edit(model)
-    elif kind == "textbox":
-        add_textbox(model, "AddedBox")
-    else:
-        cmd = edit(model, TIERS[kind][0])
-        assert cmd.outcome.tier is TIERS[kind][1]
+    make_step(model, kind)
     after = native_bytes(model, 1)
     assert_ocr(model, {1: "OldScan"})
     ocr(model, 1, "NewScan")
@@ -231,12 +268,7 @@ def test_a_newer_ocr_replaces_the_one_the_history_saw(model, kind):
 @pytest.mark.parametrize("kind", ["snapshot", "textbox", *TIERS])
 def test_an_ocr_between_undo_and_redo_keeps_the_redo_branch(model, kind):
     history = model.command_manager
-    if kind == "snapshot":
-        snapshot_edit(model)
-    elif kind == "textbox":
-        add_textbox(model, "AddedBox")
-    else:
-        edit(model, TIERS[kind][0])
+    make_step(model, kind)
     after = native_bytes(model, 1)
     assert history.undo() is True
     ocr(model, 1, "LateScan")

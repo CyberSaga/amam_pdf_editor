@@ -6,26 +6,20 @@ expected is stated as ink (MuPDF always, Poppler when it is installed)."""
 from __future__ import annotations
 
 import random
-import sys
 from pathlib import Path
 
 import fitz
 import numpy as np
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-for entry in (str(REPO_ROOT), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "test_scripts")):
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
-
-import form_oracles as oracle  # noqa: E402
-import probe_form_edits as probe  # noqa: E402
-
-from model.form_proto import edits, fork, glyph_text, ink, style, topology  # noqa: E402
-from model.form_proto.ink import Pen  # noqa: E402
-from model.vector_paths import commit_state as cs  # noqa: E402
-from model.vector_paths.extgstate import resolve_extgstate  # noqa: E402
-from model.vector_paths.scan import scan_page  # noqa: E402
+from model.form_proto import edits, fork, glyph_text, ink, style, topology
+from model.form_proto.ink import Pen
+from model.text_commit.inspect import read_page_streams
+from model.vector_paths import commit_state as cs
+from model.vector_paths.extgstate import resolve_extgstate
+from model.vector_paths.scan import scan_page
+from scripts import probe_form_edits as probe
+from test_scripts import form_oracles as oracle
 
 FIRST = 5  # the object number of the first extra object
 HELVETICA = b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
@@ -82,14 +76,9 @@ def _move(data: bytes, dx: float, dy: float = 0.0, index: int = 0) -> bytes:
 
 
 def _same_ink(first: bytes, second: bytes, folder: Path) -> None:
-    for name, a, b in _renders(first, second, folder):
-        assert oracle.worst(a, b) == 0, name
-
-
-def _renders(first: bytes, second: bytes, folder: Path):
-    yield "mupdf", oracle.render_mupdf(first)[0], oracle.render_mupdf(second)[0]
-    if oracle.pdftoppm() is not None:
-        yield "poppler", oracle.render_poppler(first, folder)[0], oracle.render_poppler(second, folder)[0]
+    a, b = oracle.render_both(first, folder), oracle.render_both(second, folder)
+    for name in a:
+        assert oracle.worst(a[name][0], b[name][0]) == 0, name
 
 
 # ------------------------------------------------------------------------------------------------- the fork
@@ -99,7 +88,7 @@ def test_a_content_stream_of_another_generation_keeps_its_reference(tmp_path):
     data = _doc(b"q /A Do Q", b"/XObject<</A 5 0 R>>", _form(b"10 10 40 40 re f"), _stream(b"", b"0 0 1 rg 200 200 50 50 re f "),
                 contents=b"[4 3 R 6 0 R]", generation=3)
     doc, occurrence = _open(data)
-    streams = [x for x, _ in topology.page_streams(doc, doc[0])]
+    streams = [x for x, _ in read_page_streams(doc, doc[0])]
     assert streams == [4, 6]
     data2 = data.replace(b"[4 3 R 6 0 R]", b"[6 0 R 4 3 R]")
     for before in (data, data2):

@@ -206,7 +206,7 @@ def test_a_path_inside_its_clip_moves_and_stops_at_the_clip(tmp_path, frame) -> 
     info = _pick(model, square)
     assert info.supports_move
     with pytest.raises(ValueError, match="clip"):
-        model.plan_vector_move(info.token, 110, 0) if not frame.get("unit") else model.plan_vector_move(info.token, 210, 0)
+        model.plan_vector_move(info.token, 210 if frame.get("unit") else 110, 0)
     _move(model, info.token, 12.5, 7.25)
     assert _drawn(model.doc)[0] == pytest.approx(_shifted(square, 12.5, 7.25), abs=1e-3)
     model.command_manager.undo()

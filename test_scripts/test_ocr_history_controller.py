@@ -19,19 +19,26 @@ if str(REPO_ROOT) not in sys.path:
 
 import controller.pdf_controller as controller_module  # noqa: E402
 from controller.pdf_controller import PDFController  # noqa: E402
-from model import ocr_layer  # noqa: E402
 from model.edit_commands import EditTextResult  # noqa: E402
 from model.edit_requests import EditTextRequest  # noqa: E402
 from model.object_requests import DeleteObjectRequest, InsertImageObjectRequest  # noqa: E402
-from model.pdf_model import PDFModel  # noqa: E402
-from model.text_commit.dto import CommitTier, TextCommitSettings  # noqa: E402
-from test_scripts.test_ocr_history import assert_ocr, hits, native_bytes, ocr, two_pages  # noqa: E402
+from model.text_commit.dto import CommitTier  # noqa: E402
+from test_scripts.test_ocr_history import (  # noqa: E402
+    assert_ocr,
+    failing_attach,
+    hits,
+    native_bytes,
+    new_model,
+    ocr,
+    picture,
+    two_pages,
+)
 from view.pdf_view import PDFView  # noqa: E402
 
 
 @pytest.fixture
 def app(qapp, tmp_path, monkeypatch):
-    model = PDFModel(text_commit_settings=TextCommitSettings(engine="tiered", max_tier=1))
+    model = new_model()
     view = PDFView()
     controller = PDFController(model, view)
     view.controller = controller
@@ -136,9 +143,7 @@ def test_an_edit_before_the_ocr_of_its_page_can_be_undone_and_redone(app, text, 
 
 
 def test_a_delete_whose_ocr_cannot_go_back_tells_the_user_and_changes_nothing(app, monkeypatch):
-    picture = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8))
-    picture.clear_with(0)
-    app.controller.add_image_object(InsertImageObjectRequest(1, fitz.Rect(300, 400, 360, 460), picture.tobytes("png")))
+    app.controller.add_image_object(InsertImageObjectRequest(1, fitz.Rect(300, 400, 360, 460), picture()))
     ocr(app.model, 1, "FirstScan")
     app.model.save_as(app.path)
     info = app.model.get_object_info_at_point(1, fitz.Point(330, 430))
@@ -147,17 +152,9 @@ def test_a_delete_whose_ocr_cannot_go_back_tells_the_user_and_changes_nothing(ap
     monkeypatch.setattr(controller_module, "show_error", lambda _view, text: shown.append(text))
     history, look = app.model.command_manager, app.model.doc[0].get_pixmap(dpi=60).samples
     count = history.undo_count
-    real, failed = ocr_layer.attach, []
-
-    def attach(*args, **kwargs):
-        if not failed:
-            failed.append(1)
-            raise RuntimeError("no room")
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(ocr_layer, "attach", attach)
+    calls = failing_attach(monkeypatch, lambda n: n == 1)
     app.controller.delete_object(request)
-    assert failed and len(shown) == 1 and "無法刪除" in shown[0] and "文件沒有被改動" in shown[0]
+    assert calls and len(shown) == 1 and "無法刪除" in shown[0] and "文件沒有被改動" in shown[0]
     assert app.model.doc[0].get_pixmap(dpi=60).samples == look and history.undo_count == count
     assert not app.model.session_has_unsaved_changes(app.model.get_active_session_id())
     app.controller.delete_object(request)

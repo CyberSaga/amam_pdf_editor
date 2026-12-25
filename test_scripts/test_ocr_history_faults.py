@@ -22,23 +22,20 @@ from model.object_requests import (  # noqa: E402
     RotateObjectRequest,
 )
 from model.pdf_model import PDFModel  # noqa: E402
-from test_scripts.test_ocr_history import assert_ocr, hits, ocr, two_pages  # noqa: E402
-from test_scripts.test_ocr_history_edges import (  # noqa: E402, F401
-    OVER_NATIVE,
-    dirty,
-    layer_writes_are_gated,
+from test_scripts.test_ocr_history import (  # noqa: E402
+    assert_ocr,
+    content,
+    failing_attach,
+    hits,
     new_model,
-    rebuild,
-    recorded,
+    ocr,
+    picture,
+    two_pages,
 )
+from test_scripts.test_ocr_history_edges import OVER_NATIVE, dirty, layer_writes_are_gated, rebuild  # noqa: E402, F401
 from test_scripts.test_vector_history_candidate import _delete, _open  # noqa: E402
 
 # ------------------------------------------------------------------ what a vector delete removed is gone
-
-
-def content(doc: fitz.Document, page: int = 0) -> list[bytes]:
-    """The page's own decoded content streams, without the OCR layer's call."""
-    return [doc.xref_stream(x) for x in doc[page].get_contents() if "/AMAMOCR" not in doc.xref_object(x)]
 
 
 def streams(path: str | Path) -> list[bytes]:
@@ -58,12 +55,6 @@ def layer_base(doc: fitz.Document, page: int = 0) -> tuple[list[int], list[int]]
         [mu.pdf_to_num(item) for item in ocr_layer._content_items(kept)],
         [x for x in doc[page].get_contents() if x != ref.call_xref],
     )
-
-
-def save(model: PDFModel, path: Path, where: str, tmp_path: Path) -> Path:
-    target = path if where == "same-path" else tmp_path / "other.pdf"
-    model.save_as(str(target))
-    return target
 
 
 @pytest.mark.parametrize("where", ["same-path", "save-as"])
@@ -89,7 +80,8 @@ def test_deleted_vectors_do_not_stay_in_the_file_behind_the_ocr_layer(tmp_path, 
         assert kept == now
         assert_ocr(m, {1: "FirstScan", 2: "OtherScan"})
         assert m.secure_save_required is True
-        target = save(m, path, where, tmp_path)
+        target = path if where == "same-path" else tmp_path / "other.pdf"
+        m.save_as(str(target))
         left = streams(target)
         assert content(m.doc)[0] in left, "the page itself was not saved"
         assert not [s for s in deleted if s in left]
@@ -170,12 +162,6 @@ def test_a_delete_whose_layer_cannot_follow_publishes_nothing(tmp_path, monkeypa
 # ------------------------------------------------------------------ object operations: whole, or not at all
 
 
-def picture() -> bytes:
-    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8))
-    pix.clear_with(0)
-    return pix.tobytes("png")
-
-
 HOME = fitz.Rect(300, 400, 360, 460)
 AWAY = fitz.Rect(400, 500, 460, 560)
 
@@ -227,20 +213,6 @@ def state(model: PDFModel) -> tuple:
         pages, model.edit_count, list(model.pending_edits), set(model.fidelity_protected_pages),
         history.undo_count, history.redo_count, dirty(model),
     )  # fmt: skip
-
-
-def failing_attach(monkeypatch, fails) -> list[int]:
-    """``ocr_layer.attach`` raises on the calls ``fails(n)`` names (n from 1)."""
-    real, calls = ocr_layer.attach, []
-
-    def attach(doc, page_xref, layer, *, reuse=None):
-        calls.append(page_xref)
-        if fails(len(calls)):
-            raise RuntimeError("no room")
-        return real(doc, page_xref, layer, reuse=reuse)
-
-    monkeypatch.setattr(ocr_layer, "attach", attach)
-    return calls
 
 
 @pytest.mark.parametrize("name, which", [*((n, 1) for n in OPERATIONS), ("delete-both", 2)])

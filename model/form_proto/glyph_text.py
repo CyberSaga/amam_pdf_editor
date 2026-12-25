@@ -16,23 +16,14 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import fitz
 import numpy as np
 
-from model.form_proto.edits import page_characters, projection, visual_frame
+from model.form_proto.edits import SHADOW_REACH, as_matrix, leaf_resources, page_characters, projection, visual_frame
 from model.form_proto.fork import FormEditRefused
-from model.form_proto.topology import (
-    RESTATING,
-    AffineMatrix,
-    Occurrence,
-    decode_name,
-    dict_items,
-    object_items,
-    page_resources,
-    resolve,
-)
+from model.form_proto.topology import RESTATING, AffineMatrix, Occurrence, decode_name, dict_items, resolve
 from model.pdf_content_ops import affine_concat, affine_point
 from model.text_commit.glyph_boxes import TjSpan, tj_item_spans
 from model.text_commit.pdf_lexer import TokenKind, decode_hex_string, decode_literal_string
@@ -85,11 +76,8 @@ def read_form_text(doc: fitz.Document, occurrence: Occurrence) -> FormText:
         prefix, form = scratch.xref_stream(head) or b"", scratch.xref_stream(leaf) or b""
         frame = visual_frame(page).visual
         chars = [c[:4] for c in page_characters(page)]
-    to_visual: AffineMatrix = (frame.a, frame.b, frame.c, frame.d, frame.e, frame.f)
-    resources = (
-        object_items(doc, occurrence.leaf.xref).get("/Resources") if occurrence.leaf.own_resources
-        else page_resources(doc, occurrence.page_xref)[1]
-    )
+    to_visual = as_matrix(frame)
+    resources = leaf_resources(doc, occurrence)
     widths = _simple_font_widths(doc, resources)
     replay, items, glyphs = _glyphs(prefix, form, widths, to_visual)
     glyphs, boxes = _with_characters(glyphs, chars)
@@ -176,8 +164,7 @@ def _glyphs(
         table = widths.get(font)
         if spans is None or table is None or not show.origin_reliable or show.operator not in ("Tj", "TJ"):
             continue
-        glyphs = _show_glyphs(form, number, show, spans, font, table, to_visual)
-        out += glyphs or []
+        out += _show_glyphs(form, number, show, spans, font, table, to_visual)
         if len(out) > MAX_GLYPHS:
             raise FormEditRefused("too_many_glyphs")
     return replay, items, out
@@ -186,12 +173,13 @@ def _glyphs(
 def _show_glyphs(
     form: bytes, number: int, show: ShowOp, spans: tuple[TjSpan, ...], font: str, table: dict[int, float],
     to_visual: AffineMatrix,
-) -> list[Glyph] | None:
-    total = affine_concat(affine_concat(_floats(show.tm), _floats(show.ctm)), to_visual)
+) -> list[Glyph]:
+    """The show's glyphs; none when a code has no width or a number is not finite."""
+    total = affine_concat(affine_concat(as_matrix(show.tm), as_matrix(show.ctm)), to_visual)
     th = show.hscale / 100.0
     size = show.font_size * math.hypot(total[2], total[3])
     if not all(math.isfinite(v) for v in (*total, th, size, show.char_spacing, show.word_spacing, show.rise)):
-        return None
+        return []
     cursor = 0.0
     out: list[Glyph] = []
     for k, span in enumerate(spans):
@@ -200,17 +188,12 @@ def _show_glyphs(
             continue
         for at, code in enumerate(_decoded(form, span)):
             if code not in table:
-                return None
+                return []
             origin = affine_point(total, cursor, show.rise)
             out.append(Glyph(number, k, at, font, code, table[code], origin, abs(size), None))
             spacing = show.char_spacing + (show.word_spacing if code == 32 else 0.0)
             cursor += (table[code] / 1000.0 * show.font_size + spacing) * th
-    return out if math.isfinite(cursor) else None
-
-
-def _floats(matrix: object) -> AffineMatrix:
-    a, b, c, d, e, f = (float(v) for v in matrix)  # type: ignore[attr-defined]
-    return (a, b, c, d, e, f)
+    return out if math.isfinite(cursor) else []
 
 
 def _decoded(form: bytes, span: TjSpan) -> bytes:
@@ -227,20 +210,20 @@ def _with_characters(
     where = np.array([(x, y) for _, x, y, _ in chars])
     order = np.argsort(where[:, 0], kind="stable")
     xs = where[order, 0]
-    claims: dict[int, list[int]] = defaultdict(list)
-    for k, glyph in enumerate(glyphs):
+    claims: list[list[int]] = []  # per glyph, the characters at its origin
+    for glyph in glyphs:
         x, y = glyph.origin
         lo = np.searchsorted(xs, x - ORIGIN_TOLERANCE, "left")
         hi = np.searchsorted(xs, x + ORIGIN_TOLERANCE, "right")
-        near = [int(c) for c in order[lo:hi] if math.hypot(where[c, 0] - x, where[c, 1] - y) <= ORIGIN_TOLERANCE]
-        claims[k] = near
+        claims.append(
+            [int(c) for c in order[lo:hi] if math.hypot(where[c, 0] - x, where[c, 1] - y) <= ORIGIN_TOLERANCE]
+        )
     claimed: dict[int, int] = defaultdict(int)
-    for near in claims.values():
+    for near in claims:
         for c in near:
             claimed[c] += 1
     out, boxes = [], {}
-    for k, glyph in enumerate(glyphs):
-        near = claims[k]
+    for k, (glyph, near) in enumerate(zip(glyphs, claims, strict=True)):
         if len(near) == 1 and claimed[near[0]] == 1:
             char, x, y, box = chars[near[0]]
             rest = near[0] + 1  # the other letters of a ligature: MuPDF puts them, without extent, where the glyph ends
@@ -251,7 +234,7 @@ def _with_characters(
             ):
                 char += chars[rest][0]
                 rest += 1
-            out.append(Glyph(**{**glyph.__dict__, "char": char}))
+            out.append(replace(glyph, char=char))
             boxes[k] = box
         else:
             out.append(glyph)
@@ -327,7 +310,7 @@ def _require_painted_once(text: FormText, new_codes: dict[int, int]) -> None:
     """A second copy of the character on the page (a drawn bold, a shadow) would keep the old text."""
     for k in new_codes:
         glyph = text.glyphs[k]
-        reach = 0.25 * glyph.size
+        reach = SHADOW_REACH * glyph.size
         twins = sum(g.code == glyph.code and math.dist(g.origin, glyph.origin) < reach for g in text.glyphs)
         here = sum(c == glyph.char and math.dist((x, y), glyph.origin) < reach for c, x, y in text.page_chars)
         if twins != 1 or here != 1:

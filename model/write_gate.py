@@ -278,17 +278,13 @@ def write_scope(gate: Any, name: str, lease: Lease | None = None) -> Iterator[No
         gate._admitted.pop()
 
 
-def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -> Any:
-    with write_scope(gate, name, lease):
-        return call()
-
-
 def gated(fn: Any) -> Any:
     @functools.wraps(fn)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         lease = kwargs.pop("write_lease", None)
         gate = getattr(self, "write_gate", None) or getattr(getattr(self, "_model", None), "write_gate", None)
-        return _admit(gate, fn.__name__, lease, lambda: fn(self, *args, **kwargs))
+        with write_scope(gate, fn.__name__, lease):
+            return fn(self, *args, **kwargs)
 
     wrapper.__write_gated__ = True  # type: ignore[attr-defined]
     return wrapper
@@ -300,7 +296,8 @@ def gated_free(fn: Any) -> Any:
     @functools.wraps(fn)
     def wrapper(model: Any, *args: Any, **kwargs: Any) -> Any:
         lease = kwargs.pop("write_lease", None)
-        return _admit(getattr(model, "write_gate", None), fn.__name__, lease, lambda: fn(model, *args, **kwargs))
+        with write_scope(getattr(model, "write_gate", None), fn.__name__, lease):
+            return fn(model, *args, **kwargs)
 
     wrapper.__write_gated__ = True  # type: ignore[attr-defined]
     return wrapper

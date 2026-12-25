@@ -57,7 +57,6 @@ def is_cjk(c: str) -> bool:
 class Line:
     glyphs: list[Glyph]
     para: str
-    block: int
     size: float
     font: str
     y: float
@@ -86,7 +85,7 @@ def font_family(name: str) -> str:
     return re.sub(r"(Bold|Italic|Oblique|Regular|Medium|MT|PS)+$", "", base) or base
 
 
-def build_line(glyphs: Iterable[Glyph], para: str, block: int) -> Line | None:
+def build_line(glyphs: Iterable[Glyph], para: str) -> Line | None:
     ordered = sorted(glyphs, key=lambda g: (g.x, g.x1))
     inked = [g for g in ordered if not g.space]
     if not inked:
@@ -98,7 +97,6 @@ def build_line(glyphs: Iterable[Glyph], para: str, block: int) -> Line | None:
     return Line(
         glyphs=ordered,
         para=para,
-        block=block,
         size=size,
         font=Counter(g.font for g in inked).most_common(1)[0][0],
         y=ys.most_common(1)[0][0],
@@ -107,21 +105,21 @@ def build_line(glyphs: Iterable[Glyph], para: str, block: int) -> Line | None:
     )
 
 
-def cluster_lines(glyphs: Sequence[Glyph], para: str, block: int) -> list[Line]:
+def cluster_lines(glyphs: Sequence[Glyph], para: str) -> list[Line]:
     """Baseline clusters (D3): a glyph joins the running cluster when its baseline is within 0.3 em of it."""
     out: list[Line] = []
     group: list[Glyph] = []
     base = 0.0
     for glyph in sorted(glyphs, key=lambda g: g.y):
         if group and abs(glyph.y - base) > BASELINE_EM * max(glyph.size, group[0].size):
-            line = build_line(group, para, block)
+            line = build_line(group, para)
             if line is not None:
                 out.append(line)
             group = []
         if not group:
             base = glyph.y
         group.append(glyph)
-    if group and (line := build_line(group, para, block)) is not None:
+    if group and (line := build_line(group, para)) is not None:
         out.append(line)
     return out
 
@@ -193,6 +191,17 @@ def marker_class(line: Line) -> str | None:
     """A.2's list marker: a listed pattern that whitespace, a wide gap or a ``/Lbl`` tag separates from the text."""
     token, _more = first_token(line)
     return next((name for name, pattern in _MARKERS if pattern.fullmatch(token)), None)
+
+
+def body_start(line: Line) -> float:
+    """x of the first body glyph: after the marker and its gap when the line has one."""
+    if marker_class(line) is None:
+        return line.x0
+    token, more = first_token(line)
+    if not more:
+        return line.x0
+    rest = [g for g in line.content[len(token) :] if not g.space]
+    return rest[0].x if rest else line.x0
 
 
 def odd_marker(line: Line) -> str | None:

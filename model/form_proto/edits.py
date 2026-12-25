@@ -30,6 +30,7 @@ from model.form_proto.topology import (
     decode_name,
     dict_items,
     object_items,
+    page_lineage,
     page_resources,
     resolve,
 )
@@ -53,7 +54,7 @@ _TEXT_NEUTRAL_GS = frozenset({
 _MOVE_NEUTRAL_GS = (_TEXT_NEUTRAL_GS | {"/TK"}) - {"/LW", "/LC", "/LJ", "/ML", "/D"}
 # the ExtGState entries the style reading knows, and what they set; any other entry is one unknown more
 _GS_FIELDS = {"/LW": "w", "/LC": "J", "/LJ": "j", "/ML": "M", "/D": "d", "/ca": "ca", "/CA": "CA"}
-_SHADOW_REACH = 0.25  # em between a character and a second painting of it
+SHADOW_REACH = 0.25  # em between a character and a second painting of it
 _COORDINATE_DIGITS = 9  # a moved path's cm, in the path's own user space
 
 
@@ -198,7 +199,7 @@ def move_paths(source: FormIndex, mask: np.ndarray, dx: float, dy: float) -> byt
     base = len(source.prefix)
     for row in rows.tolist():  # paint order is byte order
         start, end = int(index.paths["path_start"][row]) - base, int(index.paths["paint_end"][row]) - base
-        a, b, c, d, _, _ = affine_invert(affine_concat(_matrix(index.paths["ctm"][row]), _matrix(index.frame)))
+        a, b, c, d, _, _ = affine_invert(affine_concat(as_matrix(index.paths["ctm"][row]), as_matrix(index.frame)))
         tx, ty = dx * a + dy * c, dx * b + dy * d
         shift = b"q 1 0 0 1 " + _number(tx, _COORDINATE_DIGITS) + b" " + _number(ty, _COORDINATE_DIGITS) + b" cm "
         pieces += [source.form[at:start], shift, source.form[start:end], b" Q"]
@@ -207,7 +208,8 @@ def move_paths(source: FormIndex, mask: np.ndarray, dx: float, dy: float) -> byt
     return b"".join(pieces)
 
 
-def _matrix(values: object) -> AffineMatrix:
+def as_matrix(values: object) -> AffineMatrix:
+    """Six numbers of any kind (an array row, a ``fitz.Matrix``) as Python floats."""
     a, b, c, d, e, f = (float(v) for v in values)  # type: ignore[attr-defined]
     return (a, b, c, d, e, f)
 
@@ -216,7 +218,7 @@ def _require_inside_boxes(source: FormIndex, rows: np.ndarray, dx: float, dy: fl
     """The shifted ink stays inside every level's /BBox, or the move would silently cut it."""
     index = source.index
     pens = style.form_pens(source)
-    frame = _matrix(index.frame)
+    frame = as_matrix(index.frame)
     levels: list[tuple[AffineMatrix, tuple[float, float, float, float] | None]] = []
     to_page = frame
     for link in source.occurrence.links:
@@ -232,7 +234,7 @@ def _require_inside_boxes(source: FormIndex, rows: np.ndarray, dx: float, dy: fl
             points, reach = ink.extent(data, paint, pens[row] if paint in style.STROKES else None)
         except ValueError as exc:
             raise FormEditRefused("unknown_ink", str(exc)) from exc
-        shifted = affine_concat(affine_concat(_matrix(index.paths["ctm"][row]), frame), (1.0, 0.0, 0.0, 1.0, dx, dy))
+        shifted = affine_concat(affine_concat(as_matrix(index.paths["ctm"][row]), frame), (1.0, 0.0, 0.0, 1.0, dx, dy))
         for from_page, box in levels:
             a, b, c, d, e, f = affine_concat(shifted, from_page)
             x, y = points[:, 0] * a + points[:, 1] * c + e, points[:, 0] * b + points[:, 1] * d + f
@@ -253,6 +255,13 @@ class FormTextPlan:
     prepared: PreparedEdit  # its boxes are visual page space of the real page
 
 
+def leaf_resources(doc: fitz.Document, occurrence: Occurrence) -> str | None:
+    """The ``/Resources`` the leaf form's names mean: its own, else the page's (a leaf the page itself paints)."""
+    if occurrence.leaf.own_resources:
+        return object_items(doc, occurrence.leaf.xref).get("/Resources")
+    return page_resources(doc, occurrence.page_xref)
+
+
 @contextmanager
 def projection(doc: fitz.Document, occurrence: Occurrence) -> Iterator[tuple[fitz.Document, fitz.Page]]:
     """A scratch copy of ``doc`` with one more page that paints the leaf form alone, exactly where the page does.
@@ -267,8 +276,7 @@ def projection(doc: fitz.Document, occurrence: Occurrence) -> Iterator[tuple[fit
     _require_no_restated_text(doc, occurrence)
     if occurrence.depth > 1 and not occurrence.leaf.own_resources:
         raise FormEditRefused("leaf_without_resources", "its names mean the enclosing form's resources")
-    leaf = object_items(doc, occurrence.leaf.xref)
-    resources = leaf.get("/Resources") if occurrence.leaf.own_resources else page_resources(doc, occurrence.page_xref)[1]
+    resources = leaf_resources(doc, occurrence)
     scratch = fitz.open("pdf", doc_bytes.serialize_in_memory(doc, encryption=fitz.PDF_ENCRYPT_KEEP))
     try:
         page = scratch.new_page()
@@ -362,7 +370,7 @@ def _require_painted_once(
             raise FormEditRefused("target_not_bound", "the page does not show the target where the form paints it")
         near.remove(mine)
     for char, x, y, _, size in own:
-        if any(c[0] == char and math.dist(c[1:3], (x, y)) < _SHADOW_REACH * size for c in near):
+        if any(c[0] == char and math.dist(c[1:3], (x, y)) < SHADOW_REACH * size for c in near):
             raise FormEditRefused("painted_twice")
 
 
@@ -402,28 +410,14 @@ def _require_no_restated_text(doc: fitz.Document, occurrence: Occurrence) -> Non
 def _named_resource(doc: fitz.Document, container: int, category: str, name: str) -> dict[str, str] | None:
     items = object_items(doc, container)
     if items.get("/Type", "").strip() == "/Page":
-        resources = page_resources(doc, container)[1]
+        resources = page_resources(doc, container)
     else:
         resources = items.get("/Resources")
     entries = dict_items(doc, (dict_items(doc, resources) or {}).get(f"/{category}")) or {}
-    return next((dict_items(doc, v) for k, v in entries.items() if _same_name(k, name)), None)
-
-
-def _same_name(key: str, name: str) -> bool:
-    return decode_name(key) == name
+    return next((dict_items(doc, v) for k, v in entries.items() if decode_name(k) == name), None)
 
 
 def _inherited(doc: fitz.Document, page_xref: int, key: str) -> str | None:
     """A page attribute's value, its own or inherited, with references resolved."""
-    node, seen = page_xref, set()
-    while node not in seen:
-        seen.add(node)
-        items = object_items(doc, node)
-        value = resolve(doc, items.get(key))
-        if value is not None:
-            return value
-        match = items.get("/Parent", "").split()
-        if len(match) != 3 or not match[0].isdigit():
-            return None
-        node = int(match[0])
-    return None
+    values = (resolve(doc, items.get(key)) for items in page_lineage(doc, page_xref))
+    return next((value for value in values if value is not None), None)

@@ -143,11 +143,10 @@ def test_every_user_read_of_a_rotated_live_page_leaves_it_clean(tmp_path: Path) 
         model.close_all_sessions()
 
 
-def _offset_crop_page() -> list[Path]:
-    return sorted((ROOT / "test_files").rglob("issue16278.pdf"))[:1]
+OFFSET_CROP = ROOT / "test_files" / "mozilla-pdf" / "issue16278.pdf"
 
 
-@pytest.mark.parametrize("path", _offset_crop_page(), ids=lambda path: path.name)
+@pytest.mark.parametrize("path", [OFFSET_CROP] if OFFSET_CROP.exists() else [], ids=lambda path: path.name)
 def test_a_real_page_with_an_offset_crop_box_keeps_its_page_size(path: Path) -> None:
     new_doc, old_doc = fitz.open(path), fitz.open(path)
     new = content_textpage(new_doc[0], 0).extractDICT()

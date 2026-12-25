@@ -30,6 +30,7 @@ from model.pdf_model import PDFModel
 from src.object_probe import helper_main
 from test_scripts.test_object_probe import StubRunner, _coordinator
 from test_scripts.test_object_probe_child import MEM, _answer, _stdin
+from test_scripts.test_scan_routing_bounds import _spy_decodes
 from utils.object_probe_platform import contained_probe_supported
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
 
@@ -2026,9 +2027,10 @@ def test_an_uncached_short_stream_counts_against_the_set_budget(tmp_path, monkey
         coord.probe_failed.connect(lambda *a: failures.append(a))
         coord.request_image_scan(1)
         answer = {"v": 2, "status": "complete", "scans": [content_scan.to_json(scan_stream(long_stream))]}
-        decodes = _spy_content_decodes(monkeypatch, int(m.doc[0].get_contents()[0]))
+        xref = int(m.doc[0].get_contents()[0])
+        decodes = _spy_decodes(monkeypatch)
         runner.complete(runner.order[0], answer)
-        assert len(decodes) == 1  # the frame check and the admission share one walk of the page
+        assert decodes.count(xref) == 1  # the frame check and the admission share one walk of the page
         assert ready == []
         assert failures == [("scan", 1, "resource_limited")]
         assert len(runner.order) == 1  # no retry
@@ -2043,39 +2045,16 @@ def test_an_uncached_short_stream_counts_against_the_set_budget(tmp_path, monkey
 # --------------------------------------------------------------------------- A5 review: one page scan set per click
 
 
-def _spy_content_decodes(monkeypatch, xref: int) -> list[int]:
-    """Count the decodes of stream ``xref`` (the heavy click's cost: decode, then hash), whether MuPDF or the bounded
-    inflate of ``_bounded_stream`` delivers the bytes."""
-    real = fitz.Document.xref_stream
-    bounded = pdf_content_ops._bounded_stream
-    calls: list[int] = []
-
-    def counting(self, number):
-        if int(number) == xref:
-            calls.append(int(number))
-        return real(self, number)
-
-    def counting_bounded(doc, number, room):
-        before = len(calls)
-        data = bounded(doc, number, room)
-        if data is not None and int(number) == xref and len(calls) == before:
-            calls.append(int(number))
-        return data
-
-    monkeypatch.setattr(fitz.Document, "xref_stream", counting)
-    monkeypatch.setattr(pdf_content_ops, "_bounded_stream", counting_bounded)
-    return calls
-
-
 def test_a_cold_click_decodes_the_pages_content_stream_once(qapp, model, monkeypatch):
     from test_scripts.qt_teardown import dispose_pdf_view
 
     view, controller, stub, log = _controller(qapp, model, monkeypatch)
     try:
-        calls = _spy_content_decodes(monkeypatch, int(model.doc[0].get_contents()[0]))
+        xref = int(model.doc[0].get_contents()[0])
+        decodes = _spy_decodes(monkeypatch)
         assert controller.lookup_object_at_point(1, IMAGE_POINT) is OBJECT_LOOKUP_PENDING
         assert [stub.jobs[j][1] for j in stub.order] == ["scan"]  # the job was requested all the same
-        assert len(calls) == 1
+        assert decodes.count(xref) == 1
     finally:
         dispose_pdf_view(view, controller, model)
 
@@ -2085,10 +2064,11 @@ def test_a_refused_edit_on_a_cold_page_decodes_the_content_stream_once(qapp, mod
 
     view, controller, stub, log = _controller(qapp, model, monkeypatch)
     try:
-        calls = _spy_content_decodes(monkeypatch, int(model.doc[0].get_contents()[0]))
+        xref = int(model.doc[0].get_contents()[0])
+        decodes = _spy_decodes(monkeypatch)
         assert controller.object_op_ready([1], ["native_image"]) is False
         assert [stub.jobs[j][1] for j in stub.order] == ["scan"]
-        assert len(calls) == 1
+        assert decodes.count(xref) == 1
     finally:
         dispose_pdf_view(view, controller, model)
 

@@ -5,21 +5,16 @@ The canary shows the oracle catches the naive edit (writing the shared form in p
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import fitz
 import numpy as np
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from model.form_proto import edits, fork, topology  # noqa: E402
-from model.vector_paths import commit_state as cs  # noqa: E402
-from test_scripts import form_oracles as oracle  # noqa: E402
-from test_scripts import form_twins as twins  # noqa: E402
+from model.form_proto import edits, fork, topology
+from model.vector_paths import commit_state as cs
+from test_scripts import form_oracles as oracle
+from test_scripts import form_twins as twins
 
 by_case = pytest.mark.parametrize("case", twins.CASES, ids=lambda c: c.name)
 PAGE_SHIFT = (6.0, -4.0)  # unrotated page points, y down
@@ -47,7 +42,7 @@ def _form_shift(case: twins.Case) -> tuple[float, float]:
     return float(x), float(y)
 
 
-def _assert_matches(edited: bytes, expected: bytes, before: bytes, tmp_path: Path, *, control: bool = True) -> None:
+def _assert_matches(edited: bytes, expected: bytes, before: bytes, tmp_path: Path) -> None:
     got, want = oracle.render_both(edited, tmp_path / "got"), oracle.render_both(expected, tmp_path / "want")
     old = oracle.render_both(before, tmp_path / "old")
     for engine in got:  # MuPDF always, Poppler where it is installed
@@ -56,8 +51,7 @@ def _assert_matches(edited: bytes, expected: bytes, before: bytes, tmp_path: Pat
             assert oracle.worst(g, w) <= oracle.EDGE, (engine, number)
             if number:
                 assert oracle.worst(g, o) == 0, (engine, "another page changed", number)
-        if control:
-            assert oracle.changed(got[engine][0], old[engine][0], oracle.EDGE).any(), (engine, "nothing changed")
+        assert oracle.changed(got[engine][0], old[engine][0], oracle.EDGE).any(), (engine, "nothing changed")
 
 
 def _fork(case: twins.Case, make):

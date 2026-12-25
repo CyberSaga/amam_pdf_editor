@@ -6,22 +6,18 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 
+from scripts.layout_census.report import table
 from scripts.para_funnel.differential import VIEWS
+from scripts.para_funnel.edits import KINDS, SHAPES
+from scripts.para_funnel.funnel import LANES, STAGES
 
 ROLES = ("holdout", "tuned")
-REACHED = ("opened", "hit", "text", "target", "preview", "commit", "undo", "redo", "save", "reopen", "second")
 #: These views read the tags that serve as truth, so their agreement with the tags proves nothing.
 CIRCULAR = ("on", "u5")
 #: A2's scoring script and probes opened the first six pages of a file at most: later pages were never looked at.
 SCORED_PAGES = 6
-
-
-def table(head: Sequence[str], rows: Iterable[Sequence[object]]) -> str:
-    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
-    lines += ["| " + " | ".join(str(cell) for cell in row) + " |" for row in rows]
-    return "\n".join(lines) + "\n"
 
 
 def share(part: int, whole: int) -> str:
@@ -112,18 +108,18 @@ def bucket(end: str) -> str:
 
 def funnel_table(rows: Sequence[dict]) -> str:
     body = []
-    for lane in ("on", "ocr", "off"):
+    for lane in LANES:
         for role in ROLES:
             own = [r for r in rows if r["lane"] == lane and r["role"] == role]
             reached = Counter(stage for r in own for stage in r.get("stages", ()))
-            body.append((lane, role, len(own), *(reached[s] for s in REACHED), _count(own, lambda r: r["end"] == "done")))
-    return table(("路徑", "角色", "案例", *REACHED, "done"), body)
+            body.append((lane, role, len(own), *(reached[s] for s in STAGES), _count(own, lambda r: r["end"] == "done")))
+    return table(("路徑", "角色", "案例", *STAGES, "done"), body)
 
 
 def ends_table(rows: Sequence[dict]) -> str:
     kinds = sorted({bucket(r["end"]) for r in rows})
     body = []
-    for lane in ("on", "ocr", "off", "locked"):
+    for lane in (*LANES, "locked"):
         for role in ROLES:
             own = Counter(bucket(r["end"]) for r in rows if r["lane"] == lane and r["role"] == role)
             if own:
@@ -148,7 +144,7 @@ def family_table(rows: Sequence[dict]) -> str:
 
 def kind_table(rows: Sequence[dict]) -> str:
     body = []
-    for shape, kind in ((s, k) for s in ("multi", "single") for k in ("repeat", "drop", "novel")):
+    for shape, kind in ((s, k) for s in SHAPES for k in KINDS):
         cells: list[object] = [{"multi": "多行段", "single": "單行"}[shape], {"repeat": "重打段內一詞", "drop": "刪一詞", "novel": "打段內沒有的字"}[kind]]
         for role in ROLES:
             own = [r for r in rows if (r["lane"], r["role"], r["shape"], r["kind"]) == ("on", role, shape, kind)]
