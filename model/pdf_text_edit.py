@@ -3185,8 +3185,12 @@ def _apply_redact_insert_body(
     # cluster (never replayed, never validated).  It still bounds the
     # annotation save above and the dirty region below.
     _glyphs_before = _page_glyphs(page)
-    _cluster_rects = [
-        fitz.Rect(s.bbox) for s in resolve_result.overlap_cluster if not fitz.Rect(s.bbox).is_empty
+    # The edited runs alone lose their line art and the OCR text over them.  A
+    # replayed neighbour comes back as text and nothing else: a drawing under
+    # it (U2-7) or a recognised line over it (A4-D24) would be lost for good.
+    _edited = _member_spans(resolve_result)
+    _line_art_rects = [
+        fitz.Rect(s.bbox) for s in _edited or resolve_result.overlap_cluster if not fitz.Rect(s.bbox).is_empty
     ]
     _owned = _glyphs_owned_by_runs(
         _glyphs_before, resolve_result.overlap_cluster, resolve_result.redact_rect
@@ -3195,9 +3199,10 @@ def _apply_redact_insert_body(
         page,
         _glyphs_before,
         _owned,
-        _cluster_rects or [fitz.Rect(resolve_result.redact_rect)],
+        _line_art_rects or [fitz.Rect(resolve_result.redact_rect)],
     )
-    ocr_history.revoke(model, page_idx, [g.bbox for g in _owned if g.inked])
+    _replaced = _glyphs_owned_by_runs(_glyphs_before, _edited, resolve_result.redact_rect)
+    ocr_history.revoke(model, page_idx, [g.bbox for g in _replaced if g.inked])
     _survivors = _redaction.survivors
     if _survivors:
         logger.warning(

@@ -28,7 +28,7 @@ from model.text_commit.inspect import (
 from model.text_commit.patch import StalePlanError
 from model.text_commit.same_face import FaceProgram, face_name, holds, read_face
 from model.text_commit.system_faces import SystemFace, installed_face
-from utils.pdf_object_source import xref_set_key_exact
+from utils.pdf_object_source import note_written_text, xref_set_key_exact
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +261,7 @@ def settle(page: fitz.Page) -> None:
 
 
 def restore_page(doc: fitz.Document, page: fitz.Page, text: str) -> None:
+    note_written_text(doc, text)
     doc.update_object(page.xref, text)
     settle(page)
 

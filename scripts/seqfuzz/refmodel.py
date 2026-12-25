@@ -3,10 +3,11 @@
 The observable state of a document is four channels, and every operation owns some of them:
 
 * CONTENT  pixels, visible words and rotation of the pages, without watermarks and OCR text: the undo history's channel;
-* OCR      invisible tokens the fuzzer planted, each one once and where it was written.  Not history (owner plan A,
-           2026-11-26): undo may drop those planted after the state it returns to, and brings back all that state had;
-           a table delete takes what lies in the table; nothing else may lose, move, double or show one, and only a
-           recognition adds one: what it recognised, on the page it read;
+* OCR      invisible tokens the fuzzer planted, each one once and where it was written.  Not history (A4): an undo or redo
+           neither brings one back nor drops one.  A redaction takes for good what it covers, no more and no less: a table
+           delete what touches the table, a rebuild what touches the text it replaces, the redo of either the same again.
+           A recognition adds what it recognised on the page it read, in place of what was recognised there before.
+           Nothing else may lose, move, double or show one;
 * MARKS    the watermark list: texts, pages, looks, order.  Not history, drawn over the content, baked on save, taken back
            on open; only a watermark step changes it;
 * META     dirty flag, history depth, encryption and permissions, page count.
@@ -31,9 +32,9 @@ from scripts.seqfuzz.ops import Op
 PIXEL_DELTA = 8  # a channel that moved by more than this is a changed pixel
 WORD_TOLERANCE = 0.25  # points
 MARK_FONTS = {"helv": "Helvetica", "cour": "Courier"}  # what a page calls the fonts that the fuzzer asks for
-# MuPDF erases a letter whose box touches the redaction; that box is taller than the drawn one by 0.155 of the letter
-# height on one side (measured at 4, 10 and 24 pt, in four directions) and no larger on the others.
-ERASED_BEYOND = 0.16
+# Points: how well the edge of a redaction is known here.  A recognised line as the app records it (its letters and the box
+# it was recognised in) and as ``Reference._area`` states it differ by 0.0005, a letter's box by 0 to 0.017 (six cases).
+EDGE = 0.02
 RULE_BEYOND = 1.0  # points: the outer rules of a table lie on its frame, half their pen outside it
 Report = Callable[[str, str], None]
 
@@ -136,12 +137,20 @@ class Outcome:
     new_history: bool = False  # the step ended with a session whose history starts empty
 
 
+class Erased(NamedTuple):
+    """What a step redacts on its page, displayed space before the step."""
+
+    may: tuple[Rect, ...] = ()  # a recognised line that does not touch this stays
+    must: tuple[Rect, ...] = ()  # one that touches this goes: the text it repeats is gone
+
+
 @dataclass
 class _Entry:
     kind: str
     page: int  # the page it changed
     before: dict[int, PageObs]
     after: dict[int, PageObs]
+    erased: Erased = Erased()
 
 
 def _places(pages: dict[int, PageObs]) -> dict[tuple[int, str], Rect]:
@@ -295,10 +304,19 @@ def _neighbours_moved(before: Iterable[Word], after: Iterable[Word], out: Outcom
     return moved
 
 
+def _replaced(before: PageObs, after: PageObs, own: Rect) -> tuple[Rect, ...]:
+    """The boxes of the characters inside ``own`` that are gone from their place: a rebuild writes a neighbour that overlaps
+    the edited text anew where it was, and that one was not replaced."""
+    held = [(word.text, word.box) for word in after.words]
+    return tuple(word.box for word in before.words if center_in(word.box, (own,)) and not any(
+        text == word.text and max(abs(p - q) for p, q in zip(box, word.box)) <= WORD_TOLERANCE for text, box in held))
+
+
 class Reference:
     def __init__(self, start: Obs) -> None:
         self.current = start
-        self._misplaced: set[tuple[int, str]] = set()  # lines written astray on a turned page (U2-6); a save keeps them so
+        # recognised line -> (the box it was recognised in, the page's size and rotation then); the file keeps it, so a save does
+        self._recognised: dict[str, tuple[Rect, tuple[float, float], int]] = {}
         self._reset(start)
 
     def _reset(self, obs: Obs) -> None:
@@ -311,7 +329,7 @@ class Reference:
         """The document equals its file from here."""
         self._saved_top: _Entry | None = self.undo[-1] if self.undo else None
         self._saved_marks, self._saved_tokens = obs.marks, obs.tokens
-        self._transferred = self._marks_touched = self._tokens_touched = False
+        self._transferred = self._marks_touched = False
         self._dirty_wrong = ""  # the code of a wrong flag that was reported and that the app has not put right since
 
     # ------------------------------------------------------------------ one step
@@ -399,61 +417,69 @@ class Reference:
         if moved := _displaced(expected, _places(seen.pages)):
             bad("OCR_MOVED", f"{moved} recognised line(s) are not where they were, or not as large")
 
-    def _tokens_kept(
-        self, was: Obs, seen: Obs, bad: Report, *, page: int = 0, table: tuple[Rect, ...] = (), turned: int = 0,
-    ) -> None:
-        """No operation but undo/redo may lose OCR text, except a table delete what lies inside the table.
+    def _area(self, page: PageObs, token: str) -> Rect:
+        """What a recognised line covers on ``page``: its letters, and the box it was recognised in, turned with the page."""
+        box = page.tokens[token]
+        if token not in self._recognised:
+            return box
+        at, size, rotation = self._recognised[token]
+        at = _turned(at, size, page.rotation - rotation)
+        return min(box[0], at[0]), min(box[1], at[1]), max(box[2], at[2]), max(box[3], at[3])
 
-        A text edit erases glyphs too, but only its own: a rebuild writes the other text on that spot anew or refuses, and
-        an edit in place touches none.  The letters of a line written astray are too large or in the wrong place: that
-        loss, within one letter height of the table, belongs to the defect that misplaced the line.  Any other loss of
-        the same line is a defect of its own.  What is kept stays in its place; ``page`` may have been ``turned`` with it."""
-        gone: Counter[str] = Counter()
-        for number, token in was.tokens - seen.tokens:
-            box = was.pages[number].tokens[token]
-            height = min(box[2] - box[0], box[3] - box[1])
-            astray = (number, token) in self._misplaced  # its letters may be huge, and the margin with them: always counted
-            if number == page and _touches(box if astray else _grown(box, ERASED_BEYOND * height), table):
-                continue
-            near = number == page and _touches(_grown(box, height), table)
-            gone["OCR_LOST_MISPLACED" if near and astray else "OCR_LOST"] += 1
-        for code, count in sorted(gone.items()):
-            bad(code, f"{count} recognised line(s) are gone")
-        self._tokens_in_place({(n, t): _turned(box, was.pages[n].size, turned) if n == page else box
+    def _tokens_kept(
+        self, was: Obs, seen: Obs, bad: Report, *, page: int = 0, erased: Erased = Erased(), renewed: bool = False,
+        turned: dict[int, int] | None = None,
+    ) -> None:
+        """Every recognised line stays, in its place on a page that may have been ``turned``, but for two reasons to go, and
+        with these it must: a redaction on ``page`` took the text it repeats, or the page was read again (``renewed``)."""
+        lost = kept = 0
+        for number, token in was.tokens:
+            may = must = False
+            if number == page:
+                area = self._area(was.pages[number], token)
+                may = renewed or _touches(_grown(area, EDGE), erased.may)
+                must = renewed or _touches(_grown(area, -EDGE), erased.must)
+            if (number, token) in seen.tokens:
+                kept += must
+            else:
+                lost += not may
+        if lost:
+            bad("OCR_LOST", f"{lost} recognised line(s) are gone that nothing took")
+        if kept:
+            bad("OCR_KEPT", f"page {page}: {kept} recognised line(s) are still there that this step takes")
+        self._tokens_in_place({(n, t): _turned(box, was.pages[n].size, (turned or {}).get(n, 0))
                                for (n, t), box in _places(was.pages).items()}, seen, bad)
 
     # ------------------------------------------------------------------ edits of the content
 
-    def _local_edit(self, kind: str, was: Obs, seen: Obs, out: Outcome, bad: Report, *, table: tuple[Rect, ...] = ()) -> None:
+    def _local_edit(self, kind: str, was: Obs, seen: Obs, out: Outcome, bad: Report, *, erased: Erased = Erased()) -> None:
         """The other pages stay, and this page changes only inside the edited region."""
         self._same_pages(was.pages, seen.pages, bad, "OTHER_PAGE", skip=out.page)
-        self._tokens_kept(was, seen, bad, page=out.page, table=table)
+        self._tokens_kept(was, seen, bad, page=out.page, erased=erased)
         a, b = was.pages[out.page], seen.pages[out.page]
         if a.rotation != b.rotation or a.size != b.size:
             bad("OUTSIDE_ROTATION", f"page {out.page}: {a.rotation} {a.size} -> {b.rotation} {b.size}")
         else:
             count, top = changed_pixels(a.pixels, b.pixels, outside=out.region, scale=a.scale)
             if count:
-                # A rebuild also erases drawings under the recognised lines that lie on the replaced text (U2-7).
-                under = [_grown(box, 2) for box in a.tokens.values() if out.own and not out.keeps_look and _touches(box, (out.own,))]
-                rest = changed_pixels(a.pixels, b.pixels, outside=(*out.region, *under), scale=a.scale)[0]
-                darker = changed_pixels(a.pixels, np.minimum(a.pixels, b.pixels), outside=out.region, scale=a.scale)[0]
-                bad("OUTSIDE_PIXELS" if rest or darker else "REBUILD_ERASED_UNDER_OCR",
-                    f"page {out.page}: {count} pixel(s) outside the edit differ, by up to {top}")
+                bad("OUTSIDE_PIXELS", f"page {out.page}: {count} pixel(s) outside the edit differ, by up to {top}")
             if words := words_differ(a.words, b.words, outside=out.core or out.region):
                 bad("OUTSIDE_TEXT", f"page {out.page}: outside the edit {words}")
         if lost := Counter(a.pictures) - Counter(b.pictures):  # inside the region too: no edit takes one
             bad("PICTURE_LOST", f"page {out.page}: {lost.total()} picture(s) are gone or were changed")
         if a.stream and a.stream == b.stream:
             bad("NO_EFFECT", f"page {out.page}: reported as done, the page's content is byte-identical")
-        self._push(kind, out.page, was, seen)
+        self._push(kind, out.page, was, seen, erased)
 
-    def _push(self, kind: str, page: int, was: Obs, seen: Obs) -> None:
-        self.undo.append(_Entry(kind, page, was.pages, seen.pages))
+    def _push(self, kind: str, page: int, was: Obs, seen: Obs, erased: Erased = Erased()) -> None:
+        self.undo.append(_Entry(kind, page, was.pages, seen.pages, erased))
         self.redo.clear()
 
     def _text_edit(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
-        self._local_edit("text_edit", was, seen, out, bad)
+        erased = Erased()  # an edit in place redacts nothing
+        if out.own is not None and not out.keeps_look:
+            erased = Erased((out.own,), _replaced(was.pages[out.page], seen.pages[out.page], out.own))
+        self._local_edit("text_edit", was, seen, out, bad, erased=erased)
         there, here = (
             "".join(w.text for w in obs.pages[out.page].words if center_in(w.box, out.core or out.region))
             for obs in (was, seen))
@@ -487,7 +513,7 @@ class Reference:
             bad("VECTOR_PATHS", f"page {out.page}: {out.paths} stroke(s) and fill(s) were selected, {gone} are gone, {extra} are new")
 
     def _table_delete(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
-        self._local_edit("table_delete", was, seen, out, bad, table=out.core or out.region)
+        self._local_edit("table_delete", was, seen, out, bad, erased=Erased(out.core or out.region, out.core or out.region))
         left = [w for w in seen.pages[out.page].words if center_in(w.box, out.core or out.region)]
         if left:
             bad("TABLE_TEXT_KEPT", f"page {out.page}: {len(left)} word(s) are still inside the deleted table")
@@ -495,15 +521,10 @@ class Reference:
                     for box in seen.pages[out.page].paths if box[:2] != box[2:])  # an empty box: nothing is drawn (64 in ``cad_rotated``)
         if rules:
             bad("TABLE_RULES_KEPT", f"page {out.page}: {rules} stroke(s) or fill(s) are still inside the deleted table")
-        held = was.pages[out.page].tokens
-        kept = [t for t in seen.pages[out.page].tokens
-                if t in held and any(_inside(held[t], frame, pad=0) for frame in out.core or out.region)]
-        if kept:
-            bad("OCR_KEPT", f"page {out.page}: {len(kept)} recognised line(s) are still inside the deleted table")
 
     def _rotate(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "OTHER_PAGE", skip=out.page)
-        self._tokens_kept(was, seen, bad, page=out.page, turned=out.degrees)
+        self._tokens_kept(was, seen, bad, turned={out.page: out.degrees})
         a, b = was.pages[out.page], seen.pages[out.page]
         if b.rotation != (a.rotation + out.degrees) % 360:
             bad("ROTATION", f"page {out.page}: {a.rotation} + {out.degrees} -> {b.rotation}")
@@ -532,19 +553,13 @@ class Reference:
         target.append(entry)
         state: dict[int, PageObs] = getattr(entry, side)
         self._same_pages(state, seen.pages, bad, code)
-        held, recorded = _places(self.current.pages), _places(state)
-        left = _places(entry.after if side == "before" else entry.before)  # the state on the other side of the step
-        if entry.kind == "text_edit":  # it restores its own page only; the other kinds restore the whole document
-            recorded = {key: box for key, box in recorded.items() if key[0] == entry.page} | {
-                key: box for key, box in held.items() if key[0] != entry.page}
-        # Held before this step or not: the undo of a table delete is the only way back for the lines it took.
-        if lost := recorded.keys() - seen.tokens:
-            bad("OCR_LOST", f"{len(lost)} recognised line(s) that the restored state holds or does not reach are gone")
-        if grown := seen.tokens - recorded.keys() - held.keys():
-            bad("OCR_BACK", f"{len(grown)} recognised line(s) came back that belong to neither state")
-        if kept := (left.keys() - recorded.keys()) & seen.tokens:
-            bad("OCR_KEPT", f"{len(kept)} recognised line(s) are still there that this step takes")
-        self._tokens_in_place(recorded, seen, bad)
+        # The recorded states say nothing about recognised lines: those of now stay, whenever they were recognised.  What a
+        # redaction took does not come back with the text it took; done again, it also takes what was recognised in between.
+        was = self.current
+        self._tokens_kept(was, seen, bad, page=entry.page, erased=entry.erased if code == "REDO" else Erased(),
+                          turned={n: page.rotation - was.pages[n].rotation for n, page in state.items()})
+        if back := seen.tokens - was.tokens:
+            bad("OCR_BACK", f"{len(back)} recognised line(s) are there that were not there before the {code.lower()}")
 
     def _history_did_nothing(self, kind: str, was: Obs, out: Outcome, bad: Report) -> None:
         stack = self.undo if kind == "undo" else self.redo
@@ -552,7 +567,7 @@ class Reference:
             return
         entry = stack[-1]
         side = entry.after if kind == "undo" else entry.before  # the state this step starts from
-        # Only a text edit wants its own page exactly as it left it; the app undoes the other kinds across OCR text.
+        # A name for the cause (U2-2 until A4): only a text edit wants its own page exactly as it left it.
         ocr_since = entry.kind == "text_edit" and side[entry.page].tokens.keys() != was.pages[entry.page].tokens.keys()
         why = out.refused or "no message"
         code = "HISTORY_REFUSED" if out.refused else "HISTORY_IGNORED"
@@ -562,20 +577,18 @@ class Reference:
 
     def _ocr_apply(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "OCR_CHANGED")
-        self._tokens_kept(was, seen, bad)
+        page = seen.pages[out.page]
+        self._recognised.update({t: (box, page.size, page.rotation) for t, box in out.tokens.items()})
+        self._tokens_kept(was, seen, bad, page=out.page, renewed=bool(out.tokens))  # no answer replaces nothing
         missing = [t for t in out.tokens if t not in seen.pages[out.page].tokens]
         if missing:
             bad("OCR_MISSING", f"page {out.page}: {len(missing)} of {len(out.tokens)} recognised line(s) are not there")
         astray = [t for t, box in out.tokens.items() if t in seen.pages[out.page].tokens
                   and not _inside(seen.pages[out.page].tokens[t], box, pad=box[3] - box[1])]
         if astray:
-            turned = seen.pages[out.page].rotation
-            if turned:  # the defect on record cannot happen on an upright page
-                self._misplaced.update((out.page, t) for t in astray)
-            here = seen.pages[out.page].tokens[astray[0]]
-            bad("OCR_MISPLACED_TURNED" if turned else "OCR_MISPLACED",
-                f"page {out.page}, rotation {turned}: {len(astray)} line(s) are not where they were recognised: "
-                f"{[round(v) for v in out.tokens[astray[0]]]} -> {[round(v) for v in here]}")
+            bad("OCR_MISPLACED",
+                f"page {out.page}, rotation {page.rotation}: {len(astray)} line(s) are not where they were recognised: "
+                f"{[round(v) for v in out.tokens[astray[0]]]} -> {[round(v) for v in page.tokens[astray[0]]]}")
 
     def _watermark(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "WATERMARK_CHANGED")
@@ -628,10 +641,10 @@ class Reference:
     def _tab_detach(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "DETACH_CHANGED")
         self._tokens_kept(was, seen, bad)
-        unsaved = bool(self._why_unsaved(was) - {"ocr"})
-        kept = self._saved_marks, self._saved_tokens, self._marks_touched, self._tokens_touched, self._dirty_wrong, self._written
+        unsaved = bool(self._why_unsaved(was))
+        kept = self._saved_marks, self._saved_tokens, self._marks_touched, self._dirty_wrong, self._written
         self._reset(seen)  # the new window's history starts empty
-        self._saved_marks, self._saved_tokens, self._marks_touched, self._tokens_touched, self._dirty_wrong, self._written = kept
+        self._saved_marks, self._saved_tokens, self._marks_touched, self._dirty_wrong, self._written = kept
         self._transferred = unsaved
 
     # ------------------------------------------------------------------ dirty flag and history depth
@@ -653,11 +666,10 @@ class Reference:
         if (seen.undo, seen.redo) != (len(self.undo), len(self.redo)):
             bad("HISTORY_DEPTH", f"{len(self.undo)}/{len(self.redo)} undo/redo steps expected, {seen.undo}/{seen.redo} there")
         reasons = self._why_unsaved(seen)
-        self._tokens_touched = self._tokens_touched or "ocr" in reasons
         code = ""
         if reasons and not seen.dirty:
             code = "DIRTY_MISSING_OCR" if reasons == {"ocr"} else "DIRTY_MISSING"
-        elif not reasons and seen.dirty and not self._marks_touched and not self._tokens_touched:
+        elif not reasons and seen.dirty and not self._marks_touched:
             # Two causes: a write that was undone or saved is still counted, or a flag out of nowhere.  A stuck one keeps its name.
             stuck = self._dirty_wrong.startswith("DIRTY_SPURIOUS")
             code = self._dirty_wrong if stuck else "DIRTY_SPURIOUS_AFTER_WRITE" if self._written else "DIRTY_SPURIOUS"

@@ -147,6 +147,40 @@ def test_a_redaction_takes_only_the_ocr_it_covers(model):
     assert (hits(model, 1, "Covered"), hits(model, 1, "Elsewhere")) == (0, 1)
 
 
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+def test_a_rebuild_keeps_the_ocr_over_a_neighbour_it_writes_again(tmp_path, saved):
+    """The rebuild erases every run that overlaps the edited one and writes the others anew: their text is still on the
+    page, so the OCR over them is no redacted text.  What lies on the edited run goes for good."""
+    from utils.ocr_types import OcrSpan
+
+    with fitz.open() as doc:
+        page = doc.new_page(width=420, height=300)
+        page.insert_text((50, 100), "iii", fontsize=12)
+        page.insert_text((45, 110), "neighbour-that-runs-on", fontsize=12)
+        doc.save(tmp_path / "neighbour.pdf")
+    m = new_model()
+    try:
+        m.open_pdf(str(tmp_path / "neighbour.pdf"))
+        lines = [("OverEdited", (50, 91, 58, 99)), ("OverNeighbour", (100, 101, 160, 111)), ("Elsewhere", (50, 200, 120, 210))]
+        m.submit_ocr_page(1, [OcrSpan(bbox=box, text=text, confidence=0.99) for text, box in lines])
+        if saved:
+            m.save_as(str(tmp_path / "neighbour.pdf"))
+
+        def found() -> list[int]:
+            return [hits(m, 1, text) for text, _box in lines]
+
+        assert found() == [1, 1, 1]
+        recorded(m, "rebuild", [1], lambda: rebuild(m, "中文") is EditTextResult.SUCCESS)
+        assert hits(m, 1, "neighbour-that-runs-on") == 1
+        assert found() == [0, 1, 1]
+        assert m.command_manager.undo() is True
+        assert found() == [0, 1, 1]
+        assert m.command_manager.redo() is True
+        assert found() == [0, 1, 1]
+    finally:
+        m.close()
+
+
 def test_a_plain_tier_edit_keeps_the_ocr_line_over_it(model):
     ocr(model, 1, "OverLine", OVER_NATIVE)
     edit(model, TIERS["tier0"][0])

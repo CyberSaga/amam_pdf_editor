@@ -2,7 +2,29 @@
 
 Baseline a040a3ad.  Tool: `scripts/run_sequence_fuzz.py`, `scripts/seqfuzz/`.  Tests: `test_scripts/test_u2_seqfuzz_core.py`
 (pure rules), `test_scripts/test_u2_seqfuzz_regressions.py` (shortest sequences against the real app).
-Decisions: `plans/u2-decisions.md`.  Proposed product changes, NOT applied: `plans/u2-product-fixes.diff`.
+Decisions: `plans/u2-decisions.md`.  Proposed product changes: `plans/u2-product-fixes.diff`, superseded, see next.
+
+**State after the integration with A4 (12-25).** U2-1, U2-2, U2-6 and U2-7 are fixed: the first three by A4, U2-7 in
+`_apply_redact_insert_body` (A4 had fixed it under recognised text only). Their entries are gone from `known.py` and their sequences
+hold with nothing masked. U2-3 (its form without OCR) and U2-4 are open and pinned. Sections 1 to 6 describe the baseline
+a040a3ad. Where they say that an undo brings recognised text back, or that a rebuild writes it again, D48 to D52 hold now: a redaction takes the
+recognised text it covers for good (A4-D6), and nothing else may.
+
+**Follow-up on 12-25.** U2-8 and U2-9 remain open and unmasked. Both reproduce on 00026de5 and a040a3ad
+using the 00026de5 tool. U2-10 came with A4 and was fixed in the watermark renderer. See [U2-10](u2-10.md).
+
+U2-10 (fixed) **A watermark on a page with recognised text lost its font** on the screen and in the saved file (`MARK_MISDRAWN`; `vertical`, seeds 710 and
+714: `ocr_apply watermark:add`, either order). `Page.insert_font` looks a font up in `Page.get_fonts()`, which also lists the fonts of Forms. The Form
+of the OCR layer has a font named `helv`, so the watermark's `helv` counts as there and is not put on the page. Every page without a `helv` of
+its own was affected. Installing the missing page font fixed both operation orders and the replays of seeds 710 and 714.
+
+U2-9: a rebuild after the undo of the same rebuild moves 34 to 205 words outside the edit (`cad`: `text_edit:rebuild@0/0.7 undo text_edit:rebuild@0/0.7`,
+`OUTSIDE_TEXT`). The first one does not, and two in a row do not. The cause was not looked into.
+
+U2-8 (seed 703): after a real rebuild, an edit in place, its undo and a save, the redo of
+that edit is refused (`HISTORY_REFUSED/redo`, "the page is no longer as it was"; `streams`, `cad`, `layout`). Shortest form:
+`text_edit:rebuild@0/0.344 text_edit:strict@0/0.739 undo save_reopen:save_as redo` (`streams`). Without the save, or without the
+rebuild, the redo goes through. No recognised text is involved, and a040a3ad does the same. The cause was not looked into.
 
 ## 1. The six stops of run3 (330 sequences x 25 steps): all six were tool errors
 
@@ -80,12 +102,12 @@ None of these defects was seen in the app itself: see the last runs in 6.
 
 | Id | Shortest sequence | What happens | Root cause | State |
 |---|---|---|---|---|
-| U2-1 | `ocr_apply` | Recognised text is not an unsaved change: the tab closes without a question and the text is not in the file (measured: no tab left, no dialog, no token in the file). | `PDFModel.session_has_unsaved_changes` asks the command history and the tools; OCR is neither (plan A), and only raises `edit_count`. | Fix proposed |
-| U2-2 | `text_edit, ocr_apply, undo` | The undo of the earlier edit on that page is refused for good, with every older step behind it. | The undo wants the page it left; OCR text changed it. Known: `plans/ocr-layer-survives-undo-design-astra.md`. | Design exists, not built |
+| U2-1 | `ocr_apply` | Recognised text is not an unsaved change: the tab closes without a question and the text is not in the file (measured: no tab left, no dialog, no token in the file). | `PDFModel.session_has_unsaved_changes` asks the command history and the tools; OCR is neither (plan A), and only raises `edit_count`. | Fixed by A4 |
+| U2-2 | `text_edit, ocr_apply, undo` | The undo of the earlier edit on that page is refused for good, with every older step behind it. | The undo wants the page it left; OCR text changed it. Known: `plans/ocr-layer-survives-undo-design-astra.md`. | Fixed by A4 |
 | U2-3 | `text_edit, undo, tab_detach` | A tab without unsaved changes arrives in the new window as unsaved. | `SessionTransferPayload.from_model` has its own definition of unsaved: it adds `edit_count` (an undo never lowers it) and `pending_edits` (maintenance work). | Needs a design, see 4 |
 | U2-4 | `tab_detach`, then close the window | View, model and controller of the closed window are never freed: 8 of 8 alive after 8 moves, 109 MiB more from the first to the eighth. | `main.py` releases the window but nothing deletes the view (`close()` only hides it). Noted before in `docs/PITFALLS.md` ("close() only hides a PDFView"), as a cost for tests. | Needs a design, see below |
-| U2-6 | page at 90, 180 or 270 degrees, `ocr_apply` | Recognised text is written at the wrong size and place: at 90 and 270 degrees an 80 x 10 pt line is drawn 72 pt high and 420 pt long, at 180 degrees it starts at its end. Searching and selecting hit the wrong spot, and deleting a table beside it takes letters of it. | `PDFModel.apply_ocr_spans` gets boxes in displayed space, turns them into page space and takes size and baseline from there, where a sideways line's height is its width. No OCR test had a turned page. | Fix proposed |
-| U2-7 | page at 90 degrees, `ocr_apply`, `text_edit:rebuild` (`shared`); upright by the model alone | A consented rebuild silently erases drawings (table rules, boxes) that lie outside the edited text, under a neighbour that overlaps it. The neighbour may be recognised text or ordinary visible text. Undo brings the drawing back; nothing tells the user that it is gone. | `_apply_redact_insert_body` erases the line art under EVERY run of the overlap cluster, but writes only the text of the untouched ones again. | Fix proposed |
+| U2-6 | page at 90, 180 or 270 degrees, `ocr_apply` | Recognised text is written at the wrong size and place: at 90 and 270 degrees an 80 x 10 pt line is drawn 72 pt high and 420 pt long, at 180 degrees it starts at its end. Searching and selecting hit the wrong spot, and deleting a table beside it takes letters of it. | `PDFModel.apply_ocr_spans` gets boxes in displayed space, turns them into page space and takes size and baseline from there, where a sideways line's height is its width. No OCR test had a turned page. | Fixed by A4 (A4-D11) |
+| U2-7 | page at 90 degrees, `ocr_apply`, `text_edit:rebuild` (`shared`); upright by the model alone | A consented rebuild silently erases drawings (table rules, boxes) that lie outside the edited text, under a neighbour that overlaps it. The neighbour may be recognised text or ordinary visible text. Undo brings the drawing back; nothing tells the user that it is gone. | `_apply_redact_insert_body` erases the line art under EVERY run of the overlap cluster, but writes only the text of the untouched ones again. | Fixed (A4-D24) |
 
 U2-6 was found on 2026-12-25 by seed 402 (`OCR_LOST/table_delete`, 24 steps, three cases); two steps are enough:
 `ocr_apply:now@1/0.912 table_delete:one@1/0.904`. The tool had not looked at the place of recognised text before; it does now.
@@ -184,7 +206,7 @@ reports it; no rule fails on it.
   recognised and for a visible neighbour, at its last line, and passes with it; the pinned sequence ends `ok` there. Nine test files of the text
   edit and OCR paths are green in the scratch copy with all three changes (725 passed, 5 skipped).
 
-When it lands: move the U2-1, U2-6 and U2-7 rows of `PINNED` to `MUST_HOLD` and delete their entries of `known.py`.
+Done on 12-25: the rows of U2-1, U2-6 and U2-7 are in `RECOGNISED` and their entries of `known.py` are gone.
 Conservative on purpose: an undo that drops the OCR text leaves the document marked unsaved.
 
 **U2-3 has no diff.** The obvious one (use `session_has_unsaved_changes` alone) was tried and withdrawn: `edit_count` is also

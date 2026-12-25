@@ -118,6 +118,7 @@ def apply_watermarks_to_page(page: fitz.Page, watermarks: list[dict]) -> None:
         morph_rad = math.radians(-(angle + rotation))
         mat = fitz.Matrix(math.cos(morph_rad), -math.sin(morph_rad), math.sin(morph_rad), math.cos(morph_rad), 0, 0)
 
+        _install_shadowed_font(page, font_name)
         wm_id = str(wm.get("id") or "")
         for i, line in enumerate(lines):
             line_len = font.text_length(line, fontsize=font_size)
@@ -140,6 +141,28 @@ def apply_watermarks_to_page(page: fitz.Page, watermarks: list[dict]) -> None:
             )
             if wm_id:
                 _mark_written_stream(page, streams_before, wm_id)
+
+
+def _install_shadowed_font(page: fitz.Page, font_name: str) -> None:
+    """Put ``font_name`` on the page when only a Form on it has a font of that name (U2-10).
+
+    ``insert_font`` takes a name for installed when ``Page.get_fonts`` lists it, and that lists the fonts of the page's
+    Forms too (the recognised-text layer has a ``helv``).  Page content cannot use those: the text came out with no font.
+    The Form's font is not borrowed, any font can have that name.  PyMuPDF installs its own, as on a page without the Form,
+    while this page object lists only what the page itself has.
+    """
+    fonts = page.get_fonts(full=True)
+    own = [entry[:-1] for entry in fonts if entry[-1] == 0]  # the last value: the Form that has it, 0 for the page
+    if font_name in {entry[4] for entry in own} or font_name not in {entry[4] for entry in fonts}:
+        return
+    page.get_fonts = lambda full=False: own  # type: ignore[method-assign]
+    try:
+        page.insert_font(fontname=font_name)
+    except Exception:
+        # A name PyMuPDF has no font for (an entry that came with a file): drawn as before, the save goes on.
+        logger.warning("watermark font %r could not be installed on the page", font_name, exc_info=True)
+    finally:
+        del page.get_fonts
 
 
 def apply_watermarks_to_document(doc: fitz.Document, watermarks: list[dict]) -> None:

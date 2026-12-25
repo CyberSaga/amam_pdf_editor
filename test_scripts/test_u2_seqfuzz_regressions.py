@@ -1,8 +1,9 @@
 """U2: the shortest sequences the fuzzer found, replayed against the real app, one process each.
 
 ``PINNED`` holds defects that are still in the product: the test is green while the defect is there and names it.  When
-one is fixed its test turns red: move the row to ``MUST_HOLD`` and take the entry out of ``scripts/seqfuzz/known.py``.
-Root causes, owners and the proposed fix: ``plans/u2-sequence-fuzz-report.md``."""
+one is fixed its test turns red: move the row to ``MUST_HOLD`` or ``RECOGNISED`` and take the entry out of
+``scripts/seqfuzz/known.py``.  An entry there without a row here is red too, so nothing stays masked after its fix.
+Root causes and owners: ``plans/u2-sequence-fuzz-report.md``."""
 from __future__ import annotations
 
 import os
@@ -13,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from scripts.seqfuzz.corpus import CASES
+from scripts.seqfuzz.known import KNOWN
 from scripts.seqfuzz.ops import KINDS, Op, op
 from scripts.seqfuzz.runner import ROOT, run_sequence, shrink_failure, signature
 
@@ -20,36 +22,45 @@ SAVE, REOPEN = op("save_reopen", variant="save"), op("save_reopen")
 MARK, UPDATE = op("watermark", 0, 0.5), op("watermark", 0, 0.5, "update")
 
 PINNED = [
-    # U2-1: the text exists only in memory, the tab closes without a question
-    ("synthetic", [op("ocr_apply", 0, 0.5)], "DIRTY_MISSING_OCR/ocr_apply"),
-    ("encrypted", [op("ocr_apply", 0, 0.5)], "DIRTY_MISSING_OCR/ocr_apply"),
-    # U2-2: the edit's undo is refused for good, and every older step is behind it
-    ("synthetic", [op("text_edit", 0, 0.3), op("ocr_apply", 0, 0.5), op("undo")], "HISTORY_REFUSED_AFTER_OCR/undo"),
     # U2-3: nothing to save, yet the moved tab says so
     ("synthetic", [op("text_edit"), op("undo"), op("tab_detach")], "DIRTY_SPURIOUS_AFTER_WRITE/tab_detach"),
-    ("synthetic", [op("ocr_apply"), op("text_edit"), SAVE, op("tab_detach")], "DIRTY_SPURIOUS_AFTER_WRITE/tab_detach"),
     # U2-4: the window is closed and released, its view, model and controller are never freed
     ("synthetic", [op("tab_detach")], "LEAK_WINDOWS/close"),
-    # U2-6: page 2 is shown at 90 degrees; an 80 x 10 pt line is written 72 pt high.  At 180 degrees it starts at its end
-    ("synthetic", [op("ocr_apply", 1, 0.5)], "OCR_MISPLACED_TURNED/ocr_apply"),
-    ("synthetic", [op("rotate", variant="180"), op("ocr_apply")], "OCR_MISPLACED_TURNED/ocr_apply"),
-    ("synthetic", [op("rotate", variant="270"), op("ocr_apply")], "OCR_MISPLACED_TURNED/ocr_apply"),
-    # U2-7: the oversized line of U2-6 lies on the edited text and on the table; the rebuild takes the rules under it.  With
-    # U2-6 fixed the line lies elsewhere: ``test_a_rebuild_erases_drawings_...`` below does not depend on it
-    ("shared", [op("rotate"), op("ocr_apply", 0, 0.046), op("text_edit", variant="rebuild")], "REBUILD_ERASED_UNDER_OCR/text_edit"),
 ]
 
-# U2-6 as well: letters of an oversized line reach into the table beside it (seed 402)
-LOST_TO_THE_TABLE = [op("ocr_apply", 1, 0.912), op("table_delete", 1, 0.904)]
-
-# Two recognised lines inside the selection box of the long diagonal; two on the first line of the page's text.
+# Two recognised lines inside the selection box of the long diagonal; two at the first line of the page's text.
 OVER_THE_DIAGONAL = [op("ocr_apply", 0, 0.84), op("vector_delete", 0, 0.6)]
 OVER_THE_TEXT = op("ocr_apply", 0, 0.046)
-# In ``shared`` the edit of the line under them ends as a real rebuild: a line of the page's text goes and is written anew.
-OVER_THE_REBUILT_LINE = [OVER_THE_TEXT, op("text_edit", variant="rebuild")]
+# In ``shared`` the edit of that line ends as a real rebuild, a redaction: the first recognised line touches it, the second does not.
+REBUILD = op("text_edit", variant="rebuild")
+# Two recognised lines inside the table; one inside it and one above it.
+IN_THE_TABLE, ACROSS_ITS_EDGE = op("ocr_apply", 0, 0.4), op("ocr_apply", 0, 0.33)
+UNDO, REDO, TABLE = op("undo"), op("redo"), op("table_delete")
 
-# Two recognised lines inside the table: they go with it, and its undo is the only way back.
-IN_THE_TABLE = op("ocr_apply", 0, 0.4)
+# Recognised text is no part of the history, and a redaction takes what it covers for good (A4): the sequence and the number
+# of recognised lines after each step.  Run with nothing masked: the first rows are the defects U2-1, 2, 3, 6 and 7 that A4 fixed.
+RECOGNISED = {
+    "alone": ("synthetic", [op("ocr_apply", 0, 0.5)], (2,)),
+    "alone, encrypted": ("encrypted", [op("ocr_apply", 0, 0.5)], (2,)),
+    "after an edit": ("synthetic", [op("text_edit", 0, 0.3), op("ocr_apply", 0, 0.5), UNDO, REDO], (0, 2, 2, 2)),
+    "saved and moved": ("synthetic", [op("ocr_apply"), op("text_edit"), SAVE, op("tab_detach")], (2, 2, 2, 2)),
+    "at 90 degrees": ("synthetic", [op("ocr_apply", 1, 0.5)], (2,)),
+    "at 180 degrees": ("synthetic", [op("rotate", variant="180"), op("ocr_apply")], (0, 2)),
+    "at 270 degrees": ("synthetic", [op("rotate", variant="270"), op("ocr_apply")], (0, 2)),
+    "beside a table at 90 degrees": ("synthetic", [op("ocr_apply", 1, 0.912), op("table_delete", 1, 0.904)], (2, 2)),
+    "beside a rebuild at 90 degrees": ("shared", [op("rotate"), OVER_THE_TEXT, REBUILD], (0, 2, 2)),
+    "after a rotation": ("synthetic", [op("rotate"), op("ocr_apply"), UNDO, REDO], (0, 2, 2, 2)),
+    "after a vector delete": ("synthetic", [op("vector_delete", 0, 0.4), op("ocr_apply", 0, 0.5), UNDO, REDO], (0, 2, 2, 2)),
+    "moved unsaved": ("synthetic", [op("ocr_apply"), op("tab_detach"), SAVE, op("tab_detach")], (2, 2, 2, 2)),
+    "read again": ("synthetic", [op("ocr_apply", 0, 0.5), op("ocr_apply", 0, 0.8)], (2, 2)),
+    # redactions: gone for good, and nothing else is
+    "under a rebuild": ("shared", [OVER_THE_TEXT, REBUILD, UNDO, REDO, UNDO], (2, 1, 1, 1, 1)),
+    "read again before a rebuild is redone": ("shared", [REBUILD, UNDO, OVER_THE_TEXT, REDO, UNDO], (0, 0, 2, 1, 1)),
+    "in a table": ("synthetic", [IN_THE_TABLE, TABLE, UNDO, REDO, UNDO], (2, 0, 0, 0, 0)),
+    "in a table of the file": ("synthetic", [IN_THE_TABLE, REOPEN, TABLE, UNDO, REDO, UNDO], (2, 2, 0, 0, 0, 0)),
+    "read again before a table delete is redone": ("synthetic", [IN_THE_TABLE, TABLE, UNDO, IN_THE_TABLE, REDO], (2, 0, 0, 2, 0)),
+    "across the edge of a table": ("synthetic", [ACROSS_ITS_EDGE, TABLE, UNDO], (2, 1, 1)),
+}
 
 EVERY_OPERATION = [
     op("text_edit", 0, 0.3), op("vector_delete", 0, 0.4), op("table_delete"), op("rotate", 1),
@@ -97,19 +108,65 @@ def _signature_of_the_unfiltered_run(case: str, ops: list[Op], **options) -> str
 
 @pytest.mark.parametrize("case, ops, expected", PINNED, ids=lambda v: v if isinstance(v, str) else "-".join(o.kind for o in v))
 def test_a_defect_on_record_is_still_the_one_on_record(case, ops, expected):
-    # U2-1 comes first wherever OCR is a step, U2-6 where it is a step on a turned page
-    ignore = {"DIRTY_MISSING_OCR", "OCR_MISPLACED_TURNED"} - {expected.partition("/")[0]}
-    assert _signature_of_the_unfiltered_run(case, ops, ignore=ignore) == expected
+    assert _signature_of_the_unfiltered_run(case, ops) == expected
+
+
+def test_nothing_is_masked_that_no_pinned_sequence_shows():
+    """The rows of ``PINNED`` turn red with the fix; then its entry in ``known.py`` has to go as well."""
+    masked = {f"{code}/{kind}" for entry in KNOWN for code in entry.codes for kind in entry.kinds or ("any step",)}
+    assert masked == {expected for _case, _ops, expected in PINNED}
 
 
 def test_the_defects_on_record_are_counted_by_their_code():
-    result = run_sequence("synthetic", LOST_TO_THE_TABLE, timeout=240)
+    result = run_sequence("synthetic", PINNED[0][1], timeout=240)
     assert result["status"] == "ok", result
-    assert [codes for name, codes in result["known"].items() if name.startswith("U2-6")] == [
-        {"OCR_MISPLACED_TURNED/ocr_apply": 1, "OCR_LOST_MISPLACED/table_delete": 1}]
+    assert {name.partition(" ")[0]: codes for name, codes in result["known"].items()} == {
+        "U2-3": {"DIRTY_SPURIOUS_AFTER_WRITE/tab_detach": 1}, "U2-4": {"LEAK_WINDOWS/close": 1}}
 
 
-# The app refuses the undo of a text edit across OCR text on its page (U2-2) and of nothing else.
+@pytest.mark.parametrize("name", RECOGNISED)
+def test_recognised_text_goes_only_with_what_is_redacted_and_then_for_good(name):
+    case, ops, lines = RECOGNISED[name]
+    result = run_sequence(case, ops, timeout=240, no_known=True, ignore={"LEAK_WINDOWS"} if op("tab_detach") in ops else ())
+    assert result["status"] == "ok", result.get("trace") or result["violations"]
+    assert [(row["state"], row["ocr"]) for row in result["steps"]] == [("applied", n) for n in lines]
+    assert all(row["rebuilt"] for row, step in zip(result["steps"], ops) if step == REBUILD)  # not carried out in place
+
+
+# Every route by which recognised text could be lost, kept or seen by the history: a defect on it is named.
+OCR_FAULTS = [
+    ("ocr_text_is_no_unsaved_change", "alone", "DIRTY_MISSING_OCR/ocr_apply"),
+    ("ocr_text_is_no_unsaved_change", "alone, encrypted", "DIRTY_MISSING_OCR/ocr_apply"),
+    ("history_sees_the_ocr_text", "after an edit", "HISTORY_REFUSED_AFTER_OCR/undo"),
+    ("ocr_text_ignores_the_rotation", "at 90 degrees", "OCR_MISPLACED/ocr_apply"),
+    ("ocr_text_ignores_the_rotation", "at 180 degrees", "OCR_MISPLACED/ocr_apply"),
+    ("ocr_text_ignores_the_rotation", "at 270 degrees", "OCR_MISPLACED/ocr_apply"),
+    ("rebuild_erases_the_drawings_around_it", "beside a rebuild at 90 degrees", "OUTSIDE_PIXELS/text_edit"),
+    # a real loss: nothing redacted these lines
+    ("a_redaction_takes_every_ocr_line", "under a rebuild", "OCR_LOST/text_edit"),
+    ("a_redaction_takes_every_ocr_line", "across the edge of a table", "OCR_LOST/table_delete"),
+    ("undo_drops_the_ocr_text", "after an edit", "OCR_LOST/undo"),
+    ("a_restored_document_forgets_the_ocr_text", "after a rotation", "OCR_LOST/undo"),
+    ("a_restored_document_forgets_the_ocr_text", "after a vector delete", "OCR_LOST/undo"),
+    # a redaction that is none: a search still finds what it took, or finds it again
+    ("a_redaction_leaves_the_ocr_text", "under a rebuild", "OCR_KEPT/text_edit"),
+    ("a_redaction_leaves_the_ocr_text", "in a table", "OCR_KEPT/table_delete"),
+    ("undo_brings_redacted_ocr_text_back", "under a rebuild", "OCR_BACK/undo"),
+    ("undo_brings_redacted_ocr_text_back", "in a table of the file", "OCR_BACK/undo"),
+    ("redo_leaves_newer_ocr_text", "read again before a rebuild is redone", "OCR_KEPT/redo"),
+    ("redo_leaves_newer_ocr_text", "read again before a table delete is redone", "OCR_KEPT/redo"),
+    ("rebuild_shows_the_ocr_text", "under a rebuild", "OCR_SHOWN/text_edit"),
+]
+
+
+@pytest.mark.parametrize("fault, name, expected", OCR_FAULTS)
+def test_a_made_up_defect_of_recognised_text_is_named(fault, name, expected):
+    """The same sequences hold without the defect: see the test above."""
+    case, ops, _lines = RECOGNISED[name]
+    assert _signature_of_the_unfiltered_run(case, ops, faults=(fault,)) == expected
+
+
+# The undo of each kind of step while recognised text came since; that of a text edit on its own page is in ``RECOGNISED``.
 ACROSS_OCR = [
     [op("vector_delete", 0, 0.4), op("ocr_apply", 0, 0.5), op("undo"), op("redo")],
     [op("table_delete"), op("ocr_apply", 0, 0.5), op("undo")],
@@ -130,37 +187,25 @@ def test_a_sequence_that_must_hold(case, ops):
     assert ops[0] not in (OVER_THE_DIAGONAL[0], OVER_THE_TEXT) or [r["state"] for r in result["steps"]] == ["applied"] * 2
 
 
-def test_recognised_text_survives_a_real_rebuild_under_it():
-    """``ok`` means that both lines are still there; ``rebuilt`` that the app did not carry the edit out in place."""
-    result = run_sequence("shared", OVER_THE_REBUILT_LINE, timeout=240)
-    assert result["status"] == "ok", result.get("trace") or result["violations"]
-    assert [(row["state"], row.get("rebuilt")) for row in result["steps"]] == [("applied", None), ("applied", True)]
-
-
-@pytest.mark.parametrize("since", [[], [REOPEN]], ids=["planted since", "in the file"])
-def test_the_undo_of_a_table_delete_brings_the_recognised_text_back(since):
-    ops = [IN_THE_TABLE, *since, op("table_delete"), op("undo"), op("redo"), op("undo")]
-    result = run_sequence("synthetic", ops, timeout=240)
-    assert result["status"] == "ok", result.get("trace") or result["violations"]
-    assert [(row["state"], row["ocr"]) for row in result["steps"][-4:]] == [("applied", n) for n in (0, 2, 0, 2)]
-    lost = _signature_of_the_unfiltered_run("synthetic", ops, faults=("undo_forgets_the_ocr_text",), ignore={"DIRTY_MISSING_OCR"})
-    assert lost == "OCR_LOST/undo"
-
-
-def test_a_rebuild_erases_drawings_under_recognised_text_beside_the_edited_text(tmp_path):
-    """U2-7 on an upright page, by the model alone: green while the defect is there.  Fixed, the drawing stays."""
+@pytest.mark.parametrize("neighbour", ["recognised", "invisible", "visible"])
+def test_a_rebuild_keeps_the_drawings_beside_the_edited_text(tmp_path, neighbour):
+    """U2-7, by the model alone: a line that runs over the edited text and on, with a drawing under its far end.  The line
+    is recognised text of the app, invisible text of another program, or text everybody sees."""
     import fitz
 
     from model.edit_commands import EditTextResult
     from model.pdf_model import PDFModel
+    from model.text_commit.dto import is_real_fallback_commit
     from utils.ocr_types import OcrSpan
 
     doc = fitz.open()
     page = doc.new_page(width=420, height=300)
     page.insert_text((50, 100), "Edited", fontsize=12)
-    under, beside = fitz.Rect(105, 103, 120, 108), fitz.Rect(300, 103, 315, 108)
-    page.draw_rect(under, width=0.5)
-    page.draw_rect(beside, width=0.5)
+    if neighbour != "recognised":
+        page.insert_text((45, 110), "neighbour-that-runs-on", fontsize=12, render_mode=3 if neighbour == "invisible" else 0)
+    own, under, beside = fitz.Rect(60, 94, 70, 98), fitz.Rect(105, 103, 120, 108), fitz.Rect(300, 103, 315, 108)
+    for rect in (own, under, beside):
+        page.draw_rect(rect, width=0.5)
     doc.new_page(width=420, height=300)
     for key in ("Contents", "Resources"):  # a stream that two pages share: the app cannot edit it in place
         doc.xref_set_key(doc.page_xref(1), key, doc.xref_get_key(doc.page_xref(0), key)[1])
@@ -169,29 +214,20 @@ def test_a_rebuild_erases_drawings_under_recognised_text_beside_the_edited_text(
     model = PDFModel()
     model.open_pdf(str(tmp_path / "drawings.pdf"))
     try:
-        model.apply_ocr_spans(1, [OcrSpan((76, 99, 236, 113), "recognised-line", 0.99)])
+        if neighbour == "recognised":
+            model.apply_ocr_spans(1, [OcrSpan((90, 101, 236, 113), "neighbour-that-runs-on", 0.99)])
         model.ensure_page_index_built(1)
-        hit = model.get_text_info_at_point(1, fitz.Point(54, 97))
-        assert hit.target_text == "Edited" and hit.target_bbox.x1 < under.x0
+        (run,) = [r for r in model.block_manager.get_runs(0) if r.text.strip() == "Edited"]
+        assert run.bbox.x1 < under.x0
         done = model.edit_text(
-            1, fitz.Rect(hit.target_bbox), "New", font=hit.font, size=float(hit.size), color=tuple(hit.color),
-            original_text=hit.target_text, target_span_id=hit.target_span_id, target_mode="run", allow_rebuild=True,
-            confirm_fallback=lambda _chain: True)
-        assert done is EditTextResult.SUCCESS
+            1, fitz.Rect(run.bbox), "New", font="helv", size=12.0, color=(0.0, 0.0, 0.0), original_text=run.text,
+            target_span_id=run.span_id, target_mode="run", allow_rebuild=True, confirm_fallback=lambda _chain: True)
+        assert done is EditTextResult.SUCCESS and is_real_fallback_commit(model.last_commit_outcome)
         left = [fitz.Rect(d["rect"]) for d in model.doc[0].get_drawings()]
-        assert "recognised-line" in model.doc[0].get_text()
-        assert [any(abs(d.x0 - r.x0) < 1 for d in left) for r in (under, beside)] == [False, True]
+        assert "neighbour-that-runs-on" in model.doc[0].get_text()
+        assert [any(abs(d.x0 - r.x0) < 1 for d in left) for r in (own, under, beside)] == [False, True, True]
     finally:
         model.close()
-
-
-@pytest.mark.parametrize("fault, expected", [
-    ("rebuild_forgets_the_ocr_text", "OCR_LOST/text_edit"), ("rebuild_shows_the_ocr_text", "OCR_SHOWN/text_edit")])
-def test_a_rebuild_that_does_not_restore_the_ocr_text_is_caught(fault, expected):
-    """The app erases a recognised line on the edited text with it and writes it anew.  The made-up defects raise when
-    there is no such line, so they also prove that the sequence reaches that code."""
-    found = _signature_of_the_unfiltered_run("shared", OVER_THE_REBUILT_LINE, faults=(fault,), ignore={"DIRTY_MISSING_OCR"})
-    assert found == expected
 
 
 def test_every_operation_reaches_the_document():
@@ -245,10 +281,9 @@ FAULTS = {
 
 
 def test_made_up_defects_are_caught_end_to_end():
-    ignore = {"DIRTY_MISSING_OCR"}  # U2-1 comes first wherever OCR is a step
     with ThreadPoolExecutor(3) as pool:
         seen = dict(zip(FAULTS, pool.map(
-            lambda name: _signature_of_the_unfiltered_run("synthetic", FAULTS[name][0], faults=(name,), ignore=ignore), FAULTS)))
+            lambda name: _signature_of_the_unfiltered_run("synthetic", FAULTS[name][0], faults=(name,)), FAULTS)))
     assert seen == {name: expected for name, (_ops, expected) in FAULTS.items()}
 
 
@@ -280,8 +315,7 @@ def test_an_old_image_of_a_page_with_a_watermark_is_caught(ops):
 @pytest.mark.skipif(not CASES["office"].available, reason="test_files/ is not in the repository")
 def test_recognised_text_on_a_page_outside_the_arena_is_caught():
     """The next page of ``office`` is one that no operation aims at."""
-    found = _signature_of_the_unfiltered_run(
-        "office", [op("ocr_apply", 0, 0.5)], faults=("ocr_lands_on_two_pages",), ignore={"DIRTY_MISSING_OCR"})
+    found = _signature_of_the_unfiltered_run("office", [op("ocr_apply", 0, 0.5)], faults=("ocr_lands_on_two_pages",))
     assert found == "OCR_STRAY/ocr_apply"
 
 
@@ -304,7 +338,7 @@ SMALL_CHANGES = {
 @pytest.mark.skipif(not all(CASES[case].available for case in SMALL_CHANGES), reason="test_files/ is not in the repository")
 def test_a_screen_that_still_shows_the_old_page_is_caught_however_small_the_change():
     def found(case: str, *faults: str) -> str | None:
-        return _signature_of_the_unfiltered_run(case, SMALL_CHANGES[case], faults=faults, ignore={"DIRTY_MISSING_OCR"})
+        return _signature_of_the_unfiltered_run(case, SMALL_CHANGES[case], faults=faults)
 
     with ThreadPoolExecutor(3) as pool:
         stale = dict(zip(SMALL_CHANGES, pool.map(lambda case: found(case, "the_screen_keeps_the_old_page"), SMALL_CHANGES)))

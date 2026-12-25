@@ -287,70 +287,160 @@ def table_list_raises(driver: Any) -> None:
     table_objects.page_input_for = None
 
 
-def _is_token(span: Any) -> bool:
-    from scripts.seqfuzz.observe import TOKEN
-
-    return TOKEN.fullmatch("".join(span.text.split())) is not None
+# ---- recognised text (A4): what a redaction covers goes for good, all else stays through every step
 
 
-def rebuild_forgets_the_ocr_text(driver: Any) -> None:
-    """A rebuild erases the invisible text on the glyphs it replaces, and neither writes it anew nor notices."""
-    from model import pdf_text_edit
+def a_redaction_takes_every_ocr_line(driver: Any) -> None:
+    """A real loss: a table delete or a rebuild also takes the lines of its page that it does not touch."""
+    from model import ocr_history
 
-    write, validate = pdf_text_edit._replay_protected_spans, pdf_text_edit._validate_protected_spans
+    revoke = ocr_history.revoke
 
-    def forget(model: Any, page: Any, spans: Any, *args: Any) -> None:
-        kept = [s for s in spans if not _is_token(s)]
-        if len(kept) == len(spans):
+    def greedy(model: Any, page_idx: int, rects: Any) -> None:
+        import fitz
+
+        revoke(model, page_idx, rects)
+        if ocr_history.page_layer(model, page_idx) is None:
             raise RuntimeError("the made-up defect found nothing to change")
-        write(model, page, kept, *args)
+        revoke(model, page_idx, [fitz.Rect(-9999, -9999, 9999, 9999)])
 
-    pdf_text_edit._replay_protected_spans = forget
-    pdf_text_edit._validate_protected_spans = lambda model, page, spans, *args: validate(
-        model, page, [s for s in spans if not _is_token(s)], *args)
+    ocr_history.revoke = greedy
+
+
+def a_redaction_leaves_the_ocr_text(driver: Any) -> None:
+    """The visible text is gone, and a search still finds what it said."""
+    from model import ocr_history
+
+    ocr_history.revoke = lambda *_args: None
 
 
 def rebuild_shows_the_ocr_text(driver: Any) -> None:
-    """A rebuild writes the invisible text anew as ordinary, visible text."""
+    """The recognised text that goes back on the page after a rebuild is drawn as visible text."""
+    from model import ocr_history, ocr_layer
+
+    revoke, put_back, rebuilt = ocr_history.revoke, ocr_history._put_back, []
+
+    def note(*args: Any) -> None:
+        rebuilt.append(True)
+        revoke(*args)
+
+    def show(model: Any, store: Any, page_idx: int, before: Any) -> None:
+        put_back(model, store, page_idx, before)
+        layer = ocr_layer.find(model.doc, model.doc.page_xref(page_idx))
+        if not rebuilt or layer is None:
+            return
+        model.doc.update_stream(layer.form_xref, model.doc.xref_stream(layer.form_xref).replace(b"3 Tr", b"0 Tr"))
+        ocr_history._refresh_index(model, page_idx, rebuild=True)  # else the stale index gives the defect away
+
+    ocr_history.revoke, ocr_history._put_back = note, show
+
+
+def _before_an_undo(change: Callable[[Any, Any, Any], bool]) -> None:
+    """``change(model, store, command)`` just before the app undoes ``command``; False = there was nothing to change."""
+    from model import ocr_history
+
+    step = ocr_history.history_step
+
+    def changed(model: Any, cmd: Any, direction: str, lease: Any = None) -> Any:
+        if direction == "undo" and not change(model, model.tools.ocr.store(), cmd):
+            raise RuntimeError("the made-up defect found nothing to change")
+        return step(model, cmd, direction, lease)
+
+    ocr_history.history_step = changed
+
+
+def undo_brings_redacted_ocr_text_back(driver: Any) -> None:
+    """The undo of a table delete or a rebuild brings the recognised lines back that the redaction took for good."""
+    from model import ocr_history
+
+    cut, held = ocr_history._cut, {}
+
+    def remember(model: Any, store: Any, page_id: int, rects: Any, layer: Any) -> None:
+        held[page_id] = layer
+        cut(model, store, page_id, rects, layer)
+
+    def back(_model: Any, store: Any, cmd: Any) -> bool:
+        pages = [page_id for page_id, _rects in getattr(cmd, "ocr_revocations", ()) if held.get(page_id) is not None]
+        store.layers.update((page_id, held[page_id]) for page_id in pages)
+        return bool(pages)
+
+    ocr_history._cut = remember
+    _before_an_undo(back)
+
+
+def undo_drops_the_ocr_text(driver: Any) -> None:
+    """The undo of a text edit takes the recognised lines with it that no redaction ever touched."""
+    def drop(_model: Any, store: Any, _cmd: Any) -> bool:
+        pages = [page_id for page_id, layer in store.layers.items() if layer is not None]
+        store.layers.update(dict.fromkeys(pages))
+        return bool(pages)
+
+    _before_an_undo(drop)
+
+
+def a_restored_document_forgets_the_ocr_text(driver: Any) -> None:
+    """The same for the steps that put a whole stored document back (a rotation, a table, a vector delete): it is shown as it was
+    stored, without the lines recognised since."""
+    from model import ocr_history
+
+    ocr_history.compose = lambda *_args, **_kw: None
+
+
+def redo_leaves_newer_ocr_text(driver: Any) -> None:
+    """A redone redaction leaves what was recognised on the same spot after its undo."""
+    from model import ocr_history
+
+    ocr_history._revoke_again = lambda *_args: None
+
+
+# ---- the defects that A4 fixed, made again
+
+
+def ocr_text_is_no_unsaved_change(driver: Any) -> None:
+    """U2-1: the tab closes without a question, and the recognised text is lost."""
+    from model.ocr_history import OcrStore
+
+    OcrStore.dirty = property(lambda self: False)
+
+
+def history_sees_the_ocr_text(driver: Any) -> None:
+    """U2-2: a history step finds the page with the recognised text on it, which is not the page that it left."""
+    from contextlib import contextmanager
+
+    from model import ocr_history
+
+    @contextmanager
+    def bare(*_args: Any) -> Any:
+        yield ocr_history.Step()
+
+    ocr_history.history_step = bare
+
+
+def ocr_text_ignores_the_rotation(driver: Any) -> None:
+    """U2-6: the height and the start of a recognised line are read from its unrotated box."""
+    from model import ocr_layer, pdf_model
+
+    build = ocr_layer.build
+    names: dict[str, Callable[..., Any]] = {name: lambda _page, value: value for name in ("unrotated_to_visual_rect", "visual_to_unrotated_point")}
+
+    def turned(*args: Any) -> Any:
+        held = {name: getattr(pdf_model, name) for name in names}
+        vars(pdf_model).update(names)
+        try:
+            return build(*args)
+        finally:
+            vars(pdf_model).update(held)
+
+    ocr_layer.build = turned
+
+
+def rebuild_erases_the_drawings_around_it(driver: Any) -> None:
+    """U2-7: a rebuild takes line art that does not lie on the text it replaces."""
     from model import pdf_text_edit
 
-    write = pdf_text_edit._replay_protected_spans
-
-    def plain(model: Any, page: Any, spans: Any, *args: Any) -> None:
-        if not any(_is_token(s) for s in spans):
-            raise RuntimeError("the made-up defect found nothing to change")
-        write(model, page, spans, None)
-
-    pdf_text_edit._replay_protected_spans = plain
-
-
-def undo_forgets_the_ocr_text(driver: Any) -> None:
-    """The undo of a table delete brings the table back and not the recognised lines that went with it."""
-    import fitz
-
-    from model.edit_commands import SnapshotCommand
-    from scripts.seqfuzz.observe import page_obs
-
-    undo = SnapshotCommand.undo
-
-    def forget(self: Any) -> None:
-        number = driver.case.pages[0]
-        held = page_obs(self._model.doc[number - 1]).tokens
-        undo(self)
-        page = self._model.doc[number - 1]
-        seen = page_obs(page)
-        drawn = [fitz.Rect(word.box) for word in seen.words]
-        back = [box for token, box in seen.tokens.items() if token not in held]
-        if not back:
-            raise RuntimeError("the made-up defect found nothing to change")
-        for x0, y0, x1, y1 in back:  # one letter of each line, where no visible one goes with it
-            spots = (fitz.Rect(x, (y0 + y1) / 2, x + 1, (y0 + y1) / 2 + 1) for x in range(int(x0) + 1, int(x1) - 1))
-            spot = next(s for s in spots if not any(s.intersects(box) for box in drawn))
-            page.add_redact_annot(spot * page.derotation_matrix, fill=False, cross_out=False)
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
-        self._model.refresh_structural_indexes(self._affected_pages)  # else the stale index gives the defect away
-
-    SnapshotCommand.undo = forget
+    erase = pdf_text_edit._redact_owned_glyphs
+    pdf_text_edit._redact_owned_glyphs = lambda page, before, owned, _art, *flags: erase(
+        page, before, owned, [page.rect * page.derotation_matrix], *flags)
 
 
 def edit_swaps_the_font(driver: Any) -> None:
@@ -540,5 +630,7 @@ FAULTS: dict[str, Callable[[Any], None]] = {f.__name__: f for f in (
     reopen_restyles_the_watermarks, detach_restyles_the_watermarks, save_restyles_the_watermarks, rotate_restyles_the_watermarks,
     add_ignores_the_watermark_style, update_ignores_the_watermark_style, watermarks_are_drawn_aside, watermarks_are_drawn_too_faint,
     watermarks_are_drawn_askew, the_file_stores_another_watermark_style, a_save_with_watermarks_darkens_the_fills,
-    rebuild_forgets_the_ocr_text, rebuild_shows_the_ocr_text, undo_forgets_the_ocr_text,
+    a_redaction_takes_every_ocr_line, a_redaction_leaves_the_ocr_text, rebuild_shows_the_ocr_text,
+    undo_brings_redacted_ocr_text_back, undo_drops_the_ocr_text, a_restored_document_forgets_the_ocr_text, redo_leaves_newer_ocr_text,
+    ocr_text_is_no_unsaved_change, history_sees_the_ocr_text, ocr_text_ignores_the_rotation, rebuild_erases_the_drawings_around_it,
     rotate_clears_the_page, rotate_drops_the_drawings, rotate_shifts_the_page, save_as_destroys_the_old_file, closing_empties_the_file)}

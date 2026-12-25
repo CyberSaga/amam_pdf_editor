@@ -463,46 +463,37 @@ def _with_token(obs: Obs, number: int, *tokens: str, **change) -> Obs:
     return replace(obs, pages={**obs.pages, number: replace(page, tokens=held)}, **change)
 
 
-def test_ocr_text_may_be_dropped_only_by_an_undo_to_an_older_state():
-    ref = Reference(_obs())
-    planted = _with_token(_obs(), 1, "T1")
-    out = Outcome(applied=True, page=1, tokens={"T1": (14.0, 1.0, 18.0, 4.0)})
-    assert _codes(ref.check(op("ocr_apply"), planted, out)) == {"DIRTY_MISSING_OCR"}
+LINE = {"T1": (14.0, 1.0, 18.0, 4.0)}  # beside the region of ``EDIT``
+
+
+def test_recognised_text_must_be_there_and_is_something_to_save():
+    out = Outcome(applied=True, page=1, tokens=LINE)
+    assert Reference(_obs()).check(op("ocr_apply"), _with_token(_obs(), 1, "T1", dirty=True), out) == []
+    assert _codes(Reference(_obs()).check(op("ocr_apply"), _with_token(_obs(), 1, "T1"), out)) == {"DIRTY_MISSING_OCR"}
     assert _codes(Reference(_obs()).check(op("ocr_apply"), _obs(), out)) == {"OCR_MISSING"}
-    # an edit on the other page must keep it
-    two = replace(EDIT, page=2)
-    lost = _obs(_page(), _edited(_page()), dirty=True, undo=1)
-    assert _codes(ref.check(op("text_edit"), lost, two)) == {"OCR_LOST"}
-    # plan A: planted after the edit, dropped by its undo; planted before the edit, it must survive the undo
-    after = Reference(_obs())
-    after.check(op("table_delete"), GOOD, EDIT)
-    after.check(op("ocr_apply"), _with_token(GOOD, 2, "T1"), Outcome(applied=True, page=2, tokens={"T1": (14.0, 1.0, 18.0, 4.0)}))
-    assert after.check(op("undo"), _obs(redo=1), Outcome(applied=True)) == []
-    before = Reference(planted)
-    assert before.check(op("text_edit"), _with_token(GOOD, 1, "T1"), EDIT) == []
-    assert _codes(before.check(op("undo"), _obs(redo=1), Outcome(applied=True))) == {"OCR_LOST", "DIRTY_MISSING_OCR"}
-
-
-LINE = {"T1": (14.0, 1.0, 18.0, 4.0)}  # where it was recognised
-ASTRAY = {"T1": (13.0, 1.0, 39.0, 4.0)}  # where it is: too long, and one point beside the region of ``EDIT``
+    # saved with the file, and lost by an undo: the loss is something to save as well
+    ref = Reference(_with_token(_obs(), 1, "T1"))
+    assert ref.check(op("text_edit"), _with_token(GOOD, 1, "T1"), EDIT) == []
+    assert _codes(ref.check(op("undo"), _obs(redo=1), Outcome(applied=True))) == {"OCR_LOST", "DIRTY_MISSING_OCR"}
 
 
 def _ocr_codes(found) -> list[tuple[str, bool]]:
     return [(v.code, known(v) is not None) for v in found if v.code.startswith("OCR")]
 
 
-def _astray(rotation: int = 90, box: tuple = ASTRAY["T1"]) -> tuple[Reference, Obs, list[tuple[str, bool]]]:
-    """A document whose first page, shown at ``rotation``, got a recognised line written in the wrong place."""
+def _planted(box: tuple = LINE["T1"], rotation: int = 0, *, at: tuple | None = None) -> Reference:
+    """A document whose first page, shown at ``rotation``, got the line that was recognised ``at`` a box and lies in ``box``."""
     ref = Reference(_obs(_page(rotation=rotation), _page()))
-    here = _obs(_page(rotation=rotation, tokens={"T1": box}), _page())
-    return ref, here, _ocr_codes(ref.check(op("ocr_apply"), here, Outcome(applied=True, page=1, tokens=LINE)))
+    here = _obs(_page(rotation=rotation, tokens={"T1": box}), _page(), dirty=True)
+    assert ref.check(op("ocr_apply"), here, Outcome(applied=True, page=1, tokens={"T1": at or box})) == []
+    return ref
 
 
-@pytest.mark.parametrize("rotation, expected", [
-    (0, ("OCR_MISPLACED", False)), (90, ("OCR_MISPLACED_TURNED", True)), (180, ("OCR_MISPLACED_TURNED", True)),
-    (270, ("OCR_MISPLACED_TURNED", True))])
-def test_a_misplaced_line_is_the_defect_on_record_only_on_a_turned_page(rotation, expected):
-    assert _astray(rotation)[2] == [expected]
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_a_line_that_is_not_where_it_was_recognised_is_a_defect_on_every_page(rotation):
+    here = _obs(_page(rotation=rotation, tokens={"T1": (13.0, 1.0, 39.0, 4.0)}), _page(), dirty=True)  # too long
+    found = Reference(_obs(_page(rotation=rotation), _page())).check(op("ocr_apply"), here, Outcome(applied=True, page=1, tokens=LINE))
+    assert _ocr_codes(found) == [("OCR_MISPLACED", False)]
 
 
 GONE = _obs(_page(rotation=90), _page())
@@ -520,53 +511,66 @@ GONE = _obs(_page(rotation=90), _page())
     (op("vector_delete"), replace(EDIT, page=2)),
     (op("table_delete"), replace(EDIT, page=2)),
 ], ids=lambda v: v.label() if isinstance(v, Op) else f"page{v.page}")
-def test_a_misplaced_line_that_another_step_loses_is_a_new_defect(step, out):
-    assert _ocr_codes(_astray()[0].check(step, GONE, out)) == [("OCR_LOST", False)]
+def test_a_recognised_line_that_another_step_loses_is_a_defect(step, out):
+    assert _ocr_codes(_planted(rotation=90).check(step, GONE, out)) == [("OCR_LOST", False)]
 
 
-def test_only_a_table_delete_may_take_letters_of_a_misplaced_line():
-    table = op("table_delete")
-    assert _ocr_codes(_astray()[0].check(table, GONE, EDIT)) == [("OCR_LOST_MISPLACED", True)]
-    # the file holds the misplaced line: closing and opening it again does not make a new defect of it
-    ref, here, _ = _astray()
-    assert ref.check(op("save_reopen"), here, Outcome(applied=True, saved=here, new_history=True)) == []
-    assert _ocr_codes(ref.check(table, GONE, EDIT)) == [("OCR_LOST_MISPLACED", True)]
-    # too far away for the size of its letters, or written where it belongs
-    assert _ocr_codes(_astray(box=(30.0, 1.0, 38.0, 4.0))[0].check(table, GONE, EDIT)) == [("OCR_LOST", False)]
-    ref = Reference(_obs(_page(rotation=90, tokens=LINE), _page()))
-    assert _ocr_codes(ref.check(table, GONE, EDIT)) == [("OCR_LOST", False)]
+def test_a_recognised_line_covers_the_box_it_was_recognised_in():
+    """Its letters end before the table, the box of the picture that they repeat reaches into it: the app takes it."""
+    table, letters, box = op("table_delete"), (13.0, 1.0, 18.0, 4.0), (11.0, 1.0, 18.0, 4.0)
+    kept = _obs(_page(tokens={"T1": letters}), _page(), dirty=True)
+
+    def checked(ref: Reference, held: Obs, gone: Obs, out: Outcome) -> list[list[tuple[str, bool]]]:
+        return [_ocr_codes(ref().check(table, seen, out)) for seen in (held, gone)]
+
+    assert checked(lambda: _planted(letters, at=box), kept, _obs(), EDIT) == [[("OCR_KEPT", False)], []]
+    assert checked(lambda: _planted(letters), kept, _obs(), EDIT) == [[], [("OCR_LOST", False)]]
+
+    def reopened() -> Reference:
+        ref = _planted(letters, at=box)
+        assert ref.check(op("save_reopen"), replace(kept, dirty=False), Outcome(applied=True, new_history=True)) == []
+        return ref
+
+    assert checked(reopened, kept, _obs(), EDIT) == [[("OCR_KEPT", False)], []]
+
+    turned = _page(rotation=90, size=(20.0, 40.0))  # the box is now at (16, 11, 19, 18), the letters begin at 13
+
+    def rotated() -> Reference:
+        ref = _planted(letters, at=box)
+        held = _obs(replace(turned, tokens={"T1": (16.0, 13.0, 19.0, 18.0)}), _page(), dirty=True, undo=1)
+        assert ref.check(op("rotate"), held, _rotated(_obs())) == []
+        return ref
+
+    out = replace(EDIT, region=((10.0, 0.0, 20.0, 12.0),))
+    assert checked(rotated, _obs(replace(turned, tokens={"T1": (16.0, 13.0, 19.0, 18.0)}), _page()), _obs(turned, _page()), out) == [
+        [("OCR_KEPT", False)], []]
 
 
-REBUILT = replace(EDIT, core=((0.0, 1.0, 40.0, 7.0),), region=((0.0, 0.0, 40.0, 8.0),))  # its line, across the whole page
+# Its line, across the whole page; the replaced text is a part of it.
+REBUILT = replace(EDIT, core=((0.0, 1.0, 40.0, 7.0),), region=((0.0, 0.0, 40.0, 8.0),), own=(2.0, 2.0, 10.0, 6.0))
 
 
-@pytest.mark.parametrize("box", [(4.0, 2.0, 8.0, 5.0), (32.0, 2.0, 38.0, 5.0), (4.0, 9.0, 8.0, 12.0)],
-                         ids=["on the edited text", "far along its line", "beside its line"])
+@pytest.mark.parametrize("box, gone, kept", [
+    ((4.0, 2.0, 8.0, 5.0), [], [("OCR_KEPT", False)]), ((9.0, 2.0, 30.0, 5.0), [], [("OCR_KEPT", False)]),
+    ((32.0, 2.0, 38.0, 5.0), [("OCR_LOST", False)], []), ((4.0, 9.0, 8.0, 12.0), [("OCR_LOST", False)], []),
+], ids=["on the edited text", "reaching into it", "far along its line", "beside its line"])
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-def test_a_rebuild_may_not_lose_recognised_text_either(rotation, box):
-    """The app erases the glyphs of the edited text one by one and refuses the edit when another glyph goes with them."""
-    ref = _astray(rotation, box)[0]
-    gone = _obs(_page(rotation=rotation), _page())
-    assert _ocr_codes(ref.check(op("text_edit", variant="rebuild"), gone, REBUILT)) == [("OCR_LOST", False)]
+def test_a_rebuild_takes_the_recognised_text_on_the_replaced_text_and_no_other(rotation, box, gone, kept):
+    """A rebuild redacts what it replaces: what repeats that text is gone with it, and nothing else on its line is."""
+    for tokens, codes in (({}, gone), ({"T1": box}, kept)):
+        after = _obs(replace(_edited(_page(rotation=rotation)), tokens=tokens), _page())
+        assert _ocr_codes(_planted(box, rotation).check(op("text_edit", variant="rebuild"), after, REBUILT)) == codes
 
 
-@pytest.mark.parametrize("change, expected", [
-    ({}, ("REBUILD_ERASED_UNDER_OCR", True)),
-    ({"keeps_look": True, "old_text": "", "new_text": ""}, ("OUTSIDE_PIXELS", False)),  # an edit in place has no such excuse
-    ({"own": (2.0, 2.0, 6.0, 6.0)}, ("OUTSIDE_PIXELS", False)),  # the recognised line is not on the replaced text
-    ({"ink": (30, 18)}, ("OUTSIDE_PIXELS", False)),  # gone from elsewhere
-    ({"fresh": True}, ("OUTSIDE_PIXELS", False)),  # ink that was not there before is not an erased drawing
-])
-def test_drawings_lost_under_recognised_text_are_on_record_for_a_rebuild_on_it_only(change, expected):
-    change = dict(change)
-    (x, y), fresh = change.pop("ink", (10, 14)), change.pop("fresh", False)
-    line = {"T1": (8.0, 4.0, 12.0, 16.0)}
-    out = replace(EDIT, **{"own": (2.0, 2.0, 10.0, 6.0), **change})
-    plain, drawn = _page(tokens=line), _ink(_page(tokens=line), x, y)
-    before, after = (plain, drawn) if fresh else (drawn, plain)
-    after = _obs(replace(_edited(after), tokens=line), _page(), dirty=True, undo=1)
-    found = Reference(_obs(before, _page())).check(op("text_edit", variant="rebuild"), after, out)
-    assert [(v.code, known(v) is not None) for v in found if "OUTSIDE" in v.code or "ERASED" in v.code] == [expected]
+def test_recognised_text_over_a_neighbour_that_was_written_again_need_not_go():
+    """Its glyphs overlap the replaced text and are back in their place.  From the page alone nobody can tell whether they
+    were redacted, so both ways hold here; what the app does is pinned in ``test_ocr_history_edges.py``."""
+    words, line = (_page().words[0], Word("n", (11.0, 2.0, 15.0, 6.0))), {"T1": (11.5, 2.0, 14.5, 5.0)}
+    out = replace(REBUILT, own=(2.0, 2.0, 16.0, 6.0))
+    for held, tokens, codes in ((True, line, []), (True, {}, []), (False, line, [("OCR_KEPT", False)]), (False, {}, [])):
+        after = replace(_edited(_page()), words=(Word("gamma", (2, 2, 11, 6)), *words[1 if held else 2:]), tokens=tokens)
+        found = Reference(_obs(_page(words=words, tokens=line), _page())).check(op("text_edit", variant="rebuild"), _obs(after, _page()), out)
+        assert _ocr_codes(found) == codes
 
 
 def test_recognised_text_that_becomes_visible_is_named_once():
@@ -584,10 +588,10 @@ WITHIN, BESIDE = (4.0, 1.0, 8.0, 4.0), (13.0, 1.0, 39.0, 4.0)  # of the region o
 @pytest.mark.parametrize("rotation", [0, 90])
 @pytest.mark.parametrize("step", [op("vector_delete"), op("text_edit"), op("text_edit", variant="rebuild")], ids=Op.label)
 def test_a_step_that_erases_nothing_may_not_lose_recognised_text(step, rotation, box):
-    """A vector delete removes paths, a text edit replaces characters of its own."""
-    ref = _astray(rotation, box)[0]
+    """A vector delete removes paths, and a text edit in place, asked for as a rebuild or not, replaces characters."""
     gone = _obs(_page(rotation=rotation), _page())
-    assert _ocr_codes(ref.check(step, gone, EDIT)) == [("OCR_LOST", False)]
+    out = replace(EDIT, own=(2.0, 2.0, 10.0, 6.0), keeps_look=True)
+    assert _ocr_codes(_planted(box, rotation).check(step, gone, out)) == [("OCR_LOST", False)]
 
 
 @pytest.mark.parametrize("kind", ["vector_delete", "table_delete"])
@@ -596,13 +600,14 @@ def test_text_inside_the_region_goes_only_with_a_step_that_erases_it(kind):
     assert _ocr_codes(ref.check(op(kind), _obs(), EDIT)) == ([("OCR_LOST", False)] if kind == "vector_delete" else [])
 
 
-@pytest.mark.parametrize("gap, lost", [(0.4, []), (0.6, [("OCR_LOST", False)]), (2.0, [("OCR_LOST", False)])])
-def test_a_table_takes_the_text_that_touches_its_frame_and_none_beside_it(gap, lost):
-    """MuPDF's letter box is 0.155 of the letter height taller than the drawn one: 0.47 pt for these 3 pt letters.  The
-    wider region is for the ink of the rules, not for text."""
+@pytest.mark.parametrize("gap, gone, kept", [
+    (-0.1, [], [("OCR_KEPT", False)]), (0.01, [], []), (0.1, [("OCR_LOST", False)], []), (2.0, [("OCR_LOST", False)], [])])
+def test_a_table_takes_the_text_that_touches_its_frame_and_none_beside_it(gap, gone, kept):
+    """Known to ``EDGE``.  The wider region is for the ink of the rules, not for text."""
     table = replace(EDIT, core=((0.0, 0.0, 12.0, 8.0),), region=((-3.0, -3.0, 15.0, 11.0),))
-    ref = Reference(_obs(_page(tokens={"T1": (4.0, 8.0 + gap, 11.0, 11.0 + gap)}), _page()))
-    assert _ocr_codes(ref.check(op("table_delete"), _obs(), table)) == lost
+    here = _obs(_page(tokens={"T1": (4.0, 8.0 + gap, 11.0, 11.0 + gap)}), _page())
+    assert _ocr_codes(Reference(here).check(op("table_delete"), _obs(), table)) == gone
+    assert _ocr_codes(Reference(here).check(op("table_delete"), here, table)) == kept
 
 
 @pytest.mark.parametrize("neighbour, codes", [
@@ -621,15 +626,16 @@ def test_an_edit_in_place_leaves_the_text_beside_it_where_it_is(neighbour, codes
         assert Reference(_obs(before, _page())).check(op("text_edit"), seen, replace(out, keeps_look=False)) == []
 
 
-@pytest.mark.parametrize("kind", ["vector_delete", "text_edit"])
-def test_the_loss_of_ocr_text_is_on_record_for_a_table_delete_only(kind):
-    assert known(Violation("OCR_LOST_MISPLACED", kind, "")) is None
-    assert known(Violation("OCR_LOST_MISPLACED", "table_delete", "")) is not None
+@pytest.mark.parametrize("kind", KINDS)
+def test_no_defect_of_recognised_text_is_on_record(kind):
+    """U2-1, 2, 6 and 7 are fixed: what they were let through under would hide the next one."""
+    codes = ("OCR_LOST", "OCR_KEPT", "OCR_BACK", "OCR_MOVED", "OCR_MISPLACED", "OCR_SHOWN", "DIRTY_MISSING_OCR", "HISTORY_REFUSED_AFTER_OCR")
+    assert [code for code in codes if known(Violation(code, kind, ""))] == []
 
 
-@pytest.mark.parametrize("kind, lost", [("text_edit", [("OCR_LOST", False)]), ("vector_delete", []), ("table_delete", [])])
-def test_the_undo_of_a_text_edit_restores_its_own_page_and_loses_nothing_on_another(kind, lost):
-    """The other kinds restore the whole document, and with it a state older than the OCR text (plan A)."""
+@pytest.mark.parametrize("kind", ["text_edit", "vector_delete", "table_delete"])
+def test_no_undo_or_redo_loses_what_was_recognised_since(kind):
+    """Some restore a page and some the whole document, to a state older than the recognised text."""
     def lose(way: str) -> list[tuple[str, bool]]:
         ref = Reference(_obs())
         ref.check(op(kind), GOOD, EDIT)
@@ -641,17 +647,17 @@ def test_the_undo_of_a_text_edit_restores_its_own_page_and_loses_nothing_on_anot
         after = _obs(redo=1) if way == "undo" else GOOD
         return _ocr_codes(ref.check(op(way), after, Outcome(applied=True)))
 
-    assert lose("undo") == lose("redo") == lost
+    assert lose("undo") == lose("redo") == [("OCR_LOST", False)]
 
 
 @pytest.mark.parametrize("kind, page, expected", [
-    ("text_edit", 1, ("HISTORY_REFUSED_AFTER_OCR", True)),
+    ("text_edit", 1, ("HISTORY_REFUSED_AFTER_OCR", False)),
     ("text_edit", 2, ("HISTORY_REFUSED", False)),  # recognised text on another page is no reason
-    ("vector_delete", 1, ("HISTORY_REFUSED", False)),  # the app undoes these across OCR text
+    ("vector_delete", 1, ("HISTORY_REFUSED", False)),
     ("table_delete", 1, ("HISTORY_REFUSED", False)),
     ("rotate", 1, ("HISTORY_REFUSED", False)),
 ])
-def test_a_refusal_is_the_defect_on_record_only_for_a_text_edit_of_the_page_with_the_ocr(kind, page, expected):
+def test_a_refusal_is_put_down_to_recognised_text_only_for_a_text_edit_of_its_page(kind, page, expected):
     def refused(way: str) -> list[tuple[str, bool]]:
         ref = Reference(_obs())
         ref.check(op(kind), GOOD, replace(EDIT, degrees=90, turned_back=_page()))
@@ -672,8 +678,8 @@ def _codes_of_ocr(ref: Reference, step: Op, seen: Obs, out: Outcome) -> list[tup
 
 @pytest.mark.parametrize("in_file", [True, False], ids=["in the file", "planted since"])
 @pytest.mark.parametrize("kind", ["table_delete", "vector_delete", "rotate"])
-def test_an_undo_brings_back_every_recognised_line_of_the_state_it_returns_to(kind, in_file):
-    """The line that a table delete took is not on the page before the undo: only the recorded state knows it."""
+def test_an_undo_leaves_the_recognised_lines_as_they_are_now(kind, in_file):
+    """A line that is there stays in its place, and one that a table delete took for good does not come back."""
     whole, taken = _with_token(_obs(), 1, "T1"), kind == "table_delete"
     after = GOOD if taken else _with_token(GOOD, 1, "T1")
 
@@ -685,21 +691,48 @@ def test_an_undo_brings_back_every_recognised_line_of_the_state_it_returns_to(ki
         assert _codes_of_ocr(ref, op(kind), after, out) == []
         return _codes_of_ocr(ref, op("undo"), seen, Outcome(applied=True))
 
-    assert undone(whole) == []
-    assert undone(_obs()) == [("OCR_LOST", False)]
-    assert undone(_with_token(_obs(), 2, "T1")) == [("OCR_LOST", False), ("OCR_BACK", False)]  # back on the wrong page
+    lost, back = ("OCR_LOST", False), ("OCR_BACK", False)
+    assert undone(whole) == ([back] if taken else [])
+    assert undone(_obs()) == ([] if taken else [lost])
+    assert undone(_with_token(_obs(), 2, "T1")) == ([back] if taken else [lost, back])  # on another page
     moved = _with_token(_obs(), 1, "T1")
     moved.pages[1].tokens["T1"] = (14.0, 2.0, 18.0, 5.0)
-    assert undone(moved) == [("OCR_MOVED", False)]
+    assert undone(moved) == ([back] if taken else [("OCR_MOVED", False)])
 
 
-def test_a_redone_table_delete_takes_its_recognised_text_again():
-    whole = _with_token(_obs(), 1, "T1")
-    for seen, codes in ((GOOD, []), (_with_token(GOOD, 1, "T1"), [("OCR_KEPT", False)])):
-        ref = Reference(whole)
-        ref.check(op("table_delete"), GOOD, replace(EDIT, region=((0.0, 0.0, 20.0, 8.0),)))
-        assert _codes_of_ocr(ref, op("undo"), whole, Outcome(applied=True)) == []
-        assert _codes_of_ocr(ref, op("redo"), seen, Outcome(applied=True)) == codes
+@pytest.mark.parametrize("box, stays, goes", [
+    ((4.0, 1.0, 8.0, 4.0), [("OCR_KEPT", False)], []), ((14.0, 1.0, 18.0, 4.0), [], [("OCR_LOST", False)])], ids=["on it", "beside it"])
+@pytest.mark.parametrize("step", [op("table_delete"), op("text_edit", variant="rebuild")], ids=Op.label)
+def test_a_redone_redaction_also_takes_what_was_recognised_since(step, box, stays, goes):
+    """The page is read again after the undo: the redo takes the text away, and with it what repeats it."""
+    for tokens, codes in (({"T2": box}, stays), ({}, goes)):
+        ref = Reference(_obs())
+        ref.check(step, GOOD, replace(EDIT, own=(2.0, 2.0, 10.0, 6.0) if step.kind == "text_edit" else None))
+        ref.check(op("undo"), _obs(redo=1), Outcome(applied=True))
+        read = _obs(_page(tokens={"T2": box}), _page(), redo=1, dirty=True)
+        assert ref.check(op("ocr_apply"), read, Outcome(applied=True, page=1, tokens={"T2": box})) == []
+        after = _obs(replace(_edited(_page()), tokens=tokens), _page(), undo=1, dirty=True)
+        assert _codes_of_ocr(ref, op("redo"), after, Outcome(applied=True)) == codes
+
+
+def test_an_undone_rotation_turns_the_lines_recognised_since():
+    turned, size = _page(rotation=90, size=(20.0, 40.0)), (20.0, 40.0)
+    for box, codes in ((LINE["T1"], []), ((16.0, 14.0, 19.0, 18.0), [("OCR_MOVED", False)])):
+        ref = Reference(_obs())
+        ref.check(op("rotate"), _obs(turned, _page(), undo=1, dirty=True), _rotated(_obs()))
+        read = {"T1": (16.0, 14.0, 19.0, 18.0)}  # where ``LINE`` is on the turned page
+        assert ref.check(op("ocr_apply"), _obs(replace(turned, tokens=read, size=size), _page(), undo=1, dirty=True),
+                         Outcome(applied=True, page=1, tokens=read)) == []
+        assert _codes_of_ocr(ref, op("undo"), _obs(_page(tokens={"T1": box}), _page(), redo=1, dirty=True), Outcome(applied=True)) == codes
+
+
+def test_a_second_recognition_replaces_the_first_on_its_page_only():
+    new = {"T2": (2.0, 9.0, 6.0, 12.0)}
+    for page, here, codes in (
+            (1, {1: new}, []), (1, {1: {**LINE, **new}}, [("OCR_KEPT", False)]),
+            (2, {1: LINE, 2: new}, []), (2, {2: new}, [("OCR_LOST", False)])):
+        seen = _obs(*(_page(tokens=dict(here.get(n, {}))) for n in (1, 2)), dirty=True)
+        assert _codes_of_ocr(_planted(), op("ocr_apply"), seen, Outcome(applied=True, page=page, tokens=new)) == codes
 
 
 def _harm(number: int = 1, **change):
@@ -751,26 +784,28 @@ def test_no_step_may_harm_recognised_text_unseen(step, fault, before):
 def test_a_refused_step_may_not_write_recognised_text(fault, code):
     here = _with_token(_obs(), 1, "T1")
     found = Reference(here).check(op("rotate"), OCR_FAULTS[fault][0](here), Outcome(refused="no"))
-    assert [v.code for v in found if known(v) is None] == [code]
+    assert [v.code for v in found if not v.code.startswith("DIRTY")] == [code]
 
 
 @pytest.mark.parametrize("pages, elsewhere, codes", [
     ({1: LINE}, (), []),
-    ({1: LINE, 2: LINE}, (), ["OCR_STRAY"]),  # on record as U2-1 until now: a clean document whose flag misses the OCR text
+    ({1: LINE, 2: LINE}, (), ["OCR_STRAY"]),
     ({1: LINE}, ((7, "T1"),), ["OCR_STRAY"]),
     ({2: LINE}, (), ["OCR_MISSING", "OCR_STRAY"]),
     ({1: {**LINE, "T0": (2.0, 9.0, 6.0, 12.0)}}, (), ["OCR_STRAY"]),  # on the right page, but nobody recognised it
 ], ids=["right", "two pages", "a page nobody edits", "the wrong page", "another line"])
 def test_a_recognition_writes_its_own_lines_on_its_own_page_only(pages, elsewhere, codes):
-    seen = _obs(*(_page(tokens=dict(pages.get(n, {}))) for n in (1, 2)), elsewhere=frozenset(elsewhere))
-    found = Reference(_obs()).check(op("ocr_apply"), seen, Outcome(applied=True, page=1, tokens=LINE))
-    assert sorted(v.code for v in found if known(v) is None) == codes
-    assert "DIRTY_MISSING_OCR" in _codes(found)
+    seen = _obs(*(_page(tokens=dict(pages.get(n, {}))) for n in (1, 2)), elsewhere=frozenset(elsewhere), dirty=True)
+    out = Outcome(applied=True, page=1, tokens=LINE)
+    assert sorted(v.code for v in Reference(_obs()).check(op("ocr_apply"), seen, out)) == codes
+    unsaved = Reference(_obs()).check(op("ocr_apply"), replace(seen, dirty=False), out)
+    assert sorted(v.code for v in unsaved) == ["DIRTY_MISSING_OCR", *codes]
 
 
 @pytest.mark.parametrize("box, codes", [
-    (WITHIN, [("OCR_KEPT", False)]), ((11.0, 1.0, 16.0, 4.0), [])], ids=["within", "across the frame"])
-def test_a_table_delete_takes_the_recognised_text_that_lies_in_the_table(box, codes):
+    (WITHIN, [("OCR_KEPT", False)]), ((11.0, 1.0, 16.0, 4.0), [("OCR_KEPT", False)]), (BESIDE, [])],
+    ids=["within", "across the frame", "beside"])
+def test_a_table_delete_takes_the_recognised_text_that_touches_the_table(box, codes):
     before, after = (_obs(replace(page, tokens={"T1": box}), _page()) for page in (_page(), _edited(_page())))
     assert _codes_of_ocr(Reference(before), op("table_delete"), after, EDIT) == codes
 
@@ -802,28 +837,23 @@ def test_the_recognised_text_of_the_file_is_that_of_the_screen(harm, code):
     assert _codes(found) == {code}
 
 
-@pytest.mark.parametrize("step, codes", [
-    (op("text_edit", variant="rebuild"), {("REBUILD_ERASED_UNDER_OCR", True), ("PICTURE_LOST", False)}),
-    (op("text_edit"), {("OUTSIDE_PIXELS", False), ("PICTURE_LOST", False)}),
-    (op("vector_delete"), {("OUTSIDE_PIXELS", False), ("PICTURE_LOST", False)}),
-    (op("table_delete"), {("OUTSIDE_PIXELS", False), ("PICTURE_LOST", False)}),
-], ids=lambda v: v.label() if isinstance(v, Op) else "")
-def test_a_picture_lost_under_recognised_text_is_a_new_defect(step, codes):
-    """The rebuild erases line art there (U2-7) and never pictures; no edit does."""
+@pytest.mark.parametrize("step", [op("text_edit", variant="rebuild"), op("text_edit"), op("vector_delete"), op("table_delete")], ids=Op.label)
+def test_what_is_drawn_under_recognised_text_is_no_part_of_the_edit(step):
+    """The line reaches beyond the region of the step, on the edited text or not: it excuses no lost drawing and no lost
+    picture there (a rebuild took the rules under such a line: U2-7)."""
     line = {"T1": (8.0, 4.0, 12.0, 16.0)}
     rebuild = step.variant == "rebuild"
     out = replace(EDIT, own=(2.0, 2.0, 10.0, 6.0) if step.kind == "text_edit" else None, keeps_look=not rebuild)
     before = _obs(_ink(_page(tokens=line, pictures=("a", "a")), 10, 14), _page())
     after = _obs(replace(_edited(_page(tokens=line, pictures=("a",)))), _page(), dirty=True, undo=1)
     found = {(v.code, known(v) is not None) for v in Reference(before).check(step, after, out)}
-    assert {f for f in found if f[0] in ("PICTURE_LOST", "OUTSIDE_PIXELS", "REBUILD_ERASED_UNDER_OCR")} == codes
+    assert {("OUTSIDE_PIXELS", False), ("PICTURE_LOST", False)} <= found
 
 
 def test_defects_on_record_are_counted_by_their_code():
     rows = [{"case": "synthetic", "result": {"status": "ok", "steps": [], "violations": [], "known": k}} for k in (
-        {"U2-6": {"OCR_MISPLACED_TURNED/ocr_apply": 2}},
-        {"U2-6": {"OCR_MISPLACED_TURNED/ocr_apply": 1, "OCR_LOST_MISPLACED/table_delete": 1}})]
-    assert _summary(rows)["known"] == {"U2-6": {"OCR_MISPLACED_TURNED/ocr_apply": 3, "OCR_LOST_MISPLACED/table_delete": 1}}
+        {"a defect": {"ONE_CODE/undo": 2}}, {"a defect": {"ONE_CODE/undo": 1, "ANOTHER/table_delete": 1}})]
+    assert _summary(rows)["known"] == {"a defect": {"ONE_CODE/undo": 3, "ANOTHER/table_delete": 1}}
 
 
 def test_the_saved_file_is_compared_with_the_screen():
@@ -866,6 +896,8 @@ def test_a_moved_tab_keeps_its_unsaved_state_and_starts_a_new_history():
     assert _after_edit().check(op("tab_detach"), moved, Outcome(applied=True)) == []
     assert _codes(_after_edit().check(op("tab_detach"), replace(moved, dirty=False), Outcome(applied=True))) == {
         "DIRTY_MISSING"}
+    for dirty, codes in ((True, set()), (False, {"DIRTY_MISSING"})):  # recognised text is unsaved work like any other
+        assert _codes(_planted().check(op("tab_detach"), _with_token(_obs(), 1, "T1", dirty=dirty), Outcome(applied=True))) == codes
 
 
 def test_a_dirty_flag_that_is_wrong_is_reported_once():

@@ -16,14 +16,16 @@ from pathlib import Path
 import fitz
 import pytest
 
-from model import doc_bytes, xref_compaction
+from model import doc_bytes, ocr_layer, xref_compaction
 from model.edit_commands import AddTextboxCommand
-from model.page_snapshot import _write_record
+from model.form_proto import fork
+from model.page_snapshot import _entry, _write_record, object_generation
 from model.pdf_model import PDFModel
+from model.text_commit import donor_fonts
 from utils.pdf_object_source import printed_objects, xref_object_exact, xref_set_key_exact
 
 
-def _pdf(name: bytes = b"/") -> bytes:
+def _pdf(name: bytes = b"/", *, free_slot: bool = False) -> bytes:
     """One page that draws a 2x2 image under ``name``; ``/Differences`` holds an empty glyph name before a number."""
     content = b"q 200 0 0 200 50 50 cm %s Do Q" % name
     pixels = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0])
@@ -42,10 +44,19 @@ def _pdf(name: bytes = b"/") -> bytes:
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))
         out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    size = len(objects) + 1
+    first_free = size if free_slot else 0
+    if free_slot:
+        # Leave a linked free entry before a real object, even after reopening.
+        last_offset = len(out)
+        out += b"%d 0 obj\n<<>>\nendobj\n" % (size + 1)
+        size += 2
     start = len(out)
-    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"xref\n0 %d\n%010d 65535 f \n" % (size, first_free)
     out += b"".join(b"%010d 00000 n \n" % at for at in offsets)
-    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, start)
+    if free_slot:
+        out += b"0000000000 00001 f \n%010d 00000 n \n" % last_offset
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (size, start)
     return bytes(out)
 
 
@@ -163,15 +174,24 @@ def test_the_wrapped_save_is_still_pymupdfs_save() -> None:
 
 
 # Functions that call ``update_object`` without ``note_written_text``, and why no empty name can come BACK through them.
+# "A new object": its number comes from ``get_new_xref`` in the same function, which only ever adds a slot at the end of
+# the table, and the next write searches every slot added since the last one (``test_a_name_in_a_new_object_is_seen``).
 _NO_NOTE_NEEDED = {
+    "model/form_proto/edits.py:projection": "a new object, an empty dictionary, in a scratch document",
+    "model/form_proto/fork.py:_new_stream": "a new object",
     "model/navigation_graft.py:_write_names": "a new object",
     "model/navigation_graft.py:_write_links": "a new object",
     "model/navigation_graft.py:_append_annots": "the array the document holds now, plus references",
+    "model/ocr_layer.py:_new_object": "a new object",
+    "model/ocr_layer.py:_write_form": "new objects",
     "model/outline_ops.py:_outline_root": "a new object",
     "model/outline_ops.py:_new_item": "a new object",
     "model/outline_ops.py:append_items": "a new object",
     "model/page_refs.py:_store": "the value the document holds now, with page references changed",
     "model/page_refs.py:_apply_swap": "the value the document holds now, with page references changed",
+    "model/text_commit/donor_fonts.py:embed": "new objects, written by its two inner functions",
+    "model/text_commit/donor_fonts.py:plain": "a new object",
+    "model/text_commit/donor_fonts.py:stream": "a new object",
     "model/tools/annotation_tool.py:_null_unsaved_note_objects": "an empty dictionary",
     "model/tools/annotation_tool.py:_reattach_annot": "the array the document holds now, plus a reference",
     "model/tools/manager.py:decoded": "a scratch document that is never written",
@@ -202,7 +222,7 @@ def _ordinary() -> fitz.Document:
     return fitz.open("pdf", _pdf(b"/Im0").replace(b"11 / 44", b"11 /a44"))
 
 
-@pytest.mark.parametrize("route", ["object", "key"])
+@pytest.mark.parametrize("route", ["object", "key", "donor"])
 def test_a_name_written_back_into_an_old_slot_is_seen(source: Path, route: str) -> None:
     """An undo puts the page object back at its own number: the table does not grow, and the last write found no name."""
     with fitz.open(source) as doc:
@@ -212,11 +232,37 @@ def test_a_name_written_back_into_an_old_slot_is_seen(source: Path, route: str) 
         doc.update_object(6, "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>")
         doc.tobytes()
         if route == "object":
-            _write_record(doc, page, with_name, None)
+            _write_record(doc, page, with_name, None, object_generation(doc, page))
+        elif route == "donor":
+            donor_fonts.restore_page(doc, doc[0], with_name)
         else:
             xref_set_key_exact(doc, page, "Resources", "<</XObject<</ 5 0 R>>>>")
         assert _images(doc.tobytes()) == 1
         assert _images(doc_bytes.serialize_in_memory(doc, encryption=fitz.PDF_ENCRYPT_KEEP)) == 1
+
+
+@pytest.mark.parametrize("route", ["fork", "ocr", "ocr font"])
+def test_a_name_in_a_new_object_is_seen(route: str) -> None:
+    """Why a function that only fills new objects need not note its text: a freed number is not used again, so the
+    object stands behind everything the last write searched."""
+    named = "<</Type/Encoding/Differences[11 / 44 /comma]>>"
+    data = _pdf(b"/Im0", free_slot=True).replace(b"11 / 44", b"11 /a44")
+    with fitz.open("pdf", data) as doc:
+        assert not doc.is_repaired
+        freed = doc.xref_length() - 2
+        assert str(_entry(doc, freed).type) == "f"
+        assert str(_entry(doc, freed + 1).type) == "n"
+        assert doc_bytes.holds_empty_name(doc) is False
+        searched = doc.xref_length()
+        if route == "fork":
+            new = fork._new_stream(doc, {"/Differences": "[11 / 44 /comma]"}, b"")
+        elif route == "ocr":
+            new = ocr_layer._new_object(doc, named)
+        else:
+            font = ocr_layer.LayerFont("F", ("<</Type/Font/Encoding %1% >>", named))
+            new = ocr_layer._write_form(doc, ocr_layer.OcrLayer((), (font,), (0.0, 0.0, 1.0, 1.0)))
+        assert new >= searched
+        assert doc_bytes.holds_empty_name(doc) is True
 
 
 def _add_text_box(model: PDFModel) -> None:
