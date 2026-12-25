@@ -285,7 +285,7 @@ class PrintCoordinator:
             job_id=str(uuid.uuid4()),
             work_dir=work_dir,
         )
-        thread = QThread(self._c.view)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _PrintSubmissionWorker(request)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)

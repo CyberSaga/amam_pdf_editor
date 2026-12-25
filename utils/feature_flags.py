@@ -1,4 +1,4 @@
-"""Switches a user can set in the environment to turn a feature off."""
+"""Switches a user can set in the environment to turn a feature on or off."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import os
 from collections.abc import Mapping
 
 VECTOR_EDIT_ENV = "PDF_EDITOR_VECTOR_EDIT"
+REGION_FIRST_ENV = "PDF_EDITOR_REGION_FIRST"
 _OFF = frozenset({"0", "off", "false", "no"})
+_ON = frozenset({"1", "on", "true", "yes"})
 
 
 def vector_edit_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -14,3 +16,10 @@ def vector_edit_enabled(environ: Mapping[str, str] | None = None) -> bool:
     plans/vector-delete-ui-acceptance.md); ``PDF_EDITOR_VECTOR_EDIT=0`` (or off / false / no) turns it off."""
     value = (os.environ if environ is None else environ).get(VECTOR_EDIT_ENV, "")
     return value.strip().lower() not in _OFF
+
+
+def region_first_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Show the visible part of a large page before the full page is done (plans/u3-region-first-design.md).  Off by
+    default; ``PDF_EDITOR_REGION_FIRST=1`` (or on / true / yes) turns it on."""
+    value = (os.environ if environ is None else environ).get(REGION_FIRST_ENV, "")
+    return value.strip().lower() in _ON

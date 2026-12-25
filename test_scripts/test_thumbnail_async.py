@@ -43,6 +43,7 @@ def _build_minimal_controller(page_count: int = 10):
     controller.view = MagicMock()
     controller._load_gen_by_session = {}
     controller._thumb_gen_by_session = {}
+    controller._render_revision_by_session = {}
     return controller
 
 
@@ -163,6 +164,10 @@ def test_invalidate_thumbnails_count_unchanged_renders_only_affected_rows(qapp):
     controller = _build_minimal_controller(page_count=2000)
     controller.view.thumbnail_list = MagicMock()
     controller.view.thumbnail_list.count = MagicMock(return_value=2000)
+    # The other rows are finished: the pass completed at the revision before this edit.
+    controller._thumb_gen_by_session = {"sid-1": 4}
+    controller._render_revision_by_session = {"sid-1": 1}
+    controller._thumb_progress_by_session = {"sid-1": (4, 0, 2000, 2000)}
 
     batched: list[tuple] = []
     controller._schedule_thumbnail_batch = lambda *args, **kwargs: batched.append((args, kwargs))

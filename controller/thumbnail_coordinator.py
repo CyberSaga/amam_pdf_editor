@@ -346,7 +346,7 @@ class ThumbnailCoordinator(QObject):
         return stopped
 
     def _start_worker(self, request: ThumbnailRequest, source: ThumbnailFileSource) -> None:
-        thread = QThread(self)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _ThumbnailWorker(request, source)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)

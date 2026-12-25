@@ -4114,6 +4114,7 @@ class PDFView(QMainWindow):
         """更新連續場景中某一頁的 pixmap。"""
         if page_idx < 0 or page_idx >= len(self.page_items) or pix.isNull():
             return
+        self._drop_page_region(page_idx)
         self.page_items[page_idx].setPixmap(pix)
         self.page_items[page_idx].setTransform(QTransform())
         self._maybe_refresh_editor_mask_for_page(page_idx)
@@ -4122,10 +4123,47 @@ class PDFView(QMainWindow):
         """更新連續場景中某一頁的 pixmap，必要時以 item transform 放大低解析度預覽。"""
         if page_idx < 0 or page_idx >= len(self.page_items) or pix.isNull():
             return
+        self._drop_page_region(page_idx)
         self.page_items[page_idx].setPixmap(pix)
         scale_factor = max(0.1, float(target_scale)) / max(0.1, float(rendered_scale))
         self.page_items[page_idx].setTransform(QTransform.fromScale(scale_factor, scale_factor))
         self._maybe_refresh_editor_mask_for_page(page_idx)
+
+    def visible_page_box(self, page_idx: int) -> tuple[float, float, float, float] | None:
+        """The part of a page of the continuous scene that is on screen: x0, y0, x1, y1 from the page's corner."""
+        if not self.continuous_pages or not 0 <= page_idx < len(self.page_items):
+            return None
+        shown = self.graphics_view.mapToScene(self.graphics_view.viewport().rect()).boundingRect()
+        x, y = self._page_scene_x(page_idx), self._page_scene_y(page_idx)
+        return (shown.left() - x, shown.top() - y, shown.right() - x, shown.bottom() - y)
+
+    def show_page_region(self, page_idx: int, pix: QPixmap, left: float, top: float,
+                         page_size: tuple[float, float]) -> None:
+        """Lay sharp pixels over one part of a page until the full page arrives.
+
+        ``left``/``top`` count from the page's corner, ``page_size`` is the size the full page will have, in scene
+        units.  The item sits directly above its page item and below everything else of the scene; it goes with the
+        page's next pixmap or with the scene."""
+        if not self.continuous_pages or not 0 <= page_idx < len(self.page_items) or pix.isNull():
+            return
+        self._drop_page_region(page_idx)
+        page_item = self.page_items[page_idx]
+        # The preview's size is rounded before it is scaled up: beside the sharp part it could reach past the page.
+        preview = page_item.pixmap().deviceIndependentSize()
+        page_item.setTransform(QTransform.fromScale(page_size[0] / preview.width(), page_size[1] / preview.height()))
+        item = self.scene.addPixmap(pix)
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setPos(page_item.pos() + QPointF(left, top))
+        item.stackBefore(self.page_items[0])  # below every item of the scene, pages too ...
+        page_item.stackBefore(item)  # ... but above its own page (pages do not overlap)
+        # Entries of a rebuilt scene name deleted items: forget them here.
+        self._page_regions = {page: old for page, old in getattr(self, "_page_regions", {}).items()
+                              if shiboken6.isValid(old)} | {page_idx: item}
+
+    def _drop_page_region(self, page_idx: int) -> None:
+        item = getattr(self, "_page_regions", {}).pop(page_idx, None)
+        if item is not None and shiboken6.isValid(item) and item.scene() is self.scene:
+            self.scene.removeItem(item)
 
     def initialize_continuous_placeholders(
         self,

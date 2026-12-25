@@ -63,6 +63,8 @@ class HotPageRaster:
         self._lists: OrderedDict[int, fitz.DisplayList] = OrderedDict()
         self._seen: OrderedDict[int, str | None] = OrderedDict()
         self.last_path = 'page'
+        # Recordings that regions left for the full rasters of the same pages: two pages can be on screen together.
+        self._handoff: OrderedDict[int, fitz.DisplayList] = OrderedDict()
 
     @property
     def retained_pages(self) -> tuple[int, ...]:
@@ -76,15 +78,43 @@ class HotPageRaster:
         self._lists.clear()
         self._seen.clear()
         self.last_path = 'page'
+        self._handoff.clear()
+
+    def region(self, page_index: int, scale: float, color_profile: str,
+               view_px: tuple[int, int, int, int]) -> tuple[RasterSamples, tuple[int, int, int, int]] | None:
+        """The page's own pixels inside ``view_px`` and the box they cover, or ``None``: render the full page.
+
+        The recording stays for the full raster of the same page that follows, so both come from one
+        interpretation; that raster takes it, a thumbnail drops it, and at most two are kept."""
+        from model.page_region_raster import rasterize_region
+
+        page = self._doc[page_index]
+        if safe_render_scale(page, scale) != scale:  # the page is drawn smaller than asked: the box names other pixels
+            return None
+        listing = self._handoff.pop(page_index, None) or self._lists.get(page_index)
+        if listing is None:
+            if len(self._handoff) > 1:  # evict before allocating the replacement
+                self._handoff.popitem(last=False)
+            listing = page.get_displaylist(annots=True)
+        found = rasterize_region(page, listing, scale, view_px, color_profile)
+        if found is None:
+            return None
+        self._handoff[page_index] = listing
+        self.last_path = 'region'
+        return _samples(found.pixmap), found.box
 
     def render(self, page_index: int, scale: float, color_profile: str, *,
                thumbnail: bool = False, retain: bool = False,
                intent: str | None = None, promotion_allowed: bool = True) -> RasterSamples:
+        if thumbnail:
+            self._handoff.clear()
+        handoff = self._handoff.pop(page_index, None)
         if not retain:
-            self.clear()
+            self._lists.clear()
+            self._seen.clear()
         page = self._doc[page_index]
         actual_scale = thumbnail_render_scale(page) if thumbnail else safe_render_scale(page, scale)
-        retained = self._lists.get(page_index) if retain else None
+        retained = (self._lists.get(page_index) if retain else None) or handoff
         build = (retain and promotion_allowed and retained is None
                  and not thumbnail and page_index in self._seen
                  and (intent is None or self._seen[page_index] != intent))
@@ -101,8 +131,9 @@ class HotPageRaster:
                 result = _samples(retained.get_pixmap(
                     matrix=fitz.Matrix(actual_scale, actual_scale),
                     colorspace=safe_to_fitz_colorspace(color_profile), alpha=False))
-                self._lists[page_index] = retained
-                self._lists.move_to_end(page_index)
+                if retain and retained is not handoff:
+                    self._lists[page_index] = retained
+                    self._lists.move_to_end(page_index)
                 self.last_path = 'build' if build else 'hit'
         except Exception:
             self._lists.pop(page_index, None)

@@ -6804,6 +6804,13 @@ class PDFModel:
             .cjk {{ font-family: cjk; }}
         """
 
+    def save_maintenance_pages(self) -> set[int]:
+        """0-based pages whose content stream the next save rewrites (``apply_pending_redactions``)."""
+        if not self.doc:
+            return set()
+        queued = {int(e["page_idx"]) for e in self.pending_edits} - set(self.fidelity_protected_pages)
+        return {page_idx for page_idx in queued if 0 <= page_idx < len(self.doc)}
+
     def apply_pending_redactions(self, pages: Iterable[int] | None = None) -> None:
         """
         批次清理已修改頁面的 content stream（Phase 6 效能優化）。

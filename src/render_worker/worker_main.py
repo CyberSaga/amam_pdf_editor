@@ -138,6 +138,9 @@ class Worker:
             else:
                 if self.raster_cache is None:
                     self.raster_cache = HotPageRaster(self.doc)
+                if 'view' in header and self._send_region(header):
+                    rendered = True
+                    return
                 raster = self.raster_cache.render(
                     header['page'], header['scale'], header['profile'],
                     thumbnail=header['kind'] == 'thumb',
@@ -160,6 +163,21 @@ class Worker:
                         >= header.get('trim_store_interval', 1)):
                     fitz.TOOLS.store_shrink(100)
                     self._thumbnail_count_since_trim = 0
+
+    def _send_region(self, header: dict) -> bool:
+        """Answer with the asked view alone; ``False`` when it is refused or fails, so the full page is sent instead."""
+        try:
+            found = self.raster_cache.region(header['page'], header['scale'], header['profile'], tuple(header['view']))
+        except Exception:
+            self.raster_cache.clear()
+            return False
+        if found is None:
+            return False
+        raster, box = found
+        self.send({"type": "image", "job": header["job"], "w": raster.width, "h": raster.height,
+                   "stride": raster.stride, "n": raster.n, "alpha": raster.alpha,
+                   "raster_path": self.raster_cache.last_path, "region": list(box)}, raster.samples)
+        return True
 
     def dispatch(self, frame: Frame) -> bool:
         kind = frame.header["type"]

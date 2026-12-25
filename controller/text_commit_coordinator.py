@@ -28,6 +28,7 @@ from model.text_commit.preview import (
     PlanPreviewResult,
     PreviewSessionInput,
 )
+from utils.qt_workers import retire_worker_with
 
 
 @dataclass(frozen=True)
@@ -122,9 +123,13 @@ class TextCommitPreviewCoordinator(QObject):
         self._session = session
         self._latest_generation = None
         self._purge_finished_retirees()
-        thread = QThread(self)
+        # No parent: the registry owns the thread until its OS thread has left, the retirement its worker, so
+        # both outlive a coordinator that goes away first (U3, 0xC0000409); its session is over then, too.
+        thread = QThread()
         worker = _PlanPreviewWorker(session)
         worker.moveToThread(thread)
+        retirement = retire_worker_with(thread, worker)
+        self.destroyed.connect(thread.quit)
         # Cross-thread delivery is automatic (queued) because the emitting
         # thread differs from the receiver's thread affinity.
         self._dispatch.connect(worker.render)
@@ -135,6 +140,7 @@ class TextCommitPreviewCoordinator(QObject):
         # idempotent) cancel the quit gate repeats.
         if not get_registry().start_owned(thread, thread.quit):
             # Shutdown began: no session, so ``request`` returns None and nothing is ever in flight.
+            retirement.release()
             self._dispatch.disconnect(worker.render)
             self._shutdown.disconnect(worker.shutdown)
             self._session = None
