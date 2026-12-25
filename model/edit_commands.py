@@ -1830,6 +1830,7 @@ class CommandManager:
     def _check_gate(self, lease: Any = None) -> None:
         if self.write_gate is not None:
             self.write_gate.check(lease)
+            self.write_gate.prepare_write()
 
     def _check_owner(self, cmd: EditCommand | None = None) -> None:
         """Refuse a step through the history of a session that is not active, or of a command another

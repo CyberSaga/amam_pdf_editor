@@ -38,7 +38,7 @@ import struct
 import fitz
 
 from model.text_commit.cid_fonts import PdfRef, parse_pdf_value
-from utils.pdf_object_source import xref_object_exact
+from utils.pdf_object_source import note_written_text, xref_object_exact
 from utils.pymupdf_refs import sync_open_pages
 
 logger = logging.getLogger(__name__)
@@ -227,6 +227,7 @@ def _write_record(doc: fitz.Document, xref: int, obj: str, raw: bytes | None) ->
     # ``xref_object`` text renames a name that holds a literal backslash-u
     # escape when written back, and compares equal across that rename
     # (W1B-DICT-RT).
+    note_written_text(doc, obj)
     if raw is not None:
         is_stream = bool(doc.xref_is_stream(xref))
         if is_stream and doc.xref_stream_raw(xref) == raw and xref_object_exact(doc, xref) == obj:

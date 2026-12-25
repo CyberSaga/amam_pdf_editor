@@ -831,7 +831,7 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
         "PDFModel._save_doc_packed",
         "packed.save(str(target), garbage=0, encryption=fitz.PDF_ENCRYPT_KEEP, use_objstms=1)",
     ): "packed is the reopened private copy of _save_doc's first write, closed here",
-    ("model/pdf_model.py", "PDFModel._repair_doc_xref_in_memory", "doc.tobytes(garbage=1)"): (
+    ("model/pdf_model.py", "PDFModel._repair_doc_xref_in_memory", "doc.tobytes(garbage=1, pretty=1)"): (
         "open-time repair of an unencrypted handle that is not yet a session's live handle; the repaired copy replaces it"
     ),
     # Forwarding and writers (a new /ID is part of the write):
@@ -855,7 +855,7 @@ EXEMPT_SERIALIZERS: dict[tuple[str, str, str], str] = {
     ): "a writer: the serialized bytes replace the live handle (in-memory GC / repair)",
     ("model/pdf_model.py", "PDFModel._capture_doc_snapshot", "self.serialize_document_bytes(self.doc)"): (
         "the SnapshotCommand before/after capture around a write (no reader calls it since 1b); "
-        "its /ID rewrite of the live handle is a residual, TODOS B7 drafts 1b review r1"
+        "no_new_id defaults to 1 there, so the live /ID stays (test_readonly_entries.py)"
     ),
     # model/vector_paths (B7 drafts 6b): numpy array bytes, not document serializations.
     ("model/vector_paths/edit.py", "selection_digest", "np.ascontiguousarray(mask, dtype=bool).tobytes()"): (

@@ -27,6 +27,7 @@ shared with Undo/Redo; a DISK refusal clears it.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import sys
@@ -126,6 +127,11 @@ def trailer_entries(doc: fitz.Document) -> dict[str, str]:
 _STORAGE_TYPE = re.compile(r"/Type\s*/(?:ObjStm|XRef)(?![A-Za-z0-9])")
 
 
+# The outcome check asks for an object of the published handle and then for the same object of the draft: the text is
+# mostly the same, and then its canonical form (much of the check's time) is made once for the pair.
+_canon_of_last = functools.lru_cache(maxsize=1)(cs._canon)
+
+
 def _read(doc: fitz.Document, xref: int) -> tuple[str, bytes] | None:
     """(canonical text, raw stream) of a slot; ``None`` for a slot that holds no object: free, unlisted, ``null``, or
     one that cannot be loaded (both D22 cases; T0/T1 already compare load errors on the draft).  Canonical =
@@ -139,7 +145,7 @@ def _read(doc: fitz.Document, xref: int) -> tuple[str, bytes] | None:
         if doc_bytes.is_out_of_memory(exc):  # exhaustion is no fact about the slot (6a Carbon slice review 1)
             raise
         return None
-    return None if text.strip() == "null" and not raw else (cs._canon(text), raw)
+    return None if text.strip() == "null" and not raw else (_canon_of_last(text), raw)
 
 
 def _is_storage(entry: tuple[str, bytes] | None) -> bool:
@@ -531,7 +537,8 @@ def _run(
     latch is the session's one flag, shared with Undo/Redo (``model.vector_paths.history``)."""
     from model.vector_paths.history import _RESTART, _Baseline
 
-    gate = _gate(model, plan, token)
+    _prepare_source(model, on_yield)
+    gate = _gate(model, plan, token)  # after the last yield of the preparation
     if gate is None:
         return None
     manager = model.command_manager
@@ -564,6 +571,23 @@ def _run(
             model.set_file_rung_latch(session_id, False)  # the disk failed: RAM first again (design 2.3)
         _refuse(model, exc.reason)
         return None
+
+
+def _prepare_source(model: PDFModel, on_yield: Callable[[int, int], None] | None) -> None:
+    """What a delete needs from a very large table before anything is copied, in steps so that the window repaints:
+    every object loaded (``write_gate.begin(holder_prepares=True)``: the lease did not do it), and the table searched
+    for an empty name.  Without the search the two undo images would be written spaced, 7 MiB larger each on the
+    334k-slot sample.  A smaller table was read at open, and the first write searches it."""
+    pace = cs.Pacer(_handlers_apart(on_yield))
+    model._settle_table_before_write(pace.step)
+    source = model.doc
+    if source and source.xref_length() > doc_bytes.MAX_NAME_SCAN_SLOTS:
+        try:
+            doc_bytes.holds_empty_name(source, however_large=True, between=pace.step)
+        except Exception as exc:
+            if not doc_bytes.is_out_of_memory(exc):
+                raise
+            logger.info("vector delete: no memory to search for an empty name; the undo images are written spaced")
 
 
 def _ram_rung(
@@ -720,6 +744,7 @@ def _attempt(
                 # its own copy, never the history file (design 2.5 step 3); the source is not encrypted (the gate and
                 # file_rung_allowed), so the copy needs no password
                 draft = _open_by_path(live)
+                doc_bytes.carry_name_search(source, draft)
                 pace.step()
                 exact = _match_source(source, draft, pace)
             else:

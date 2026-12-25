@@ -134,6 +134,7 @@ class WatermarkTool(ToolExtension):
         self._seed_page_identity(session_id, len(doc), watermarks)
         self._modified_sessions.discard(session_id)
         if watermarks:
+            self._model.write_gate.prepare_write()  # the one write of an open: the table must be settled first
             self._take_back_saved_copies(doc, watermarks)
 
     def adopt_session_watermarks(self, session_id: str, watermarks: list[dict], *, modified: bool) -> None:

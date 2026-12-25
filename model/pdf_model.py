@@ -650,6 +650,10 @@ class DocumentSession:
     # the next new object a number the file's container already owns (R8-SIG-B).
     # Applied to every handle the session installs (see the ``doc`` setter).
     reserved_xref_length: int = 0
+    # The open did not load every object of the live handle (``xref_compaction.MAX_READ_ALL_SLOTS``, an unbacked
+    # table), so MuPDF may still rebuild the table from the file and drop every edit.  The session's first write loads
+    # the rest (``PDFModel._settle_table_before_write``) and clears this.
+    unread_objects: bool = False
     # ``_file_fingerprint`` of the file this session owns (``disk_fingerprint_path``,
     # canonical) as it opened or last wrote it.  A save back to that path whose
     # current fingerprint differs was rewritten by another program and is refused
@@ -739,6 +743,7 @@ class PDFModel:
         self._legacy_password: str | None = None
         self._legacy_block_manager: TextBlockManager = TextBlockManager()
         self.write_gate = DocumentWriteGate()
+        self.write_gate.before_write = self._settle_table_before_write
         self._ocr_pending: list[tuple[Any, int, tuple, tuple | None]] = []
         self._ocr_draining = False
         self._legacy_command_manager: CommandManager = CommandManager()
@@ -1893,7 +1898,8 @@ class PDFModel:
         so opening still succeeds.
         """
         try:
-            repaired_bytes = doc.tobytes(garbage=1)
+            # pretty: keeps an empty PDF name without a search of the table (``doc_bytes._spaced_options``)
+            repaired_bytes = doc.tobytes(garbage=1, pretty=1)
             repaired = fitz.open("pdf", repaired_bytes)
         except Exception as exc:  # noqa: BLE001 - never let auto-repair break open
             logger.warning(
@@ -1932,6 +1938,45 @@ class PDFModel:
         if walk.repaired:
             logger.info("開檔讀取全部物件時發現延遲損毀的 XREF 表，MuPDF 已於開檔時修復（尚無任何編輯）")
         return walk
+
+    def _settle_table_before_write(self, between: Callable[[], None] | None = None) -> None:
+        """Load what the open left unread before the session's first write (``write_gate.prepare_write``).
+
+        MuPDF finds a damaged entry of a lazily loaded object only when something loads it, and then rebuilds the
+        whole table from the FILE: every in-memory edit is gone.  ``open_pdf`` reads everything for that reason, but
+        not on a very large table; there, rendering another page after an edit was enough to lose it.  The repair now
+        happens while no edit exists.  The handle MuPDF repaired stays (as for an encrypted file at open): it cannot
+        save incrementally, so every later save is a full rewrite with a clean table.
+
+        ``between`` (the vector delete's pump) runs during the walk; the caller holds the write gate, so no other write
+        starts meanwhile.  What it raises propagates and leaves the walk to the next write.
+        """
+        session = self._active_session()
+        if session is None or not session.unread_objects:
+            return
+        session.unread_objects = False  # first: the walk itself must not come back here, and it runs once
+        if between is not None:
+            try:
+                self._read_unread_objects(session, between)
+            except BaseException:
+                session.unread_objects = True
+                raise
+            return
+        try:
+            self._read_unread_objects(session)
+        except Exception as exc:  # noqa: BLE001 - an unreadable table must not make editing impossible
+            logger.warning("首次寫入前讀取全部物件失敗: %s", self._safe_exc_message(exc))
+
+    def _read_unread_objects(self, session: DocumentSession, between: Callable[[], None] | None = None) -> None:
+        doc = session.doc
+        started = time.perf_counter()
+        repaired = xref_compaction.read_objects_in_use(doc, between)
+        logger.info(
+            "首次寫入前讀取全部物件: %d 個 xref 項目，%.2f 秒，xref 表%s",
+            int(doc.xref_length()), time.perf_counter() - started, "損毀，已由 MuPDF 重建" if repaired else "完好",
+        )
+        if repaired and session.persisted_xref_length is not None:
+            session.persisted_xref_length = session.opened_xref_length = int(doc.xref_length())
 
     def _compact_doc_xref_in_memory(
         self,
@@ -2120,6 +2165,7 @@ class PDFModel:
                 # 修復便發生在開檔、由下方的修復 round-trip 接手。上限
                 # MAX_READ_ALL_SLOTS（約 1 秒）；同一趟的 free 計數供壓實判斷重用。
                 walk = self._read_every_object_at_open(doc, src_path)
+                unread_objects = walk is None or not walk.walked
                 doc = self._compact_doc_xref_in_memory(doc, src_path, walk)
 
                 if self._doc_needs_xref_repair(doc) and not self._doc_is_encrypted(doc):
@@ -2163,6 +2209,7 @@ class PDFModel:
                     int(doc.xref_length()) if self._backing_file(doc) is not None else None
                 ),
                 file_locks=[file_lock],
+                unread_objects=unread_objects and not self._doc_needs_xref_repair(doc) and self._backing_file(doc) is not None,
                 # B7 drafts 6b (design 2.4): an encrypted file (owner-password-only too: the trailer's string)
                 holds_encrypted_content=doc_bytes.source_is_encrypted(doc),
             )
@@ -4716,7 +4763,7 @@ class PDFModel:
             if not self.write_gate.holds(lease):
                 raise WriteGateBusy("the lease is not the live one")
             return commit_delete(self, plan, token, on_yield, lease, record=record)
-        with self.write_gate.begin("vector_delete", self.get_active_session_id()) as own:
+        with self.write_gate.begin("vector_delete", self.get_active_session_id(), holder_prepares=True) as own:
             return commit_delete(self, plan, token, on_yield, own, record=record)
 
     def record_vector_delete(
@@ -4732,7 +4779,7 @@ class PDFModel:
             if on_published is not None and command:
                 on_published(command[0])
 
-        with self.write_transaction("vector_delete", on_published=notify) as lease:
+        with self.write_transaction("vector_delete", on_published=notify, holder_prepares=True) as lease:
             result = self.commit_vector_plan(plan, token, on_yield=on_yield, lease=lease, record=True)
             if result is not None and result.command is not None:
                 command.append(result.command)
@@ -4890,14 +4937,17 @@ class PDFModel:
             self.tools.restore_page_state(session_id, page_state)
 
     @contextmanager
-    def write_transaction(self, kind: str, *, on_published: Callable[[], None] | None = None) -> Iterator[Any]:
+    def write_transaction(
+        self, kind: str, *, on_published: Callable[[], None] | None = None, holder_prepares: bool = False,
+    ) -> Iterator[Any]:
         """Hold the write gate across a whole transaction (commit, after-capture, history record, index rebind),
         then release it and write the OCR pages that arrived meanwhile (also after a failure whose recovery verified).  Document, history and index publish or
         come back together: a failure anywhere between the commit and the end of the block takes the history
         record and the document back, and the lease is released whatever happens.  on_ocr_applied (set by the
         controller) runs when any queued OCR page was written, so the worker snapshot cache can be dropped.
-        On success, ``on_published`` runs after publication while OCR is still gated."""
-        lease = self.write_gate.begin(kind, self.get_active_session_id())
+        On success, ``on_published`` runs after publication while OCR is still gated.  ``holder_prepares``: see
+        ``DocumentWriteGate.begin``."""
+        lease = self.write_gate.begin(kind, self.get_active_session_id(), holder_prepares=holder_prepares)
         lease.pinned = kind.startswith("vector")
         lease.identity = self._transaction_identity()
         settled = False  # the document is whole again: published, or taken back and verified
@@ -6049,7 +6099,7 @@ class PDFModel:
         doc: fitz.Document,
         *,
         garbage: int = 0,
-        no_new_id: int = 0,
+        no_new_id: int = 1,
         deflate: int = 0,
         encryption: int = fitz.PDF_ENCRYPT_KEEP,
         in_memory: bool = False,
@@ -6057,7 +6107,9 @@ class PDFModel:
         """``doc.tobytes(...)`` through MuPDF's native output (H10-2 Part B, ``model.doc_bytes``).
 
         Every whole-document snapshot in the model goes through here.  The default
-        ``encryption`` is KEEP (the ``_save_doc`` invariant).  The temp file goes to
+        ``encryption`` is KEEP (the ``_save_doc`` invariant), and ``no_new_id`` is 1: a
+        snapshot never gives the document it reads a new ``/ID``, also when it is called
+        as an injected ``serialize(doc)``; the save writes the new one.  The temp file goes to
         this model's private temp dir; a decrypted copy of an encrypted document,
         a caller-flagged plaintext copy (``in_memory``), every snapshot of a
         secure-latched session (its garbage=0 bytes still hold what the
@@ -6570,10 +6622,14 @@ class PDFModel:
         """
         pruned = self.private_temp_file("prune")
         try:
-            self._save_doc(doc, str(pruned), garbage=garbage)
-            # A live write at garbage >= 2 has already renumbered, even if packing fails.
-            self._note_live_doc_serialized(doc, garbage)
-            packed = self._reauthenticate_if_needed(fitz.open(str(pruned)))
+            def write() -> None:
+                self._save_doc(doc, str(pruned), garbage=garbage)
+                # A live write at garbage >= 2 has already renumbered, even if packing fails.
+                self._note_live_doc_serialized(doc, garbage)
+
+            packed = doc_bytes.pack_written_copy(
+                doc, write, pruned, lambda: self._reauthenticate_if_needed(fitz.open(str(pruned))),
+            )
             try:
                 packed.save(
                     str(target), garbage=0, encryption=fitz.PDF_ENCRYPT_KEEP, use_objstms=1
@@ -8225,6 +8281,10 @@ class PDFModel:
             # install over the typed spelling can (F10-FS-3).
             and resolve_as_requested(new_path).name == new_path_resolved.name
         )
+        if is_save_back_to_original:
+            # An append on a table MuPDF rebuilds on the way fails, and the full save after it then cannot replace the
+            # file.  A save to another path needs no walk: it writes, and so loads, every object itself.
+            self.write_gate.prepare_write()
         can_incr = getattr(self.doc, "can_save_incrementally", None)
         use_incremental = (
             self.use_incremental_save

@@ -68,6 +68,15 @@ class DocumentWriteGate:
         # ever grows, so a cache keyed on it (the render copy, PDFModel.cached_isolated_copy) can never see an old
         # value again, and a write that moves no revision still retires it (doc-mutation-gate proposal 4.1).
         self.write_epoch = 0
+        # Run before every write is let in (``PDFModel._settle_table_before_write``): what must be true of the handle
+        # before an edit exists on it.  It must be cheap when there is nothing to do.
+        self.before_write: Callable[[], None] | None = None
+
+    def prepare_write(self) -> None:
+        """A write is about to start: a gated entry, a lease, a ``CommandManager`` step, or the ink a session open
+        takes back.  Reads never come here."""
+        if self.before_write is not None:
+            self.before_write()
 
     def touch(self) -> None:
         """Record that the document content may have changed (see ``write_epoch``)."""
@@ -97,9 +106,13 @@ class DocumentWriteGate:
     def session_id(self) -> Any:
         return None if self._lease is None else self._lease.session_id
 
-    def begin(self, kind: str, session_id: Any = None) -> Lease:
+    def begin(self, kind: str, session_id: Any = None, *, holder_prepares: bool = False) -> Lease:
+        """``holder_prepares``: the holder does the work of ``prepare_write`` itself, in steps, before it writes (the
+        vector delete, which must let the window repaint: ``commit_delete``)."""
         if self._lease is not None:
             raise WriteGateBusy(f"document is busy: {self._lease.kind}")
+        if not holder_prepares:
+            self.prepare_write()
         self._lease = Lease(self, kind, session_id)
         self.touch()
         return self._lease
@@ -166,6 +179,13 @@ GATED_MODEL_METHODS: tuple[str, ...] = (
 SESSION_CHANGING = frozenset(
     {"activate_session", "open_pdf", "close", "close_session", "close_all_sessions", "import_session_transfer"}
 )
+
+# Gated entries that are no write of the active document by themselves, so they do not call ``prepare_write``: the session
+# changes, the open hook, which writes only when it takes ink back (``WatermarkTool.on_session_open`` calls it then), and
+# the saves with the page cleaning they start with (``apply_pending_redactions`` cleans the pages of earlier edits): every
+# edit they write out came through an entry that prepared, and without one there is nothing to lose (a save back onto the
+# open file prepares by itself, before it decides whether it may append).
+NO_WRITE_YET = SESSION_CHANGING | {"on_session_open", "save_as", "save_session_as", "apply_pending_redactions"}
 
 # edit_count bumpers that are not entries of their own (name -> why).
 NOT_A_WRITE_ENTRY: dict[str, str] = {
@@ -237,6 +257,8 @@ def _admit(gate: Any, name: str, lease: Lease | None, call: Callable[[], Any]) -
     gate.check(lease)
     if lease is not None and lease.pinned and name in SESSION_CHANGING:
         raise WriteGateBusy(f"a {lease.kind} transaction is pinned to its session")
+    if name not in NO_WRITE_YET:
+        gate.prepare_write()
     gate._admitted.append(lease)
     gate.admissions += 1
     gate.touch()

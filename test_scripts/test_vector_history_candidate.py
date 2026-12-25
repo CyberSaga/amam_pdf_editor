@@ -695,8 +695,8 @@ def test_a_raise_after_the_swap_is_logged_and_the_step_stays_published(tmp_path,
     gate = model.write_gate
     real_begin = gate.begin
 
-    def begin(kind, session_id=None):
-        lease = real_begin(kind, session_id)
+    def begin(kind, session_id=None, **options):
+        lease = real_begin(kind, session_id, **options)
         leases.append(lease)
         return lease
 

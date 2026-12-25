@@ -163,8 +163,8 @@ def test_a_new_id_is_still_generated_when_asked_for(tmp_path) -> None:
     doc.new_page().insert_text((72, 100), TEXT)
     try:
         for data in (
-            serialize_doc(doc, scratch_dir=tmp_path, encryption=fitz.PDF_ENCRYPT_KEEP),
-            serialize_in_memory(doc, encryption=fitz.PDF_ENCRYPT_KEEP),
+            serialize_doc(doc, scratch_dir=tmp_path, no_new_id=0, encryption=fitz.PDF_ENCRYPT_KEEP),
+            serialize_in_memory(doc, no_new_id=0, encryption=fitz.PDF_ENCRYPT_KEEP),
         ):
             reopened = fitz.open("pdf", data)
             try:

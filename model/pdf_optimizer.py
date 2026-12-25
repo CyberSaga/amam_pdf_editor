@@ -359,7 +359,7 @@ def resolve_optimize_execution_profile(
     )
 
 
-def _document_bytes(model: PDFModel, doc: fitz.Document, *, no_new_id: int = 0) -> bytes:
+def _document_bytes(model: PDFModel, doc: fitz.Document, *, no_new_id: int = 1) -> bytes:
     """``doc.tobytes(garbage=0, no_new_id=...)`` (decrypting, as before) via the native sink.
 
     Always in memory: the optimizer's working documents are routinely decrypted

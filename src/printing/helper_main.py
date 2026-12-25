@@ -61,7 +61,9 @@ def _build_snapshot_bytes(
         if watermarks:
             WatermarkTool.apply_watermarks_to_document(doc, watermarks)
         stream = io.BytesIO()
-        doc.save(stream, garbage=0)
+        # pretty: this process does not load ``model.doc_bytes``, and MuPDF's tight writer loses what an empty PDF
+        # name refers to (see ``install_spaced_empty_names`` there).  The bytes only live for this print job.
+        doc.save(stream, garbage=0, pretty=1)
         return stream.getvalue()
     finally:
         doc.close()

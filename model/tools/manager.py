@@ -10,7 +10,7 @@ import fitz
 
 from model.text_commit.inspect import StreamStorage, restore_stream_storage
 from model.write_gate import install_tools as _install_write_gate_on_tools
-from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
+from utils.pdf_object_source import note_written_text, xref_object_exact, xref_set_key_exact
 
 from .annotation_tool import AnnotationTool
 from .base import ToolExtension
@@ -160,6 +160,7 @@ class _ProtectedPageGuard:
         # The original content could not be re-decoded: put the exact storage
         # back without the decoded self-check (never a lossy decoded rewrite).
         doc.update_stream(record.xref, record.raw, compress=False)
+        note_written_text(doc, record.obj)
         doc.update_object(record.xref, record.obj)
 
     def roll_back(self, doc: fitz.Document, pages: list[int]) -> bool:

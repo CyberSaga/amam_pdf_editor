@@ -49,7 +49,7 @@ from model.text_commit.replay import (
     ShowOp,
     replay_page_streams,
 )
-from utils.pdf_object_source import xref_object_exact
+from utils.pdf_object_source import note_written_text, xref_object_exact
 from utils.pymupdf_refs import forget_walked_annot
 
 logger = logging.getLogger(__name__)
@@ -1087,6 +1087,7 @@ def restore_annotation_parent_refs(
     """
     for xref, object_str in backup:
         if xref_object_exact(doc, xref) != object_str:
+            note_written_text(doc, object_str)
             doc.update_object(xref, object_str)
 
 
@@ -1174,6 +1175,7 @@ def restore_stream_storage(doc: fitz.Document, storage: StreamStorage) -> bool:
         ):
             return True
         doc.update_stream(xref, storage.raw, compress=False)
+        note_written_text(doc, storage.obj)
         doc.update_object(xref, storage.obj)
         exact_ok = (
             doc.xref_stream_raw(xref) == storage.raw
