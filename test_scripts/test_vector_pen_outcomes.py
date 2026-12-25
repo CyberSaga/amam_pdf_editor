@@ -239,7 +239,7 @@ def test_pick_masks_match_child_transport_and_delete_derived_index(stroke, fast)
             assert np.array_equal(_mask(derived, point, tol, derived_streams), direct_mask[:-1]), (probe, tol)
 
 
-@pytest.mark.parametrize("schema", [None, 1, 2, 3, 5, 4.0])
+@pytest.mark.parametrize("schema", [None, 1, 2, 3, 4, 6, 5.0])
 def test_loader_rejects_missing_or_unsupported_vector_index_schema(schema):
     index = scan_page([b"40 50 m 80 50 l S"], IDENTITY)
     data = np.load(io.BytesIO(_serialized(index)), allow_pickle=False).tobytes()

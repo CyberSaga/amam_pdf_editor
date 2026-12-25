@@ -26,7 +26,7 @@ from utils.vector_selection_dto import VectorGeometry, VectorSelectionPresentati
 # row 0 plain, row 1 the clip setter (not editable), row 2 CLIPPED, row 3 PAGE_ANCHORED (gs)
 BODY = (
     b"0 0 0 RG 1 w 20 370 m 120 370 l S "
-    b"q 0 0 300 400 re W n 1 w 20 350 m 120 350 l S Q "
+    b"q 0 0 100 400 re W n 1 w 20 350 m 120 350 l S Q "
     b"/GS0 gs 1 w 20 330 m 120 330 l S"
 )
 
@@ -133,7 +133,7 @@ def test_the_info_dataclass_keeps_movable_count_last_and_defaulted_for_old_calle
 
 DOT_BODY = (
     b"1 J 8 w 20 20 m 20 20 l 50 50 m h S "  # row 0: a movable dot row (mixed: a zero-length segment and a dot)
-    b"q 0 0 300 400 re W n 1 J 8 w 100 100 m 100 100 l 120 120 m h S Q"  # row 2: the same, but clipped
+    b"q 0 0 110 400 re W n 1 J 8 w 100 100 m 100 100 l 120 120 m h S Q"  # row 2: the same, but cut by a clip
 )
 
 

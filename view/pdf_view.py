@@ -647,6 +647,7 @@ class PDFView(QMainWindow):
     # and the token DRAWN in the current scene when the click was made (0 = none; B7 drafts 5, D32)
     sig_vector_select = Signal(int, float, float, float, str, int)
     sig_vector_delete = Signal(int)  # the token of the selection that was displayed when the intent was made
+    sig_vector_move = Signal(int, float, float)  # the dragged selection's token, the delta in page points (visual)
     sig_vector_clear = Signal(int)  # the displayed token the Clear was made on; 0 = unconditional (mode switch)
     sig_jump_to_result = Signal(int, object)
     sig_search = Signal(str)
@@ -3199,6 +3200,9 @@ class PDFView(QMainWindow):
         self.graphics_view.viewport().setFocus(Qt.ShortcutFocusReason)
 
     def _handle_escape(self) -> bool:
+        vector_selection = getattr(self, "_vector_sel_mgr", None)
+        if vector_selection is not None and vector_selection.cancel_drag():
+            return True
         if self._fullscreen_active:
             self.sig_toggle_fullscreen.emit()
             return True
@@ -4817,6 +4821,8 @@ class PDFView(QMainWindow):
             event.accept()
             return
         scene_pos = self._event_scene_pos(event)
+        if self.current_mode == "vector" and self._ensure_vector_selection_manager().handle_move(event, scene_pos):
+            return
         if (
             getattr(self, "_note_marker_drag_state", None) is not None
             and event.buttons() & Qt.LeftButton
@@ -5829,9 +5835,12 @@ class PDFView(QMainWindow):
             self._vector_sel_mgr = mgr
         return mgr
 
-    def show_vector_selection(self, page_num: int, token: int, bbox, count: int, supports_delete: bool) -> None:
-        """The controller's answer to a vector click: what is selected now (visual page coordinates)."""
-        self._ensure_vector_selection_manager().set_selection(page_num, token, bbox, count, supports_delete)
+    def show_vector_selection(
+        self, page_num: int, token: int, bbox, count: int, supports_delete: bool, movable=None,
+    ) -> None:
+        """The controller's answer to a vector click: what is selected now (visual page coordinates).  ``movable``
+        (a ``VectorGeometry``) is the part a drag moves; ``None`` = the selection cannot be dragged."""
+        self._ensure_vector_selection_manager().set_selection(page_num, token, bbox, count, supports_delete, movable)
 
     def clear_vector_selection(self) -> None:
         self._ensure_vector_selection_manager().clear()

@@ -196,7 +196,7 @@ def _fresh_capture(doc: fitz.Document, page: int = 0, *, serialized: bool = Fals
 
 
 def _same_index(a, b) -> None:
-    for name in ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id", "paints", "paint_id"):
+    for name in ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id", "paints", "paint_id", "clips"):
         assert getattr(a, name).tobytes() == getattr(b, name).tobytes(), name
     assert a.stream_digests == b.stream_digests
     assert dict(a.extgstate) == dict(b.extgstate)

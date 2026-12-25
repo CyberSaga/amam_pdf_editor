@@ -221,6 +221,9 @@ def comparable_drawings(data: bytes, page: int = 0) -> list[dict]:
     for t in lex_content_stream(content):
         if t.kind is TokenKind.NAME:
             last_name = content[t.start : t.end].decode("latin-1")
+        if t.kind is TokenKind.MALFORMED and content.startswith(b"BI", t.start):  # an image with no provable end
+            cut = t.start
+            break
         if t.kind is TokenKind.OPERATOR:
             word = content[t.start : t.end]
             if word == b"BI":

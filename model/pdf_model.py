@@ -30,6 +30,7 @@ import fitz
 from model import doc_bytes, pdf_object_ops, pdf_optimizer, pdf_text_edit, save_compaction, signed_append_save
 from model import content_scan, fitz_setup, outline_ops, page_refs, pdf_content_ops, table_objects, xref_compaction
 from model.content_scan import StreamScan
+from model.inline_image_resources import device_space_redefined
 from model.navigation_graft import NavigationGraft
 from model.edit_commands import (
     CommandManager,
@@ -4679,6 +4680,8 @@ class PDFModel:
                 "TOO_LARGE",
                 f"decoded content streams pass {vector_limits.MAX_DECODED_BYTES} bytes or cannot be sized",
             )
+        if device_space_redefined(self.doc, page, streams):
+            raise vector_limits.VectorPageRefused("SCAN_ERROR", "the page redefines a device colour space an inline image may use")
         return tuple(streams), frame
 
     # ----- vector path selection (card B5) and delete commit (card B6) --------------------------------
@@ -4697,6 +4700,42 @@ class PDFModel:
         mask = state.mask.copy()  # never the live array: a planner cannot change what the user selected
         mask.flags.writeable = False
         return state.index, mask, streams
+
+    def plan_vector_move(self, token: int, dx: float, dy: float) -> Any | None:
+        """The plan that moves the movable part of the selection ``token`` by (dx, dy) in visual page coordinates;
+        ``None`` when the token is stale or the move writes nothing.  ``ValueError`` when nothing in it can move, or it
+        would all leave the page (it could not be picked again there)."""
+        import numpy as np
+
+        from model.vector_paths import index as vector_queries
+        from model.vector_paths.move import plan_move
+
+        inputs = self.vector_plan_inputs(token)
+        page_num = self.vector_selection_page(token)
+        if inputs is None or page_num is None:
+            return None
+        index, mask, streams = inputs
+        assert self.doc is not None  # vector_plan_inputs checked it
+        page = self.doc[page_num - 1]
+        a, b, c, d, _e, _f = self._vector_visual_affine(page)
+        x, y = np.linalg.solve(np.array([[a, c], [b, d]], dtype=np.float64), np.array([float(dx), float(dy)]))
+        movable = mask & vector_queries.movable_rows(index)
+        _count, _skipped, bbox = vector_queries.summary(index, movable)
+        if bbox is not None:
+            box = unrotated_to_visual_rect(page, fitz.Rect(*bbox))
+            shown = page.rect
+            if box.x1 + dx < shown.x0 or box.x0 + dx > shown.x1 or box.y1 + dy < shown.y0 or box.y0 + dy > shown.y1:
+                raise ValueError("the move leaves the page")
+        return plan_move(index, mask, streams, (float(x), float(y)))
+
+    def reselect_moved_vectors(self, page_num: int, mask: Any, index: Any) -> bool:
+        """Select the rows of ``mask`` again after a published move: a move keeps the row order, so they are the same
+        paths.  False when ``index`` (the plan's derived index) is not the installed one; the user then clicks again."""
+        installed = self.vector_index(page_num)
+        if installed is None or installed is not index or len(mask) != len(installed.paths):
+            return False
+        self._set_vector_selection(page_num, mask, index)
+        return True
 
     def commit_vector_plan(
         self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None,
@@ -4723,8 +4762,8 @@ class PDFModel:
         self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None,
         on_published: Callable[[Any], None] | None = None,
     ) -> Any:
-        """The controller's vector delete: document, history record and index publish in one swap (B7 drafts 3).
-        Returns the recorded ``SnapshotCommand``, or ``None`` after a refusal (nothing published).
+        """The controller's vector edit, a delete or a move plan (the plan's ``kind`` names the history record):
+        document, history record and index publish in one swap (B7 drafts 3).  Returns the recorded ``SnapshotCommand``, or ``None`` after a refusal (nothing published).
         ``on_published(command)`` runs after publication while queued OCR still waits (``write_transaction``)."""
         command: list[Any] = []
 
@@ -5595,7 +5634,6 @@ class PDFModel:
         import numpy as np
 
         from model.vector_paths import index as vector_queries
-        from model.vector_paths.scan import PathFlag
 
         index = self.vector_index(query.page_num)
         if index is None or not self.doc or not 1 <= query.page_num <= len(self.doc):
@@ -5637,10 +5675,7 @@ class PDFModel:
         if bbox is not None:
             vr = unrotated_to_visual_rect(page, fitz.Rect(*bbox))
             visual_bbox = (vr.x0, vr.y0, vr.x1, vr.y1)
-        chosen = np.flatnonzero(mask)
-        flags = index.paths["flags"][chosen].astype(np.int64) if chosen.size else np.zeros(0, dtype=np.int64)
-        blocked = int(PathFlag.CLIPPED) | int(PathFlag.PAGE_ANCHORED)
-        movable_count = int(np.count_nonzero((flags & blocked) == 0))  # owner 11-26: the movable subset, not all-or-nothing
+        movable_count = int(np.count_nonzero(mask & vector_queries.movable_rows(index)))  # owner 11-26: the movable subset, not all-or-nothing
         # the stream digests and the ExtGState table the index was scanned with (B7 drafts 6c, C-4 (4)); the name stays
         digest = hashlib.sha256(b"".join(index.stream_digests) + bytes(index.extgstate_digest)).digest()
         return VectorSelectionInfo(
@@ -5687,8 +5722,8 @@ class PDFModel:
         selected = mask & ((flags & int(PathFlag.EDITABLE)) != 0)
         count, _skipped, bbox = vector_queries.summary(index, mask)
         skipped = int(state.skipped)
-        blocked = (flags & (int(PathFlag.CLIPPED) | int(PathFlag.PAGE_ANCHORED))) != 0
-        movable, fixed = selected & ~blocked, selected & blocked
+        can_move = vector_queries.movable_rows(index)
+        movable, fixed = selected & can_move, selected & ~can_move
         assert self.doc is not None  # _live_vector_selection checked it
         page = self.doc[state.page_num - 1]
         a, b, c, d, e, f = self._vector_visual_affine(page)

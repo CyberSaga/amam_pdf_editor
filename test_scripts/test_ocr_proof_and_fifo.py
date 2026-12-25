@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import fitz
 import pytest
@@ -150,6 +150,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
         _refresh_after_command=refreshed,
         _update_undo_redo_tooltips=lambda: None,
     )
+    controller._record_vector_plan = MethodType(PDFController._record_vector_plan, controller)  # the real recorder
 
     PDFController._on_vector_delete(controller, selected.token)
     assert trace == ["vector refresh", "prove"]

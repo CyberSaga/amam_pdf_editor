@@ -373,6 +373,11 @@ def test_scan_runs_against_the_comparable_list_not_the_whole_page() -> None:
     whole = fitz.open(stream=data, filetype="pdf")[0].get_cdrawings()
     comparable = vos.comparable_drawings(data)
     assert len(whole) == 2 and len(comparable) == 1  # MuPDF draws past the BI, the comparable list does not
+    unproved = b"0 0 m 9 9 l S\nBI /W 1 /H 1 /CS /G /BPC 8 /L 9 ID \x80 EI\n0 9 m 9 9 l S"  # /L contradicts the data
+    with fitz.open() as doc:
+        doc.new_page().insert_text((9, 9), "x")
+        doc.update_stream(doc[0].get_contents()[0], unproved)
+        assert len(doc[0].get_cdrawings()) == 2 and len(vos.comparable_drawings(doc.tobytes())) == 1
     fpage, fdata = voe.form_page_data()
     assert len(fitz.open(stream=fdata, filetype="pdf")[0].get_cdrawings()) == 3  # the form's line too
     assert len(vos.comparable_drawings(fdata)) == 2

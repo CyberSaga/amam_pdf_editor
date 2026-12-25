@@ -24,7 +24,7 @@ from model.vector_paths.scan import VectorIndex, VectorPageRefused, VectorScanCa
 
 IDENT6 = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 PAGE = (1.0, 0.0, 0.0, -1.0, 0.0, 792.0)
-_TABLES = ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id", "paints", "paint_id")
+_TABLES = ("paths", "cubics", "segments", "blocks", "streams", "dots", "pens", "pen_id", "paints", "paint_id", "clips")
 
 
 def _same(a: VectorIndex, b: VectorIndex) -> None:

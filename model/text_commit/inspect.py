@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import fitz
 
+from model.inline_image_resources import device_space_redefined
 from model.text_commit.cid_fonts import (
     CidCapabilityFailure,
     PdfParseError,
@@ -1808,6 +1809,11 @@ def bind_source_text(
         return BindingFailure(
             RejectReason.MALFORMED_STREAM,
             "content stream contains constructs the replay cannot account for",
+        )
+    if device_space_redefined(doc, page, (data for _, data in streams)):
+        return BindingFailure(
+            RejectReason.MALFORMED_STREAM,
+            "the page redefines a device colour space, so the end of its inline image is not proven",
         )
 
     target_bytes: bytes | None

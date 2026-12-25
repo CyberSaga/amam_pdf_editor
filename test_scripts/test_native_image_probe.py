@@ -2044,8 +2044,10 @@ def test_an_uncached_short_stream_counts_against_the_set_budget(tmp_path, monkey
 
 
 def _spy_content_decodes(monkeypatch, xref: int) -> list[int]:
-    """Count the decodes of stream ``xref`` (the heavy click's cost: decode, then hash)."""
+    """Count the decodes of stream ``xref`` (the heavy click's cost: decode, then hash), whether MuPDF or the bounded
+    inflate of ``_bounded_stream`` delivers the bytes."""
     real = fitz.Document.xref_stream
+    bounded = pdf_content_ops._bounded_stream
     calls: list[int] = []
 
     def counting(self, number):
@@ -2053,7 +2055,15 @@ def _spy_content_decodes(monkeypatch, xref: int) -> list[int]:
             calls.append(int(number))
         return real(self, number)
 
+    def counting_bounded(doc, number, room):
+        before = len(calls)
+        data = bounded(doc, number, room)
+        if data is not None and int(number) == xref and len(calls) == before:
+            calls.append(int(number))
+        return data
+
     monkeypatch.setattr(fitz.Document, "xref_stream", counting)
+    monkeypatch.setattr(pdf_content_ops, "_bounded_stream", counting_bounded)
     return calls
 
 

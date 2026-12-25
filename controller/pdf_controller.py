@@ -545,6 +545,8 @@ class PDFController:
             self.view.sig_vector_select.connect(self._live_only(self._on_vector_select))
             self.view.sig_vector_delete.connect(self._live_only(self._on_vector_delete))
             self.view.sig_vector_clear.connect(self._live_only(self._on_vector_clear))
+        if hasattr(self.view, "sig_vector_move"):
+            self.view.sig_vector_move.connect(self._live_only(self._on_vector_move))
         self.view.sig_jump_to_result.connect(self._live_only(self.jump_to_result))
         self.view.sig_search.connect(self._live_only(self.search_text))
         if hasattr(self.view, "sig_start_ocr"):
@@ -5413,7 +5415,18 @@ class PDFController:
             clear()  # single page showing another page: nothing to draw it on (the drawn-token gate holds)
             return
         show(presentation.page_num, presentation.token, presentation.visual_bbox, presentation.count,
-             presentation.supports_delete)
+             presentation.supports_delete, self._vector_drag_outline(presentation))
+
+    def _vector_drag_outline(self, presentation=None):
+        """What a drag of the live selection carries: its movable geometry (visual page coordinates), else ``None``
+        (nothing in it can move, or moving is switched off)."""
+        from utils.feature_flags import vector_move_enabled
+
+        if not vector_move_enabled():
+            return None
+        if presentation is None:
+            presentation = self.model.vector_selection_presentation()
+        return presentation.movable_geometry if presentation is not None and presentation.supports_move else None
 
     def _vector_page_on_screen(self, page_num: int) -> bool:
         """``page_num`` (1-based) can carry a drawn selection now: any page in continuous mode, only the shown page
@@ -5464,7 +5477,10 @@ class PDFController:
             self.view.clear_vector_selection()
             self._vector_toast("此處沒有可編輯的向量路徑")
             return
-        self.view.show_vector_selection(info.page_num, info.token, info.bbox, info.count, info.supports_delete)
+        self.view.show_vector_selection(
+            info.page_num, info.token, info.bbox, info.count, info.supports_delete,
+            self._vector_drag_outline() if info.supports_move else None,
+        )
 
     def _latest_vector_request(self, page_num: int):
         """The pending scan request when it is the latest intent's and asks for ``page_num``; else None."""
@@ -5522,7 +5538,6 @@ class PDFController:
     def _on_vector_delete(self, token: int) -> None:
         """Delete the selection that was displayed when the intent was made (Del, or the menu entry opened then)."""
         from model.vector_paths.edit import plan_delete
-        from model.write_gate import WriteGateBusy
         from utils.feature_flags import vector_edit_enabled
 
         if not vector_edit_enabled():
@@ -5546,6 +5561,49 @@ class PDFController:
             logger.exception("planning a vector delete failed")
             self._vector_toast("無法刪除這個選取")
             return
+        self._record_vector_plan(plan, token, page_num, "vector_delete", "無法刪除這個選取")
+
+    def _on_vector_move(self, token: int, dx: float, dy: float) -> None:
+        """Move the displayed selection's movable part by a visual delta (page points), when a drag was released."""
+        from model.vector_paths.limits import VectorPageRefused
+        from utils.feature_flags import vector_move_enabled
+
+        if not vector_move_enabled():
+            return
+        if self._transaction_holds_document():
+            self._refuse_busy("vector_move")
+            return
+        model = self.model
+        token = int(token)
+        page_num = model.vector_selection_page(token)
+        mask = model.vector_selection_mask() if page_num is not None else None
+        try:
+            plan = model.plan_vector_move(token, float(dx), float(dy)) if page_num is not None else None
+        except (ValueError, VectorPageRefused) as exc:
+            logger.info("vector move refused: %s", exc)
+            self._vector_toast("無法移動到這裡，選取的線條沒有變更")
+            return
+        except Exception:
+            logger.exception("planning a vector move failed")
+            self._vector_toast("無法移動這個選取")
+            return
+        if plan is None or page_num is None:
+            if model.vector_selection_page(token) is None or model.vector_plan_inputs(token) is None:
+                from controller.object_op_refusals import REASON_SENTENCES
+                from model.object_op_refusal import ObjectOpRefusal
+
+                self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
+            return  # else a move too small to write anything
+        if self._record_vector_plan(plan, token, page_num, "vector_move", "無法移動這個選取"):
+            if model.reselect_moved_vectors(page_num, mask, plan.derived):
+                self._redraw_vector_selection()
+
+    def _record_vector_plan(self, plan, token: int, page_num: int, name: str, failed: str) -> bool:
+        """Commit and record a vector plan and show the result; True when it was published."""
+        from model.write_gate import WriteGateBusy
+
+        model = self.model
+
         def notify_published(command) -> None:
             self.view.clear_vector_selection()
             self._invalidate_active_render_state()
@@ -5556,8 +5614,8 @@ class PDFController:
             # B7 drafts 3: the model edits a private draft and publishes document, history and index in one swap
             cmd = model.record_vector_delete(plan, token, on_yield=self._vector_pump, on_published=notify_published)
         except WriteGateBusy:
-            self._refuse_busy("vector_delete")
-            return
+            self._refuse_busy(name)
+            return False
         if cmd is not None:
             model.prepare_vector_ink(page_num)  # after publication: the next click pays no list build (D8)
         if cmd is None:
@@ -5572,8 +5630,11 @@ class PDFController:
             refusal = getattr(model, "last_object_op_refusal", None)
             sentence = REASON_SENTENCES.get(refusal.reason) if refusal is not None else None
             if sentence is None:
-                logger.warning("vector delete refused without a known reason: %r", refusal)
-            self._vector_toast(sentence or "無法刪除這個選取")
+                logger.warning("%s refused without a known reason: %r", name, refusal)
+            elif name == "vector_move":
+                sentence = sentence.replace("沒有刪除", "沒有移動")
+            self._vector_toast(sentence or failed)
+        return cmd is not None
 
     def undo(self):
         """

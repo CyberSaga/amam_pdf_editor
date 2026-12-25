@@ -31,6 +31,7 @@ from typing import Any
 
 import numpy as np
 
+from model.text_commit.transforms import page_visual_frame_or_none
 from model.vector_paths.scan import PAINT_NAMES, VectorIndex
 from utils.pdf_object_source import xref_set_key_exact
 
@@ -111,7 +112,9 @@ class PageInk:
         with _lock:
             self._list = page.get_displaylist(annots=False)
         self._rect = fitz.Rect(page.rect)
-        self._rotation = fitz.Matrix(page.rotation_matrix)
+        # not ``page.rotation_matrix``: on a rotated page it leaves /UserUnit out and takes the unclipped CropBox
+        frame = page_visual_frame_or_none(page)
+        self._rotation = fitz.Matrix(page.rotation_matrix if frame is None else frame.quarter_turn)
         self._probe: tuple[Any, Any, int] | None = None
         mb = page.mediabox
         cb = page.cropbox  # PyMuPDF flips it against the MediaBox; the PDF value is restored here

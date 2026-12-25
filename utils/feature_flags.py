@@ -1,4 +1,4 @@
-"""Switches a user can set in the environment to turn a feature off."""
+"""Switches a user can set in the environment to turn a feature off or on."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import os
 from collections.abc import Mapping
 
 VECTOR_EDIT_ENV = "PDF_EDITOR_VECTOR_EDIT"
+VECTOR_MOVE_ENV = "PDF_EDITOR_VECTOR_MOVE"
 _OFF = frozenset({"0", "off", "false", "no"})
+_ON = frozenset({"1", "on", "true", "yes"})
 
 
 def vector_edit_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -14,3 +16,10 @@ def vector_edit_enabled(environ: Mapping[str, str] | None = None) -> bool:
     plans/vector-delete-ui-acceptance.md); ``PDF_EDITOR_VECTOR_EDIT=0`` (or off / false / no) turns it off."""
     value = (os.environ if environ is None else environ).get(VECTOR_EDIT_ENV, "")
     return value.strip().lower() not in _OFF
+
+
+def vector_move_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Dragging a vector selection to another place (lane A5).  Off by default: the owner has approved the delete, not the
+    move.  ``PDF_EDITOR_VECTOR_MOVE=1`` (or on / true / yes) turns it on while vector editing itself is on."""
+    value = (os.environ if environ is None else environ).get(VECTOR_MOVE_ENV, "")
+    return value.strip().lower() in _ON and vector_edit_enabled(environ)

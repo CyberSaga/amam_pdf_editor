@@ -74,6 +74,7 @@ from dataclasses import dataclass, field
 import fitz
 
 from model.edit_requests import SourceShowRef
+from model.inline_image_resources import device_space_redefined
 from model.text_commit.evidence import ReplayEvidenceKey, compute_evidence_key
 from model.text_commit.fonts import DocumentFontRegistry, FontCapability
 from model.text_commit.inspect import read_page_streams
@@ -330,6 +331,8 @@ def group_page_runs(
         return {}
     replay = replay_page_streams(list(streams))
     if replay.refusal_reason is not None or replay.malformed:
+        return {}
+    if device_space_redefined(doc, page, (data for _, data in streams)):
         return {}
     frame = page_visual_frame_or_none(page)
     if frame is None:

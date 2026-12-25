@@ -79,7 +79,7 @@ def warm(index: VectorIndex) -> None:
 
 def resident_bytes(index: VectorIndex) -> int:
     """Bytes held by pen and paint metadata and query caches beyond the base index tables (the page ink included)."""
-    total = int(index.pens.nbytes) + int(index.pen_id.nbytes) + int(index.paints.nbytes) + int(index.paint_id.nbytes)
+    total = sum(int(t.nbytes) for t in (index.pens, index.pen_id, index.paints, index.paint_id, index.clips))
     for value in _cached(index).values():
         total += _bytes_of(value)
     return total
@@ -152,6 +152,112 @@ def _editable(index: VectorIndex) -> np.ndarray:
     if "editable" not in cache:
         cache["editable"] = (index.paths["flags"].astype(np.int64) & _EDITABLE) != 0
     return cache["editable"]
+
+
+_HAIRLINE = 1.0  # pt: the thinnest line or fill a viewer draws covers one device pixel, whatever its size
+_CLIP_MARGIN = 1e-3  # pt: outward rounding of the ink bound (MuPDF works in float32), plus a relative part
+
+
+def _clip_rects(index: VectorIndex) -> np.ndarray:
+    """(len(index.clips), 4) float64: the clip in force at each clipped row as one page-space rectangle, or the empty
+    rectangle (+inf, +inf, -inf, -inf) where it is not proved to be one (plans/a5-clipped-design.md)."""
+    clips, paths, seg = index.clips, index.paths, index.segments
+    unknown = np.array([np.inf, np.inf, -np.inf, -np.inf])
+    out = np.tile(unknown, (len(clips), 1))
+    setters = np.unique(clips["by"][clips["by"] >= 0].astype(np.int64))
+    if not len(setters):
+        return out
+    rect = np.tile(unknown, (len(setters), 1))
+    flags = paths["flags"][setters].astype(np.int64)
+    count = paths["seg_count"][setters]
+    bad = int(PathFlag.IMPURE | PathFlag.SPANS_STREAMS | PathFlag.IN_OC | PathFlag.CTM_SINGULAR)
+    shape = np.flatnonzero(((flags & bad) == 0) & ((count == 3) | (count == 4)))  # an open one is closed by the clip
+    if len(shape):
+        first = paths["seg_start"][setters[shape]].astype(np.int64)
+        last = first + count[shape] - 1
+        rows = first[:, None] + np.arange(3)
+        corner = np.empty((len(shape), 4, 2))
+        corner[:, :3, 0], corner[:, :3, 1] = seg["x0"][rows], seg["y0"][rows]
+        corner[:, 3, 0], corner[:, 3, 1] = seg["x1"][first + 2], seg["y1"][first + 2]
+        chained = (seg["x1"][rows[:, :2]] == seg["x0"][rows[:, 1:]]) & (seg["y1"][rows[:, :2]] == seg["y0"][rows[:, 1:]])
+        one = (seg["subpath"][first] == seg["subpath"][last]) & ~seg["from_cubic"][rows].any(axis=1) & ~seg["from_cubic"][last]
+        closed = (count[shape] == 3) | (
+            (seg["x0"][last] == corner[:, 3, 0]) & (seg["y0"][last] == corner[:, 3, 1])
+            & (seg["x1"][last] == corner[:, 0, 0]) & (seg["y1"][last] == corner[:, 0, 1])
+        )
+        same = corner == np.roll(corner, -1, axis=1)  # (k, side, axis): which coordinate each side keeps
+        turns = (same[:, :, 0] != same[:, :, 1]).all(axis=1) & (same[:, 0, 0] == same[:, 2, 0]) & (same[:, 0, 0] != same[:, 1, 0])
+        low, high = corner.min(axis=1), corner.max(axis=1)
+        ok = chained.all(axis=1) & one & closed & turns & (same[:, 1, 0] == same[:, 3, 0])
+        # opposite sides on opposite edges: a path walked back over itself repeats a corner
+        ok &= (corner[:, 0] != corner[:, 2]).all(axis=1) & (corner[:, 1] != corner[:, 3]).all(axis=1)
+        rect[shape[ok]] = np.concatenate([low[ok], high[ok]], axis=1)
+    # the setter's own row names the clip it was intersected with; pointer doubling folds the chains
+    at = np.searchsorted(clips["path"], setters)
+    nested = (at < len(clips)) & (clips["path"][np.minimum(at, len(clips) - 1)] == setters)
+    outer = np.where(nested, clips["by"][np.minimum(at, len(clips) - 1)], -1).astype(np.int64)
+    rect[outer < -1] = unknown
+    parent = np.where(outer >= 0, np.searchsorted(setters, outer), -1)
+    while (parent >= 0).any():
+        k = np.flatnonzero(parent >= 0)
+        above = rect[parent[k]]
+        low, high = np.maximum(rect[k, :2], above[:, :2]), np.minimum(rect[k, 2:], above[:, 2:])
+        parent_next = parent[parent[k]]
+        rect[k, :2], rect[k, 2:] = low, high
+        parent[k] = parent_next
+    named = clips["by"] >= 0
+    out[named] = rect[np.searchsorted(setters, clips["by"][named])]
+    return out
+
+
+def inside_clip(index: VectorIndex, delta: tuple[float, float] = (0.0, 0.0)) -> np.ndarray:
+    """Bool per path: no clip applies, or the whole ink shifted by ``delta`` (page space) is proved to lie strictly
+    inside the clip in force, so the clip removes nothing there.  The ink bound is the path's box grown by the reach of
+    its pen, by a hairline for a stroke or a thin fill, and by the rounding margin."""
+    cache = _cached(index)
+    if "clip_room" not in cache:
+        clips = index.clips
+        rows = clips["path"].astype(np.int64)
+        box = index.paths["bbox"][rows].astype(np.float64)
+        stroke = np.array([name in _STROKE for name in PAINT_NAMES], dtype=bool)[index.paths["paint"][rows].astype(np.int64)]
+        thin = np.minimum(box[:, 2] - box[:, 0], box[:, 3] - box[:, 1]) < _HAIRLINE
+        with np.errstate(invalid="ignore"):
+            reach = np.where(stroke, index.paths["line_width"][rows].astype(np.float64) / 2.0 * clips["spike"], 0.0)
+        reach += np.where(stroke | thin, _HAIRLINE, 0.0) + _CLIP_MARGIN
+        reach += 8 * float(np.finfo(np.float32).eps) * np.abs(box).max(axis=1, initial=0.0)
+        rect = _clip_rects(index)
+        # how far each row may go left, down, right and up; NaN or no room = not proved
+        room = np.concatenate([rect[:, :2] - (box[:, :2] - reach[:, None]), rect[:, 2:] - (box[:, 2:] + reach[:, None])], axis=1)
+        room[(index.paths["flags"][rows].astype(np.int64) & int(PathFlag.DEGENERATE)) != 0] = np.nan
+        cache["clip_room"] = room
+    room = cache["clip_room"]
+    inside = (index.paths["flags"].astype(np.int64) & int(PathFlag.CLIPPED)) == 0
+    if len(room):
+        d = np.array([float(delta[0]), float(delta[1])])
+        stays = (room[:, :2] < 0) & (room[:, 2:] > 0) & (room[:, :2] < d) & (room[:, 2:] > d)
+        inside[index.clips["path"]] = stays.all(axis=1)
+    return inside
+
+
+def movable_rows(index: VectorIndex) -> np.ndarray:
+    """The rows a move may shift (D21 revision 11; owner 11-26: a selection moves its movable subset).
+
+    Editable, not cut by a clip (``inside_clip``; the destination is the plan's check), and nothing in the state stays
+    behind on the page: a ``gs`` is harmless only when the page's ExtGState table admits every one in force (its alphas
+    are then known: no soft mask, no blend mode), and a colour space or pattern name is not resolved here, so it refuses."""
+    cache = _cached(index)
+    if "movable" not in cache:
+        flags = index.paths["flags"].astype(np.int64)
+        n = len(flags)
+        known = np.zeros(n, dtype=bool)
+        if n and len(index.paint_id) == n and len(index.paints):
+            ids = index.paint_id.astype(np.int64)
+            ok = (ids >= 0) & (ids < len(index.paints))
+            known[ok] = np.isfinite(index.paints["fill_alpha"][ids[ok]]) & np.isfinite(index.paints["stroke_alpha"][ids[ok]])
+        anchored = (flags & int(PathFlag.PAGE_ANCHORED)) != 0
+        resolved = known & ((flags & int(PathFlag.COLOUR_SPACE)) == 0)
+        cache["movable"] = _editable(index) & inside_clip(index) & (~anchored | resolved)
+    return cache["movable"]
 
 
 _COUNT_REASONS = int(PathFlag.IMPURE | PathFlag.SPANS_STREAMS | PathFlag.IN_OC | PathFlag.SETS_CLIP)

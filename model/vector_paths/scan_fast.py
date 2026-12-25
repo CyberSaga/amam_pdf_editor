@@ -835,7 +835,13 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         rp = np.where(ri >= 0, resets[np.maximum(ri, 0)], -1)
         clip_ev.append(ets[(np.searchsorted(qual, ets, side="left") - np.searchsorted(qual, rp, side="right")) > 0])
     clip_pos = np.concatenate(clip_ev)
-    clipped_p = sticky(clip_pos, np.ones(len(clip_pos)), pscope, paint_pos, 0.0) > 0 if len(clip_pos) else np.zeros(npath, np.bool_)
+    clip_by_p = np.full(npath, S._NO_CLIP, np.int64)  # the path row whose W last changed the clip in force (G's clip_by)
+    if len(clip_pos):
+        setter = np.full(len(clip_pos), S.CLIP_UNKNOWN, np.int64)  # an ET, or a W on a paint without a path
+        rows = pid_of_group[:K][has_w_g]
+        setter[: len(rows)] = np.where(rows >= 0, rows, S.CLIP_UNKNOWN)
+        clip_by_p = sticky(clip_pos, setter.astype(np.float64), pscope, paint_pos, float(S._NO_CLIP)).astype(np.int64)
+    clipped_p = clip_by_p != S._NO_CLIP
     del clip_ev, clip_pos, show, qual, ets, tr_pos, tr_val
     btet = np.flatnonzero((code == BT_) | (code == ET_)) if hist[BT_] else np.empty(0, np.int64)
     if len(btet):
@@ -901,7 +907,8 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
             val_l.append(np.ones(len(sp_)))
     csf_p = sticky(np.concatenate(fill_pos), np.concatenate(fill_val), pscope, paint_pos, 0.0) > 0 if fill_pos else np.zeros(npath, np.bool_)
     css_p = sticky(np.concatenate(stroke_pos), np.concatenate(stroke_val), pscope, paint_pos, 0.0) > 0 if stroke_pos else np.zeros(npath, np.bool_)
-    anchored = gs_p | csf_p | css_p
+    colour_space_p = csf_p | css_p
+    anchored = gs_p | colour_space_p
     del fill_pos, fill_val, stroke_pos, stroke_val, csf_p
 
     seg_chunks: list[np.ndarray | None] = []
@@ -1172,6 +1179,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     flags |= np.where(spans, S._FL_SPANS_STREAMS, 0)
     flags |= np.where(singular, S._FL_CTM_SINGULAR, 0)
     flags |= np.where(anchored, S._FL_PAGE_ANCHORED, 0)
+    flags |= np.where(colour_space_p, S._FL_COLOUR_SPACE, 0)
     flags |= np.where(degenerate, S._FL_DEGENERATE, 0)
     blockers = S._FL_IMPURE | S._FL_SETS_CLIP | S._FL_SPANS_STREAMS | S._FL_IN_OC | S._FL_CTM_SINGULAR
     flags |= np.where((paint_code != 10) & ((flags & blockers) == 0), S._FL_EDITABLE, 0)
@@ -1191,6 +1199,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     )
     pens, pen_id = _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys)
     paints, paint_id = _paint_rows(fill_alpha_p, stroke_alpha_p)
+    clips = _clip_rows(clip_by_p, stroke, unknown_stroke, width_p, cap_p, join_p, miter_p)
     struct = np.flatnonzero(isq | isQ)
     pair = np.flatnonzero((code[struct[:-1]] == Q_) & (code[struct[1:]] == QQ_)) if len(struct) > 1 else np.empty(0, np.int64)
     bq = struct[pair]
@@ -1297,8 +1306,24 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     return S.VectorIndex(
         paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes,
         tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, pens, pen_id, paints, paint_id,
-        extgstate, S.table_digest(extgstate),
+        extgstate, S.table_digest(extgstate), clips,
     )
+
+
+def _clip_rows(clip_by, stroke, unknown_stroke, width_p, cap_p, join_p, miter_p) -> np.ndarray:
+    """G's clip table: the same reach as ``scan._Scanner._spike``, vectorised."""
+    rows = np.flatnonzero(clip_by != S._NO_CLIP)
+    width, cap, join, miter = width_p[rows], cap_p[rows], join_p[rows], miter_p[rows]
+    known = (
+        ~unknown_stroke[rows] & np.isfinite(width) & np.isin(cap, (0.0, 1.0, 2.0)) & np.isin(join, (0.0, 1.0, 2.0))
+        & ((join != 0.0) | np.isfinite(miter))
+    )
+    reach = np.where(cap == 2.0, S._SQRT2, 1.0)
+    reach = np.where((join == 0.0) & known, np.maximum(reach, np.where(known, miter, 0.0)), reach)
+    clips = np.zeros(len(rows), dtype=S._CLIP_DT)
+    clips["path"], clips["by"] = rows, clip_by[rows]
+    clips["spike"] = np.where(stroke[rows], np.where(known, reach, np.inf), 0.0)
+    return clips
 
 
 def _paint_rows(fill_alpha: np.ndarray, stroke_alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

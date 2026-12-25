@@ -188,7 +188,7 @@ def test_transport_carries_paints_and_the_table_snapshot(fast):
     direct = scan_page([LADDER], PAGE, accelerated=fast, extgstate=table)
     payload = _serialized(direct)
     meta = json.loads(np.load(io.BytesIO(payload)).tobytes()[8:][: int.from_bytes(np.load(io.BytesIO(payload)).tobytes()[:8], "little")])
-    assert meta["schema"] == 4 and meta["extgstate_digest"] == table_digest(table).hex()
+    assert meta["schema"] == 5 and meta["extgstate_digest"] == table_digest(table).hex()
     assert meta["extgstate"] == table_rows(table)
     loaded = _load(payload)
     assert loaded.paints.tobytes() == direct.paints.tobytes()

@@ -1640,7 +1640,7 @@ class HistoryStepStale(HistoryStepRefused):
 
 
 class VectorDeleteCommand(SnapshotCommand):
-    """The history record of a vector delete (B7 drafts 6a).  Its boundaries are restored only through
+    """The history record of a vector delete or move (B7 drafts 6a, card C1).  Its boundaries are restored only through
     ``CommandManager.history_executor`` (``PDFModel._step_verified_history``): a private candidate is opened from the
     snapshot, made exact with the boundary's sidecar (``exact_before`` / ``exact_after``) and verified against the
     stored packed digest table (``vector_digest_before`` / ``vector_digest_after``) before one swap publishes it.

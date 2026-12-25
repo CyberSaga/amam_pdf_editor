@@ -587,6 +587,10 @@ def _ram_rung(
     return _RESTART
 
 
+#: plan kind -> (command type, the undo label); a kind that is not here has no commit
+_COMMANDS = {"delete": ("vector_delete", "刪除向量物件"), "move": ("vector_move", "移動向量物件")}
+
+
 def _gate(model: PDFModel, plan: VectorPlan, token: int) -> _Gate | None:
     """Bind (token, session, index) and gate (decoded digests, frame, page object, ExtGState capture, encryption) on
     the published handle, which is only read; ``None`` after a recorded refusal."""
@@ -597,7 +601,7 @@ def _gate(model: PDFModel, plan: VectorPlan, token: int) -> _Gate | None:
         _fail(model, ObjectOpRefusal.VECTOR_SELECTION_STALE)
         return None
     page_num = int(state.page_num)
-    if model.vector_editing_blocked is not None or plan.kind != "delete" or not model.doc:
+    if model.vector_editing_blocked is not None or plan.kind not in _COMMANDS or not model.doc:
         _fail(model, ObjectOpRefusal.VECTOR_PAGE_UNSUPPORTED)
         return None
     if model._live_vector_selection() is not state:  # revision, session and installed index (D32)
@@ -878,7 +882,7 @@ def _attempt(
                 pace.step()
                 digest_after = cs.pack_table(t1)
                 command = VectorDeleteCommand(
-                    model, "vector_delete", [page_num], before, after, "刪除向量物件",
+                    model, _COMMANDS[plan.kind][0], [page_num], before, after, _COMMANDS[plan.kind][1],
                     digest_before=digest_before, digest_after=digest_after,
                     exact_before=replace(exact, xref_length=t0.xref_length),
                     exact_after=replace(exact, xref_length=t1.xref_length),
