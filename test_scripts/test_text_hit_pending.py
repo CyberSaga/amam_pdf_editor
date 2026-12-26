@@ -315,7 +315,7 @@ def test_a_browse_click_on_a_pending_page_selects_nothing(qapp, model, monkeypat
         dispose_pdf_view(view, controller, model)
 
 
-@pytest.mark.parametrize("ends", ["ready_on_empty_page", "time_limit"])
+@pytest.mark.parametrize("ends", ["ready_on_empty_page", "time_limit", "failed", "dropped", "cancelled", "crashed"])
 def test_a_browse_drag_that_selects_nothing_pans_with_the_events_it_held(qapp, model, monkeypatch, ends):
     view, controller, stub, log, canvas = _browse_rig(qapp, model, monkeypatch)
     try:
@@ -323,12 +323,27 @@ def test_a_browse_drag_that_selects_nothing_pans_with_the_events_it_held(qapp, m
         _drag(view, "press", 80, y)
         _drag(view, "move", 100, y + 10)
         _drag(view, "move", 120, y + 20)
+        click = view._pending_text_click
+        manager = view._ensure_text_selection_manager()
         assert canvas == []
         if ends == "ready_on_empty_page":
             _answer(stub, _text_job(stub))
+        elif ends == "failed":
+            stub.complete(_text_job(stub), {"v": 2, "status": "analysis_failed"})
+        elif ends == "crashed":
+            stub.fail(_text_job(stub))
+            assert canvas == [] and view._pending_text_click is click  # retry still in flight
+            stub.fail(stub.order[-1])
+        elif ends == "dropped":
+            model.doc[0].insert_text((72, 300), "changed while indexing")
+            model.edit_count = model.edit_count  # publish the new revision
+            _answer(stub, _text_job(stub))
+        elif ends == "cancelled":
+            controller._object_probe.cancel_all()
         else:
-            manager = view._ensure_text_selection_manager()
-            manager._pending_drag_timed_out(manager._pending_drag)
+            manager.pan_pending_drag(click)
+        assert view._pending_text_click is None
+        manager.pan_pending_drag(click)  # a late timer must not replay the press twice
         assert canvas == ["mousePressEvent", "mouseMoveEvent"]
         _drag(view, "move", 130, y + 30)
         _drag(view, "release", 130, y + 30)
@@ -347,6 +362,7 @@ def test_anything_newer_ends_a_held_browse_drag(qapp, model, monkeypatch, newer)
         _drag(view, "press", 73)
         _drag(view, "move", 120)
         job = _text_job(stub)
+        click = view._pending_text_click
         if newer == "set_mode":
             view.set_mode("rect")
         else:
@@ -354,7 +370,7 @@ def test_anything_newer_ends_a_held_browse_drag(qapp, model, monkeypatch, newer)
         canvas.clear()
         _answer(stub, job)
         manager = view._ensure_text_selection_manager()
-        manager._pending_drag_timed_out(manager._pending_drag)
+        manager.pan_pending_drag(click)
         assert view._text_selection_active is False and _copied(view) == ""
         assert canvas == []
     finally:

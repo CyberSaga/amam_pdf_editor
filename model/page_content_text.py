@@ -186,7 +186,8 @@ def visible_search_contexts(page: fitz.Page, needle: str) -> list[tuple[fitz.Rec
     if not hits:
         return []
     lines = _word_lines(page.get_text("words", textpage=textpage))
-    contexts = [_hit_context(hit, lines, needle) for hit in hits]
+    directions = _flipped_glyphs(textpage).directions
+    contexts = [_hit_context(hit, lines, needle, directions) for hit in hits]
     return list(zip(_on_ink(hits, textpage), contexts, strict=True))
 
 
@@ -194,6 +195,7 @@ _CONTEXT_CHARS = 80  # of the line, without the ellipses
 _CONTEXT_LEAD = 20  # of those at most, before the match: the results list is narrow and must show the match
 
 _WordLine = tuple[fitz.Rect, list[tuple[Any, ...]]]
+_LineDirections = dict[tuple[int, int], tuple[float, float]]
 
 
 def _word_lines(words: list[tuple[Any, ...]]) -> list[_WordLine]:
@@ -213,7 +215,7 @@ def _shared_area(a: Sequence[float], b: Sequence[float]) -> float:
     return width * height if width > 0 and height > 0 else 0.0
 
 
-def _hit_context(hit: fitz.Rect, lines: list[_WordLine], needle: str) -> str:
+def _hit_context(hit: fitz.Rect, lines: list[_WordLine], needle: str, directions: _LineDirections) -> str:
     box = tuple(hit)
     best: tuple[float, list[tuple[Any, ...]], list[int]] | None = None
     for line_box, line in lines:
@@ -232,8 +234,13 @@ def _hit_context(hit: fitz.Rect, lines: list[_WordLine], needle: str) -> str:
     text = " ".join(texts)
     start = sum(len(t) + 1 for t in texts[:first])
     end = start + len(" ".join(texts[first:last + 1]))
-    x0, x1 = min(line[i][0] for i in inside), max(line[i][2] for i in inside)
-    guess = start + round((end - start) * (box[0] - x0) / (x1 - x0)) if x1 > x0 else start
+    # Measure from the leading edge in reading order, in the text page's unrotated coordinates.
+    dx, dy = directions.get((line[first][5], line[first][6]), (1.0, 0.0))
+    axis = 1 if abs(dy) > abs(dx) else 0
+    low = min(line[i][axis] for i in inside)
+    high = max(line[i][axis + 2] for i in inside)
+    offset = high - box[axis + 2] if (dx, dy)[axis] < 0 else box[axis] - low
+    guess = start + round((end - start) * offset / (high - low)) if high > low else start
     return _window(text, *_match_in(text, needle, start, end, guess))
 
 
@@ -283,9 +290,9 @@ class _FlippedGlyphs:
     by_origin: dict[tuple[float, float], float]  # char origin -> baseline y
     by_line: dict[tuple[int, int], float]  # (block_no, line_no) -> baseline y
     rects: tuple[tuple[float, float, float, float, float], ...]  # mirrored box + baseline
+    directions: _LineDirections  # non-default directions collected during the same line walk
 
 
-_NO_FLIPS = _FlippedGlyphs({}, {}, ())
 _CACHE_ATTR = "_pdf_editor_flipped_glyphs"
 
 
@@ -314,11 +321,14 @@ def _flipped_glyphs(textpage: fitz.TextPage) -> _FlippedGlyphs:
     by_origin: dict[tuple[float, float], float] = {}
     by_line: dict[tuple[int, int], float] = {}
     rects: list[tuple[float, float, float, float, float]] = []
+    directions: _LineDirections = {}
     for block_no, block in enumerate(textpage.this):
         if block.m_internal.type != fitz.mupdf.FZ_STEXT_BLOCK_TEXT:
             continue
         for line_no, line in enumerate(block):
             raw_line = line.m_internal
+            if raw_line.dir.x != 1:
+                directions[block_no, line_no] = (raw_line.dir.x, raw_line.dir.y)
             if raw_line.wmode or raw_line.dir.x != -1:
                 continue
             for char in line:
@@ -334,7 +344,7 @@ def _flipped_glyphs(textpage: fitz.TextPage) -> _FlippedGlyphs:
                 by_line.setdefault((block_no, line_no), baseline)
                 box = fitz.mupdf.fz_rect_from_quad(shown)
                 rects.append((float(box.x0), float(box.y0), float(box.x1), float(box.y1), baseline))
-    flipped = _FlippedGlyphs(by_origin, by_line, tuple(rects)) if by_origin else _NO_FLIPS
+    flipped = _FlippedGlyphs(by_origin, by_line, tuple(rects), directions)
     setattr(textpage, _CACHE_ATTR, (small, flipped))
     return flipped
 

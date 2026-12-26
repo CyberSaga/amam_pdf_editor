@@ -222,8 +222,8 @@ class TextSelectionManager:
 
     def hold_pending_drag(self, click: PendingTextClick, event: QMouseEvent) -> None:
         """Keep a browse press on a page still being analysed (``click`` is the view's record of it)."""
-        drag = self._pending_drag = _PendingDrag(click, _copy_mouse_event(event))
-        call_later(self._view, PENDING_DRAG_MS, lambda: self._pending_drag_timed_out(drag))
+        self._pending_drag = _PendingDrag(click, _copy_mouse_event(event))
+        call_later(self._view, PENDING_DRAG_MS, lambda: self.pan_pending_drag(click))
 
     def _current_pending_drag(self) -> _PendingDrag | None:
         """The held drag, unless something newer ended its press (the view forgot the click)."""
@@ -270,8 +270,10 @@ class TextSelectionManager:
         elif drag.end is not None:
             self._view._update_text_selection(end, force=True)
 
-    def _pending_drag_timed_out(self, drag: _PendingDrag) -> None:
-        if self._current_pending_drag() is not drag:
+    def pan_pending_drag(self, click: PendingTextClick) -> None:
+        """Hand a still-current drag to the canvas when indexing ends early or times out."""
+        drag = self._current_pending_drag()
+        if drag is None or drag.click is not click:
             return
         self._pending_drag = None
         self._view._pending_text_click = None

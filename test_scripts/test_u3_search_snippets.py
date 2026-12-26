@@ -158,9 +158,14 @@ def test_a_long_line_is_cut_between_words_around_the_match() -> None:
     assert set(context.strip("…").split()) <= set((before + "needle" + after).split())
 
 
-def test_a_line_without_spaces_is_centred_on_each_match() -> None:
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_a_line_without_spaces_is_centred_on_each_match(rotation) -> None:
     line = "壹貳參肆伍陸柒捌玖拾" * 4 + "搜尋" + "甲乙丙丁戊己庚辛壬癸" * 7 + "搜尋" + "子丑寅卯辰巳午未申酉" * 2
-    first, second = _snippets([line], "搜尋", "china-t")
+    with fitz.open() as doc:
+        page = doc.new_page(width=1800, height=1800)
+        origin = {0: (40, 60), 90: (60, 1760), 180: (1760, 60), 270: (60, 40)}[rotation]
+        page.insert_text(origin, line, fontsize=11, fontname="china-t", rotate=rotation)
+        first, second = [context for _, context, _ in SearchTool.search_page_in_doc(doc, 1, "搜尋")]
     assert "拾搜尋甲" in first and "癸搜尋子" in second
     assert "癸搜尋子" not in first
 

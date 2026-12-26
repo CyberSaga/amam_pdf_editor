@@ -5547,9 +5547,12 @@ class PDFView(QMainWindow):
                 logger.error(f"開啟編輯框失敗: {exc}")
 
     def drop_pending_text_click(self, page_num: int | None = None) -> None:
-        """Forget the pending press; with ``page_num`` only when that is the page it waits on."""
+        """End the index wait, preserving a current browse gesture as a hand drag."""
         pending = self._pending_text_click
         if pending is None or (page_num is not None and pending.page_num != int(page_num)):
+            return
+        if pending.mode == self.current_mode == "browse" and pending.generation == self._text_click_generation:
+            self._ensure_text_selection_manager().pan_pending_drag(pending)
             return
         self._pending_text_click = None
 

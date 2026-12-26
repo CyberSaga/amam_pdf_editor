@@ -1,6 +1,7 @@
 # TODOS
 
 ## 2026-12-26 Editing coverage and interaction checks
+- [x] Preserve hand dragging when text indexing fails, is discarded or is cancelled. Centre repeated matches in long unspaced search previews using the text line direction.
 - [ ] Repeat the seven-document GUI sample after integration. Record word and paragraph edits separately (previously 3/7 and 0/7), verify saved output after reopening, and report explicit text reconstruction separately. Keep source identification and write safety checks intact.
 - [ ] Recheck large-file search pauses, preview text, first-drag copy, Ctrl+Z after page navigation, and Undo/Redo visibility at narrow window widths.
 
