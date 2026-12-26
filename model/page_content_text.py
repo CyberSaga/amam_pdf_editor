@@ -17,8 +17,8 @@ copy is content-only as well: the rectangle reader
 boxes; the drag reader (``get_text_selection_snapshot_from_run``) reads the
 index alone and returns nothing on such a page.  Extractions that deliberately
 describe what is VISIBLE read the whole page: ``text_commit.verify`` through
-:func:`visible_text`, and the search tool through :func:`visible_search` for
-its hits and :func:`visible_clip_texts` for each hit's context snippet.
+:func:`visible_text`, and the search tool through
+:func:`visible_search_contexts` for its hits and each hit's context snippet.
 
 Upside-down glyph boxes (GATE16-1): text that reads upright on a ``/Rotate 180``
 page is drawn upside down in unrotated space, so its stext line direction is
@@ -152,11 +152,14 @@ _SEARCH_FLAGS = (
 )
 
 
-def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
-    """``page.search_for(needle)`` with hit rects on the ink of upside-down text."""
+def _raw_search(page: fitz.Page, needle: str) -> tuple[fitz.TextPage, list[fitz.Rect]]:
+    """The search text page of ``page`` and the hits on it, both in PyMuPDF's own (uncorrected) boxes."""
     with unrotated(page):
         textpage = page.get_textpage(flags=_SEARCH_FLAGS)
-    hits = [fitz.Rect(hit) for hit in page.search_for(needle, textpage=textpage)]
+    return textpage, [fitz.Rect(hit) for hit in page.search_for(needle, textpage=textpage)]
+
+
+def _on_ink(hits: list[fitz.Rect], textpage: fitz.TextPage) -> list[fitz.Rect]:
     if not hits:
         return hits
     flipped = _flipped_glyphs(textpage)
@@ -165,61 +168,106 @@ def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
     return [_upright_search_rect(hit, flipped) for hit in hits]
 
 
-def _recorded_text(page: fitz.Page) -> fitz.mupdf.FzDisplayList:
-    """One interpretation of ``page`` (annotations included, unrotated) that replays every text object.
+def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
+    """``page.search_for(needle)`` with hit rects on the ink of upside-down text."""
+    textpage, hits = _raw_search(page, needle)
+    return _on_ink(hits, textpage)
 
-    The recording is wrapped in a tile that repeats nothing: outside a tile MuPDF skips recorded
-    objects without an area, and a space drawn on its own is one, which joins the words around it
-    (every page of ``office-report-23p.pdf`` loses spaces that way).
+
+def visible_search_contexts(page: fitz.Page, needle: str) -> list[tuple[fitz.Rect, str]]:
+    """The :func:`visible_search` hits, each with a one-line snippet of the text line it is on.
+
+    The snippet comes from the text page the search itself read, so the page is interpreted once.  It
+    holds whole words of that line only: a clip box around the hit cut letters off the words beside it
+    and mixed in slices of the lines above and below.  Hits and words are matched in the same
+    uncorrected boxes, before upside-down hits are moved onto their ink.
     """
-    mupdf = fitz.mupdf
-    with unrotated(page):
-        fz_page = page.this
-        if isinstance(fz_page, mupdf.PdfPage):
-            fz_page = fz_page.super()
-        recording = mupdf.FzDisplayList(mupdf.fz_bound_page(fz_page))
-        device = mupdf.fz_new_list_device(recording)
-        everywhere = mupdf.FzRect(mupdf.FzRect.Fixed_INFINITE)
-        try:
-            mupdf.fz_begin_tile(device, everywhere, everywhere, 1, 1, mupdf.FzMatrix())
-            mupdf.fz_run_page(fz_page, device, mupdf.FzMatrix(), mupdf.FzCookie())
-            mupdf.fz_end_tile(device)
-        finally:
-            mupdf.fz_close_device(device)
-    return recording
+    textpage, hits = _raw_search(page, needle)
+    if not hits:
+        return []
+    lines = _word_lines(page.get_text("words", textpage=textpage))
+    contexts = [_hit_context(hit, lines, needle) for hit in hits]
+    return list(zip(_on_ink(hits, textpage), contexts, strict=True))
 
 
-def _replayed_textpage(page: fitz.Page, recording: fitz.mupdf.FzDisplayList, clip: fitz.Rect) -> fitz.TextPage:
-    """``page.get_textpage(clip=clip, flags=TEXTFLAGS_TEXT)`` read from ``recording``."""
-    mupdf = fitz.mupdf
-    raw_page = mupdf.FzStextPage(fitz.JM_rect_from_py(clip))
-    device = mupdf.fz_new_stext_device(raw_page, mupdf.FzStextOptions(fitz.TEXTFLAGS_TEXT))
-    try:
-        # No scissor: the text device applies the clip itself, as it does for a page run.
-        mupdf.fz_run_display_list(
-            recording, device, mupdf.FzMatrix(), mupdf.FzRect(mupdf.FzRect.Fixed_INFINITE), mupdf.FzCookie()
-        )
-    finally:
-        mupdf.fz_close_device(device)
-    textpage = fitz.TextPage(raw_page)
-    textpage.parent = weakref.proxy(page)
-    return textpage
+_CONTEXT_CHARS = 80  # of the line, without the ellipses
+_CONTEXT_LEAD = 20  # of those at most, before the match: the results list is narrow and must show the match
+
+_WordLine = tuple[fitz.Rect, list[tuple[Any, ...]]]
 
 
-def visible_clip_texts(page: fitz.Page, clips: Sequence[fitz.Rect]) -> list[str]:
-    """``page.get_text("text", clip=clip, sort=True)`` for every clip, interpreting the page once.
+def _word_lines(words: list[tuple[Any, ...]]) -> list[_WordLine]:
+    """``get_text("words")`` grouped by text line: the line's box and its words in reading order."""
+    grouped: dict[tuple[int, int], list[tuple[Any, ...]]] = {}
+    for word in words:
+        grouped.setdefault((word[5], word[6]), []).append(word)
+    return [
+        (fitz.Rect(min(w[0] for w in line), min(w[1] for w in line), max(w[2] for w in line), max(w[3] for w in line)), line)
+        for line in grouped.values()
+    ]
 
-    ``get_text(clip=)`` runs the whole page each time (U3: 4.6 s for the 6486 hits of one search, 1.2 s this way).
-    A page that cannot be recorded is read clip by clip instead.
-    """
-    if len(clips) > 1:
-        try:
-            recording = _recorded_text(page)
-            return [page.get_text("text", textpage=_replayed_textpage(page, recording, clip), sort=True)
-                    for clip in clips]
-        except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase):
-            logger.debug("page cannot be recorded; reading each clip on its own", exc_info=True)
-    return [visible_clip_text(page, clip) for clip in clips]
+
+def _shared_area(a: Sequence[float], b: Sequence[float]) -> float:
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    return width * height if width > 0 and height > 0 else 0.0
+
+
+def _hit_context(hit: fitz.Rect, lines: list[_WordLine], needle: str) -> str:
+    box = tuple(hit)
+    best: tuple[float, list[tuple[Any, ...]], list[int]] | None = None
+    for line_box, line in lines:
+        if not _shared_area(box, tuple(line_box)):
+            continue
+        shared = [_shared_area(box, word) for word in line]
+        total = sum(shared)
+        if total and (best is None or total > best[0]):
+            # a sliver is the neighbour the match touches, not a word the match is in
+            best = (total, line, [i for i, area in enumerate(shared) if area > 0.05 * total])
+    if best is None:
+        return " ".join(needle.split())
+    _total, line, inside = best
+    texts = [str(word[4]) for word in line]
+    first, last = inside[0], inside[-1]
+    text = " ".join(texts)
+    start = sum(len(t) + 1 for t in texts[:first])
+    end = start + len(" ".join(texts[first:last + 1]))
+    x0, x1 = min(line[i][0] for i in inside), max(line[i][2] for i in inside)
+    guess = start + round((end - start) * (box[0] - x0) / (x1 - x0)) if x1 > x0 else start
+    return _window(text, *_match_in(text, needle, start, end, guess))
+
+
+def _match_in(text: str, needle: str, start: int, end: int, guess: int) -> tuple[int, int]:
+    """Where in ``text[start:end]`` (the words of the hit) the match is: the occurrence nearest ``guess``.
+
+    A word can be a whole line (CJK), so the words alone do not say where to centre the snippet."""
+    wanted = " ".join(needle.split()).lower()
+    folded = text.lower()
+    found = []
+    if wanted and len(folded) == len(text):
+        at = folded.find(wanted, start, end)
+        while at >= 0:
+            found.append(at)
+            at = folded.find(wanted, at + 1, end)
+    if found:
+        at = min(found, key=lambda i: abs(i - guess))
+        return at, at + len(wanted)
+    # part of a match that goes on in another line, or text the search folds (ligatures)
+    at = min(max(guess, start), max(start, end - 1))
+    return at, min(end, at + max(1, len(wanted)))
+
+
+def _window(text: str, start: int, end: int) -> str:
+    """At most ``_CONTEXT_CHARS`` of ``text`` around ``[start:end)``, cut between words where there are any."""
+    left = max(0, start - _CONTEXT_LEAD)
+    if left:
+        space = text.find(" ", left - 1, start)
+        left = space + 1 if space >= 0 else left
+    right = min(len(text), max(end, left + _CONTEXT_CHARS))
+    if right < len(text):
+        space = text.rfind(" ", end, right + 1)
+        right = space if space >= 0 else right
+    return ("…" if left else "") + text[left:right] + ("…" if right < len(text) else "")
 
 
 # --- upside-down glyph boxes (GATE16-1) ---------------------------------------

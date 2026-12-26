@@ -1,6 +1,6 @@
 # PITFALLS index (generated — do not edit)
 
-Regenerate: `python scripts/build_pitfalls_index.py` · 260 entries.
+Regenerate: `python scripts/build_pitfalls_index.py` · 261 entries.
 Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15)`.
 
 | Line | Title | Area |
@@ -265,3 +265,4 @@ Read matched entries from `docs/PITFALLS.md` with `Read(offset=<line>, limit=~15
 | 2200 | Tests wrote the user's real QSettings store (recent files) on Windows | Test isolation, `utils/preferences.py` store factories, `test_scripts/conftest.py` |
 | 2210 | Serializing the open document rewrites its object-stream xref entries, so a file proof read afterwards reads the wrong bytes (B7 drafts 6c, D40) |  |
 | 2218 | A MuPDF write retypes integral reals, so an untouched /LC or /LJ renders differently after Save, delete or undo (B7 drafts 6c, D41) |  |
+| 2225 | A background PyMuPDF loop freezes the GUI thread unless it pauses, and a growing `QListWidget` re-measures every row |  |

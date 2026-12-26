@@ -6,12 +6,14 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from scripts.run_sequence_fuzz import _summary
 from scripts.seqfuzz import ops as ops_mod
+from scripts.seqfuzz import runner
 from scripts.seqfuzz import winproc
 from scripts.seqfuzz import driver as driver_mod
 from scripts.seqfuzz.driver import MARK_RESTYLE, MARK_STYLE, Driver, _digest, lock_changes, pen_width, raised_in_product, raw_encryption, room_for, turned
@@ -19,6 +21,7 @@ from scripts.seqfuzz.fidelity import Look, look_changes
 from scripts.seqfuzz.known import known
 from scripts.seqfuzz.ops import KINDS, Op, op
 from scripts.seqfuzz.refmodel import Mark, Obs, Outcome, PageObs, Reference, Violation, Word, changed_pixels, copy_differs, mark_of, misdrawn
+from scripts.seqfuzz.runner import signature
 from scripts.seqfuzz.shrink import shrink
 
 # ---------------------------------------------------------------------------- generator
@@ -275,7 +278,7 @@ def test_a_delete_must_take_its_paths(kind, left, selected, codes):
 def test_a_listed_watermark_must_be_drawn():
     marks = (Mark("WM", (1,)),)
     for marked, codes in ((_ink(_page(), 9, 9).pixels, set()), (_page().pixels, {"MARK_NOT_DRAWN"})):
-        seen = _obs(_page(marked=marked), _page(), marks=marks, dirty=True)
+        seen = _obs(_page(marked=marked), _page(), marks=marks, dirty=True, undo=1)
         assert _codes(Reference(_obs()).check(op("watermark"), seen, Outcome(applied=True, marks=marks))) == codes
 
 
@@ -290,7 +293,7 @@ MARKED = (*_page().words, Word("WM1", (12, 8, 16, 11)))
 def test_every_listed_watermark_must_be_drawn_once(drawn, codes):
     marks = (Mark("WM1", (1,)), Mark("WM 2", (1, 2)))
     other = _page(marked=_ink(_page(), 9, 9).pixels, marked_words=(*_page().words, Word("WM2", (17, 8, 19, 11))))
-    seen = _obs(_page(marked=_ink(_page(), 9, 9).pixels, marked_words=drawn), other, marks=marks, dirty=True)
+    seen = _obs(_page(marked=_ink(_page(), 9, 9).pixels, marked_words=drawn), other, marks=marks, dirty=True, undo=1)
     assert _codes(Reference(_obs()).check(op("watermark"), seen, Outcome(applied=True, marks=marks))) == codes
 
 
@@ -322,8 +325,32 @@ def test_a_watermark_step_gives_the_look_it_was_asked_for_and_keeps_the_order():
     second = LISTED._replace(text="WM2")
     out = Outcome(applied=True, page=1, marks=(RESTYLED, second))
     for marks, codes in (((RESTYLED, second), set()), ((LISTED, second), {"MARKS"}), ((second, RESTYLED), {"MARKS"})):
-        found = Reference(_marked_obs(LISTED, second)).check(op("watermark", variant="update"), _marked_obs(*marks), out)
+        found = Reference(_marked_obs(LISTED, second)).check(op("watermark", variant="update"), _marked_obs(*marks, undo=1), out)
         assert _codes(found) == codes
+
+
+def test_a_watermark_step_is_one_step_of_the_history():
+    """Its undo and redo bring back exactly the list of before and after, and nothing is unsaved once it is undone."""
+    bare, second = _obs(), LISTED._replace(text="WM2")
+    one = _marked_obs(LISTED, undo=1)
+
+    def added() -> Reference:
+        ref = Reference(bare)
+        assert ref.check(op("watermark"), one, Outcome(applied=True, page=1, marks=(LISTED,))) == []
+        return ref
+
+    ref = added()
+    assert ref.check(op("undo"), replace(bare, redo=1), Outcome(applied=True)) == []
+    assert ref.check(op("redo"), one, Outcome(applied=True)) == []
+    assert _codes(added().check(op("undo"), replace(one, undo=0, redo=1), Outcome(applied=True))) == {"MARKS"}
+    assert _codes(added().check(op("undo"), replace(bare, redo=1, dirty=True), Outcome(applied=True))) == {"DIRTY_SPURIOUS"}
+    ref = added()
+    ref.check(op("undo"), replace(bare, redo=1), Outcome(applied=True))
+    assert _codes(ref.check(op("redo"), _marked_obs(second, undo=1), Outcome(applied=True))) == {"MARKS"}
+    unrecorded = Reference(bare).check(op("watermark"), replace(one, undo=0), Outcome(applied=True, page=1, marks=(LISTED,)))
+    assert _codes(unrecorded) == {"HISTORY_DEPTH"}
+    same = Reference(_marked_obs(LISTED, dirty=False))
+    assert same.check(op("watermark", variant="update"), _marked_obs(LISTED, dirty=False), Outcome(applied=True, page=1, marks=(LISTED,))) == []
 
 
 def _mark_letters(mark: Mark, **wrong) -> tuple[Word, ...]:
@@ -859,7 +886,7 @@ def test_defects_on_record_are_counted_by_their_code():
 def test_the_saved_file_is_compared_with_the_screen():
     marks = (Mark("WM", (1,)),)
     marked = _ink(_page(), 9, 9).pixels
-    shown = _obs(_page(marked=marked), _page(), marks=marks, dirty=True)
+    shown = _obs(_page(marked=marked), _page(), marks=marks, dirty=True, undo=1)
     ref = Reference(_obs())
     assert ref.check(op("watermark"), shown, Outcome(applied=True, marks=marks)) == []
     good = _obs(_page(pixels=marked), _page(), marks=marks)
@@ -883,7 +910,7 @@ def test_the_saved_file_is_compared_with_the_screen():
 
 def test_the_text_of_a_saved_page_with_a_watermark_is_compared_too():
     marks, image, save = (Mark("WM1", (1,)),), _ink(_page(), 9, 9).pixels, op("save_reopen", variant="save")
-    shown = _obs(_page(marked=image, marked_words=MARKED), _page(), marks=marks, dirty=True)
+    shown = _obs(_page(marked=image, marked_words=MARKED), _page(), marks=marks, dirty=True, undo=1)
     for words, codes in ((MARKED, set()), (MARKED[1:], {"SAVED_TEXT"}), (_page().words, {"SAVED_TEXT"})):
         ref = Reference(_obs())
         assert ref.check(op("watermark"), shown, Outcome(applied=True, marks=marks)) == []
@@ -1170,3 +1197,24 @@ def test_a_real_child_is_seen_while_it_lives():
     finally:
         child.communicate(b"\n")
     assert not any(name.endswith(f"({child.pid})") for name in winproc.children(os.getpid()))
+
+
+@pytest.mark.parametrize("code, written, status", [
+    (None, b'{"status": "ok", "viola', "timeout"),  # killed while it wrote its answer
+    (3, b"", "crash"),
+    (3, b'{"detail": "\xe4', "crash"),  # cut inside a character
+    (0, b'{"status": "ok", "viola', "harness"),  # the child ended as it should: the answer is the fuzzer's own fault
+])
+def test_an_answer_that_cannot_be_read_is_a_result_and_not_a_stop(monkeypatch, code, written, status):
+    def child(command, **options):
+        (Path(command[-1]).parent / "result.json").write_bytes(written)
+        if code is None:
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        return subprocess.CompletedProcess(command, code)
+
+    monkeypatch.setattr(runner.subprocess, "run", child)
+    result = runner.run_sequence("synthetic", [], timeout=1)
+    assert result["status"] == status and result["known"] == {} and result["steps"] == []
+    assert signature(result) == (None if status == "harness" else f"{status.upper()}/process")
+    assert "result.json" in result["error"]
+    assert _summary([{"case": "synthetic", "result": result}])["status"] == {status: 1}

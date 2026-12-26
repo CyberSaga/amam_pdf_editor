@@ -1,8 +1,8 @@
 """A6.5: the view's text sites while a child-routed page's text index is still being built.
 
 The view asks the controller's non-blocking twins; ``TEXT_LOOKUP_PENDING`` is a miss everywhere
-except the text-edit press, which is kept as data (``PendingTextClick``) and answered when the
-controller says ``text_index_ready``, if nothing newer happened (generation).
+except the text-edit press and the browse drag, which are kept as data (``PendingTextClick``) and
+answered when the controller says ``text_index_ready``, if nothing newer happened (generation).
 """
 
 from __future__ import annotations
@@ -242,15 +242,134 @@ def test_dropping_another_pages_click_keeps_the_pending_one(qapp, model, monkeyp
 # --------------------------------------------------------------------------- browse and hover
 
 
-def test_a_browse_press_on_a_pending_page_is_a_miss_and_never_replays(qapp, model, monkeypatch):
-    view, controller, stub, log, opened = _rig(qapp, model, monkeypatch, "browse")
+def _browse_rig(qapp, model, monkeypatch):
+    """``_rig`` in browse mode with the view's own page mapping, and a log of what reaches the hand drag."""
+    view, controller, stub, log, _opened = _rig(qapp, model, monkeypatch, "browse")
+    del view._scene_pos_to_page_and_doc_point, view._event_scene_pos
+    view.continuous_pages = True
+    view.initialize_continuous_placeholders([(595.0, 842.0)], 1.0)
+    canvas: list[str] = []
+    for name in ("mousePressEvent", "mouseMoveEvent", "mouseReleaseEvent"):
+        monkeypatch.setattr(pdf_view.QGraphicsView, name, lambda _self, _event, _name=name: canvas.append(_name))
+    return view, controller, stub, log, canvas
+
+
+def _drag(view, stage: str, x: float, y: float = 70) -> None:
+    """One mouse event of a left drag, at a point of page 1 in page coordinates."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+
+    kind, button, held = {
+        "press": (QEvent.MouseButtonPress, Qt.LeftButton, Qt.LeftButton),
+        "move": (QEvent.MouseMove, Qt.NoButton, Qt.LeftButton),
+        "release": (QEvent.MouseButtonRelease, Qt.LeftButton, Qt.NoButton),
+    }[stage]
+    viewport = view.graphics_view.viewport()
+    pos = QPointF(view.graphics_view.mapFromScene(view._doc_rect_to_scene_rect(0, fitz.Rect(x, y, x, y)).topLeft()))
+    QApplication.sendEvent(viewport, QMouseEvent(kind, pos, viewport.mapToGlobal(pos), button, held, Qt.NoModifier))
+
+
+def _copied(view) -> str:
+    QApplication.clipboard().clear()
+    view._copy_selected_text_to_clipboard()
+    return QApplication.clipboard().text()
+
+
+@pytest.mark.parametrize("ready", ["while_held", "after_release"])
+def test_a_browse_drag_on_a_pending_page_selects_once_the_index_is_ready(qapp, model, monkeypatch, ready):
+    """The first drag after opening a file copied nothing: its press came before the page's index."""
+    view, controller, stub, log, canvas = _browse_rig(qapp, model, monkeypatch)
     try:
-        _press(view)
-        assert view._pending_text_click is None
+        _drag(view, "press", 73)
+        _drag(view, "move", 120)
         assert view._text_selection_active is False and view._text_selection_rect_item is None
+        if ready == "while_held":
+            _answer(stub, _text_job(stub))
+            assert view._text_selection_active is True and view._text_selection_rect_item.isVisible()
+        _drag(view, "move", 300)
+        _drag(view, "release", 300)
+        if ready == "after_release":
+            assert _copied(view) == ""
+            _answer(stub, _text_job(stub))
+        whole_line = _copied(view)
+        assert whole_line.startswith("hello") and view._text_selection_active is False
+        assert canvas == []  # a selection never pans as well
+
+        view._clear_text_selection()  # the same drag on the ready page selects the same text
+        for stage, x in (("press", 73), ("move", 120), ("move", 300), ("release", 300)):
+            _drag(view, stage, x)
+        assert _copied(view) == whole_line
+    finally:
+        dispose_pdf_view(view, controller, model)
+
+
+def test_a_browse_click_on_a_pending_page_selects_nothing(qapp, model, monkeypatch):
+    view, controller, stub, log, canvas = _browse_rig(qapp, model, monkeypatch)
+    try:
+        _drag(view, "press", 80)
+        _drag(view, "release", 80)
         _answer(stub, _text_job(stub))
-        assert view._text_selection_active is False and view._text_selection_rect_item is None
-        assert opened == []
+        assert _copied(view) == "" and view._text_selection_rect_item is None
+        assert view._text_selection_active is False and view._pending_text_click is None
+    finally:
+        dispose_pdf_view(view, controller, model)
+
+
+@pytest.mark.parametrize("ends", ["ready_on_empty_page", "time_limit"])
+def test_a_browse_drag_that_selects_nothing_pans_with_the_events_it_held(qapp, model, monkeypatch, ends):
+    view, controller, stub, log, canvas = _browse_rig(qapp, model, monkeypatch)
+    try:
+        y = 400 if ends == "ready_on_empty_page" else 70
+        _drag(view, "press", 80, y)
+        _drag(view, "move", 100, y + 10)
+        _drag(view, "move", 120, y + 20)
+        assert canvas == []
+        if ends == "ready_on_empty_page":
+            _answer(stub, _text_job(stub))
+        else:
+            manager = view._ensure_text_selection_manager()
+            manager._pending_drag_timed_out(manager._pending_drag)
+        assert canvas == ["mousePressEvent", "mouseMoveEvent"]
+        _drag(view, "move", 130, y + 30)
+        _drag(view, "release", 130, y + 30)
+        assert canvas == ["mousePressEvent", "mouseMoveEvent", "mouseMoveEvent", "mouseReleaseEvent"]
+        if ends == "time_limit":
+            _answer(stub, _text_job(stub))  # the late index changes nothing
+        assert view._text_selection_active is False and _copied(view) == ""
+    finally:
+        dispose_pdf_view(view, controller, model)
+
+
+@pytest.mark.parametrize("newer", ["key_press", "wheel_without_ctrl", "press_other_widget", "set_mode"])
+def test_anything_newer_ends_a_held_browse_drag(qapp, model, monkeypatch, newer):
+    view, controller, stub, log, canvas = _browse_rig(qapp, model, monkeypatch)
+    try:
+        _drag(view, "press", 73)
+        _drag(view, "move", 120)
+        job = _text_job(stub)
+        if newer == "set_mode":
+            view.set_mode("rect")
+        else:
+            _send_events(view, newer)
+        canvas.clear()
+        _answer(stub, job)
+        manager = view._ensure_text_selection_manager()
+        manager._pending_drag_timed_out(manager._pending_drag)
+        assert view._text_selection_active is False and _copied(view) == ""
+        assert canvas == []
+    finally:
+        dispose_pdf_view(view, controller, model)
+
+
+def test_a_zoom_during_a_held_browse_drag_keeps_its_text(qapp, model, monkeypatch):
+    view, controller, stub, log, canvas = _browse_rig(qapp, model, monkeypatch)
+    try:
+        _drag(view, "press", 73)
+        _drag(view, "move", 300)
+        _drag(view, "release", 300)
+        view._render_scale = 2.0  # the scene is rebuilt at another scale
+        _answer(stub, _text_job(stub))
+        assert _copied(view).startswith("hello")
     finally:
         dispose_pdf_view(view, controller, model)
 
@@ -689,8 +808,8 @@ _SEL = "view/text_selection.py"
 _TWIN_SITES: dict[tuple[str, str, str], str] = {
     (_PDF, "_iter_outline_targets", "lookup_text_targets"): "test_outline_targets_on_a_pending_page_are_empty_and_build_nothing",
     (_PDF, "_draw_page_outlines", "lookup_text_targets"): "test_draw_all_block_outlines_skips_a_pending_page",
-    # one browse (a miss) and one text-edit (kept as data) site
-    (_PDF, "_mouse_press", "lookup_text_at_point"): "test_a_browse_press_on_a_pending_page_is_a_miss_and_never_replays",
+    # one browse and one text-edit site, both kept as data
+    (_PDF, "_mouse_press", "lookup_text_at_point"): "test_a_browse_drag_on_a_pending_page_selects_once_the_index_is_ready",
     (_PDF, "_update_browse_hover_cursor", "lookup_text_at_point"): "test_browse_hover_on_a_pending_page_keeps_the_default_cursor",
     (_PDF, "resolve_pending_text_click", "lookup_text_at_point"): "test_a_pending_text_edit_press_opens_the_editor_when_the_index_is_ready",
     (_PDF, "_update_hover_highlight", "lookup_text_at_point"): "test_edit_text_hover_on_a_pending_page_draws_no_highlight",

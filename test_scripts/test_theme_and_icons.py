@@ -340,7 +340,7 @@ def test_action_icon_map_covers_core_actions():
     # stale (32 -> 33) when the Fable-5 ribbon commit grew the map and left the
     # literal behind; pair the count with the membership invariant below so a
     # silent additive/subtractive drift cannot pass unnoticed.
-    assert len(ACTION_ICON_MAP) == 33
+    assert len(ACTION_ICON_MAP) == 36
     for label in ("開啟", "瀏覽模式", "拉正頁面", "OCR（文字辨識）"):
         assert label in ACTION_ICON_MAP
         assert ACTION_ICON_MAP[label].endswith(".png")

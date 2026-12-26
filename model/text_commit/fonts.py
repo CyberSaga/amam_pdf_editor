@@ -63,6 +63,7 @@ _FULL_ASCII_FAMILIES = frozenset(
 )
 
 _SYMBOLIC_FLAG = 1 << 2  # PDF 32000-1 Table 123, /Flags bit position 3
+_NONSYMBOLIC_FLAG = 1 << 5  # same table, bit position 6
 
 
 def _family_stem(basefont: str) -> str:
@@ -118,6 +119,23 @@ def _is_symbolic(doc: fitz.Document, font_xref: int) -> bool:
     if flags is None:
         return True  # present but unreadable: refuse rather than assume Latin
     return bool(flags & _SYMBOLIC_FLAG)
+
+
+def _declares_latin_text(doc: fitz.Document, font_xref: int) -> bool:
+    """True only when the font's descriptor AFFIRMS the standard Latin character set: Nonsymbolic set and
+    Symbolic clear.  Narrower than ``not _is_symbolic``: no descriptor, no ``/Flags`` or an unreadable one says
+    nothing either way and is ``False`` here.  Never raises (classification runs per keystroke)."""
+    if font_xref <= 0:
+        return False
+    try:
+        kind, value = doc.xref_get_key(font_xref, "FontDescriptor/Flags")
+    except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase):
+        return False
+    if kind == "null":
+        return False
+    flags = _scalar_int(doc, kind, value)
+    return flags is not None and bool(flags & _NONSYMBOLIC_FLAG) and not flags & _SYMBOLIC_FLAG
+
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +228,10 @@ class FontCapability:
     # Separate from the advance question: /Widths proves an advance, never an
     # outline.  See :meth:`missing_glyphs`.
     ascii_repertoire_attested: bool = False
+    # Whether the codes a bound source show already paints may stand as glyph evidence for this font
+    # (:meth:`missing_glyphs`, ``painted``): unembedded, no subset tag, and a descriptor that affirms Latin text
+    # (:func:`_declares_latin_text`).  A font whose document says nothing about its character set stays refused.
+    painted_codes_attested: bool = False
     # Task 12 P0-D: the Identity-H/CIDFontType2 codec, present exactly when
     # this Type0 font passed the full evidence chain (tier0_reject_reason is
     # then None). Simple-font callers never consult it; the planner and
@@ -282,7 +304,7 @@ class FontCapability:
             return self.face.text_length(text, fontsize=size)
         return None
 
-    def missing_glyphs(self, text: str) -> str:
+    def missing_glyphs(self, text: str, *, painted: bytes = b"") -> str:
         """Characters of ``text`` without a glyph in the resolved face.
 
         ``/Widths`` cannot stand in for a face here.  A width entry proves the
@@ -297,7 +319,7 @@ class FontCapability:
         its own right; advance coverage is the separate :meth:`uncovered_codes`
         check the planner applies alongside this one.
 
-        The one case a document settles without a face is recorded at build
+        One case a document settles without a face is recorded at build
         time as :attr:`ascii_repertoire_attested`: an unembedded, non-subset
         font from a known full-ASCII text family that its own descriptor does
         not flag symbolic.  Absence of a subset prefix alone is *not* enough —
@@ -312,13 +334,27 @@ class FontCapability:
         neither find an honest glyph nor catch a wrong one.  The program's own tables decide presence
         (:meth:`BuiltinGlyphProof.present`: every table reaches a real glyph for the code); WHICH character the glyph
         is stays the business of :meth:`builtin_encoding_unproven`.
+
+        ``painted`` is the other thing a document settles without a face: the character codes the bound source show
+        ALREADY paints through this same font resource.  A replacement that only re-uses those codes asks the viewer
+        for no glyph the page does not already draw from this font, whichever face the viewer resolves for it, so the
+        edit cannot introduce a missing glyph.  It is read only where nothing else can answer (no face, no built-in
+        proof, family not attested), only for a font the document itself declares Latin text
+        (:attr:`painted_codes_attested`: unembedded, no subset tag, descriptor Nonsymbolic and not Symbolic), and
+        only for printable ASCII, where the caller's code is the character.  Any other character, any code the show
+        does not paint, and every font without that declaration stay missing.  The attested-family list is not
+        widened by it.
         """
         proof = self.builtin_proof
         if proof is not None:
             return "".join(ch for ch in text if not proof.present(ord(ch)))
         if self.face is not None:
             return "".join(ch for ch in text if not self.face.has_glyph(ord(ch)))
-        return "" if self.ascii_repertoire_attested else text
+        if self.ascii_repertoire_attested:
+            return ""
+        if not self.painted_codes_attested:
+            return text
+        return "".join(ch for ch in text if not (0x20 <= ord(ch) <= 0x7E and ord(ch) in painted))
 
     def builtin_encoding_unproven(self, text: str, codes: bytes) -> int:
         """How many ``(character, code)`` pairs of ``text`` / ``codes`` have a PRESENT glyph that the font program
@@ -327,13 +363,16 @@ class FontCapability:
         proof = self.builtin_proof
         return 0 if proof is None else proof.unproven(text, codes)
 
-    def encode_simple(self, text: str) -> bytes | None:
+    def encode_simple(self, text: str, *, painted: bytes = b"") -> bytes | None:
         """Reverse-encode ``text`` for this font's simple encoding.
 
         v1 is deliberately strict: printable ASCII only, where Standard,
         WinAnsi, and MacRoman encodings all agree byte-for-byte, and only
         for fonts whose encoding class is verified simple.  Anything else
         returns ``None`` (the caller rejects; it never guesses).
+
+        ``painted``: the decoded operand bytes of the bound source show, passed by the planner only; see
+        :meth:`missing_glyphs`.  Every other condition here applies unchanged.
         """
         if not self.supports_simple_encoding or self.tier0_reject_reason:
             return None
@@ -347,7 +386,7 @@ class FontCapability:
             ord(ch) in _ASCII_QUOTE_SLOTS for ch in text
         ):
             return None
-        if self.missing_glyphs(text):
+        if self.missing_glyphs(text, painted=painted):
             return None
         return text.encode("ascii")
 
@@ -733,6 +772,9 @@ def _build_capability(
             and "+" not in basefont
             and _family_stem(basefont) in _FULL_ASCII_FAMILIES
             and not _is_symbolic(doc, font_xref)
+        ),
+        painted_codes_attested=(
+            not embedded and "+" not in basefont and _declares_latin_text(doc, font_xref)
         ),
         cid=cid,
         tier0_reject_detail=reject_detail,

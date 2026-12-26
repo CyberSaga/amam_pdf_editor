@@ -2099,14 +2099,19 @@ def _classify_common(
     else:
         # Verify the reverse encoder against the *source* bytes before trusting
         # it for the replacement (the make-or-break sanity check).
-        source_encoded_simple = capability.encode_simple(target_text)
+        # ``painted``: for an unembedded font the document declares Latin text, with no face, no built-in proof and
+        # no attested family, the codes THIS show already paints are the only glyph evidence the document holds, so
+        # a replacement may re-use them and nothing else (``FontCapability.missing_glyphs``).  A character the show
+        # does not paint still fails below, and so does every font without that declaration.
+        painted = show.decoded_bytes
+        source_encoded_simple = capability.encode_simple(target_text, painted=painted)
         if source_encoded_simple is None or source_encoded_simple != show.decoded_bytes:
             return PlanRejection(
                 RejectReason.ENCODING_FAILED,
                 "reverse encoder does not reproduce the source string bytes",
             )
         source_encoded = source_encoded_simple
-        replacement_encoded_simple = capability.encode_simple(replacement_text)
+        replacement_encoded_simple = capability.encode_simple(replacement_text, painted=painted)
         if replacement_encoded_simple is None:
             return PlanRejection(
                 RejectReason.ENCODING_FAILED,

@@ -69,9 +69,9 @@ EVERY_OPERATION = [
 
 
 @cache
-def _every_operation() -> dict:
-    """``EVERY_OPERATION`` in the app, run once for the two tests that read the result."""
-    return run_sequence("synthetic", EVERY_OPERATION, timeout=240)
+def _every_operation(case: str) -> dict:
+    """``EVERY_OPERATION`` in the app, run once per case for the tests that read the result."""
+    return run_sequence(case, EVERY_OPERATION, timeout=240)
 
 
 def _skip_without(*cases: str) -> pytest.MarkDecorator:
@@ -96,6 +96,13 @@ MUST_HOLD = [
     ("encrypted_user", [op("text_edit", 0, 0.3), op("watermark", 1, 0.5), REOPEN, op("tab_detach"), REOPEN]),
     # a watermark keeps its look through saves, moves and turns, on an upright and on a turned page, and an update gives it a new one
     ("synthetic", [MARK, op("watermark", 1, 0.2), UPDATE, op("rotate"), op("save_reopen", variant="save_as"), op("tab_detach"), op("rotate", 1), REOPEN, UPDATE, SAVE]),
+    # a watermark is a step of the history between edits: added, changed and removed, undone and redone, saved in between
+    ("synthetic", [op("text_edit", 0, 0.3), MARK, op("rotate"), UPDATE, op("watermark", 0, 0.5, "remove"),
+                   *[op("undo")] * 5, *[op("redo")] * 4, SAVE, op("undo"), op("redo"), op("redo"), REOPEN]),
+    ("encrypted", [MARK, op("undo"), op("redo"), SAVE, op("undo"), REOPEN]),
+    # an edit in place under a watermark, undone and redone: the copy that the page is drawn from follows
+    ("synthetic", [MARK, op("text_edit", 0, 0.3), op("undo"), op("redo")]),
+    ("synthetic", [MARK, op("undo"), op("tab_detach")]),
     # an edit of one page of two that share a content stream leaves the other one alone
     ("shared", [op("vector_delete", 0, 0.4), op("undo"), op("redo"), SAVE, op("undo"), REOPEN]),
     # recognised text stays where a path or the text under it is changed: a vector delete, an edit in place, one asked for
@@ -192,7 +199,7 @@ def test_ocr_text_does_not_stop_the_other_undos(ops):
 
 @pytest.mark.parametrize("case, ops", MUST_HOLD, ids=lambda v: v if isinstance(v, str) else f"{len(v)}-steps")
 def test_a_sequence_that_must_hold(case, ops):
-    result = _every_operation() if ops is EVERY_OPERATION else run_sequence(case, ops, timeout=240)
+    result = _every_operation(case) if ops is EVERY_OPERATION else run_sequence(case, ops, timeout=240)
     assert result["status"] == "ok", result.get("trace") or result["violations"]
     assert ops[0] not in (OVER_THE_DIAGONAL[0], OVER_THE_TEXT) or [r["state"] for r in result["steps"]] == ["applied"] * 2
 
@@ -242,7 +249,7 @@ def test_a_rebuild_keeps_the_drawings_beside_the_edited_text(tmp_path, neighbour
 
 def test_every_operation_reaches_the_document():
     """A clean run proves nothing about an operation the app never carried out."""
-    result = _every_operation()
+    result = _every_operation("synthetic")
     detach = run_sequence("synthetic", [op("ocr_apply"), op("tab_detach")], timeout=240)
     done = {row["op"].partition("@")[0].partition(":")[0] for row in (*result["steps"], *detach["steps"]) if row["state"] == "applied"}
     assert done == set(KINDS)
@@ -312,7 +319,7 @@ def test_a_faint_change_in_the_file_is_caught_on_the_page_with_the_watermark_too
 
 @pytest.mark.parametrize("ops", [
     [op("watermark", 0, 0.5), op("text_edit", 0, 0.3)], [op("watermark", 0, 0.5), op("rotate")],
-    [op("watermark", 0, 0.5), op("table_delete")], [op("text_edit", 0, 0.3), op("watermark", 0, 0.5), op("undo")],
+    [op("watermark", 0, 0.5), op("table_delete")],
 ], ids=lambda v: "-".join(o.kind for o in v))
 def test_an_old_image_of_a_page_with_a_watermark_is_caught(ops):
     """The app draws such a page from a copy that it keeps.  Out of date, it is wrong on the screen and in ``get_page_pixmap`` alike."""
@@ -370,7 +377,7 @@ def test_a_save_that_touches_a_password_is_caught(fault, encrypted, encrypted_us
 
 
 def test_a_made_up_defect_is_shrunk_to_its_cause():
-    noise = [op("rotate", 1), op("text_edit", 0, 0.3), op("watermark", 1, 0.2), op("undo")]
+    noise = [op("rotate", 1), op("watermark", 1, 0.2), op("text_edit", 0, 0.3), op("undo")]
     small = shrink_failure("synthetic", noise, "UNDO_PIXELS/undo", max_runs=25, faults=("undo_forgets_a_page",), timeout=240)
     assert [o.kind for o in small.ops] == ["text_edit", "undo"] and not small.exhausted
 

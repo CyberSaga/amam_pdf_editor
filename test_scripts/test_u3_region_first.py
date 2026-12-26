@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 
-import fitz
 import pytest
 from PySide6.QtGui import QColor, QImage, QPixmap
 
@@ -282,4 +281,3 @@ def test_the_screen_shows_the_same_pixels_with_the_region_and_with_the_full_page
     run = subprocess.run([sys.executable, "-c", _GRAB, dpr], env=env, capture_output=True, text=True, timeout=90,
                          encoding="utf-8", errors="replace")
     assert run.returncode == 0 and "EQUAL" in run.stdout, run.stderr[-1500:]
-    assert fitz.VersionBind  # the child renders with the same MuPDF

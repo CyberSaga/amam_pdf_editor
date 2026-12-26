@@ -4,7 +4,9 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import fitz
@@ -108,6 +110,21 @@ def _remap_page_ids(
         new_ids.append(next_id)
         next_id += 1
     return tuple(new_ids), next_id, copies
+
+
+@dataclass(frozen=True)
+class WatermarkListState:
+    """A session's watermark list at one moment, hidden entries included, and the page ids each entry covers.
+
+    What the undo history keeps of a watermark change (``model.watermark_history``).  Private copies: the live
+    entries are changed in place whenever the page list changes (``_materialize``)."""
+
+    entries: tuple[dict, ...]
+    covered: dict[str, frozenset[int]]
+
+
+def _copied(wm: dict) -> dict:
+    return {**wm, "pages": list(wm.get("pages", []))}
 
 
 class WatermarkTool(ToolExtension):
@@ -408,6 +425,47 @@ class WatermarkTool(ToolExtension):
             self._next_page_id_by_session.get(session_id, 0), max(state, default=-1) + 1
         )
         self._materialize(session_id)
+
+    # -- undo history (``model.watermark_history``) ------------------------------
+    def capture_list_state(self, session_id: str) -> WatermarkListState:
+        self._reconcile(session_id)
+        return WatermarkListState(
+            tuple(_copied(wm) for wm in self._watermarks_by_session.get(session_id, [])),
+            dict(self._covered_by_session.get(session_id, {})),
+        )
+
+    def restore_list_state(self, session_id: str, state: WatermarkListState) -> None:
+        """Make ``state`` the session's list again.  The page numbers follow the pages the document has NOW: the
+        state names pages by id.  Built first and assigned last, so a failure leaves the list as it was.  Does not
+        touch the modified flag: whoever restores knows who answers for it."""
+        ids = self._page_ids_by_session.get(session_id, ())
+        entries = []
+        for wm in map(_copied, state.entries):
+            covered = state.covered.get(str(wm.get("id")))
+            if covered is not None:
+                pages = [index + 1 for index, page_id in enumerate(ids) if page_id in covered]
+                if set(pages) != set(wm["pages"]):  # else keep the list as it was given, order included
+                    wm["pages"] = pages
+            entries.append(wm)
+        covered_ids = dict(state.covered)
+        self._watermarks_by_session[session_id] = entries
+        self._covered_by_session[session_id] = covered_ids
+
+    @contextmanager
+    def change_for_history(self, session_id: str) -> Iterator[WatermarkListState]:
+        """Around a change of the list AND its history record; yields the state before.  All or nothing: an exception
+        puts the list back.  Either way the modified flag is what it was: a recorded change is unsaved because the
+        history says so, or undoing it would leave the session unsaved with nothing to save."""
+        before = self.capture_list_state(session_id)
+        modified = session_id in self._modified_sessions
+        try:
+            yield before
+        except BaseException:
+            self.restore_list_state(session_id, before)
+            raise
+        finally:
+            if not modified:
+                self._modified_sessions.discard(session_id)
 
     def _active_session_id(self) -> str:
         sid = self._model.get_active_session_id()

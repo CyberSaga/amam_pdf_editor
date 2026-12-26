@@ -536,11 +536,12 @@ def add_bare_note(doc: fitz.Document) -> None:
 
 
 def struct_element(doc: fitz.Document, mcid: int) -> int:
-    """The structure element that owns marked content ``mcid`` alone."""
-    return next(
+    """The one paragraph (``/P``) structure element that owns marked content ``mcid`` alone."""
+    (found,) = (
         x for x in range(1, doc.xref_length())
-        if doc.xref_get_key(x, "S")[1] != "null" and doc.xref_get_key(x, "K")[1] == f"[{mcid}]"
+        if doc.xref_get_key(x, "S")[1] == "/P" and doc.xref_get_key(x, "K")[1] == f"[{mcid}]"
     )
+    return found
 
 
 def plain_page(paragraphs: Sequence[tuple[Sequence[str], float]], pitch: float = PITCH) -> PageSpec:

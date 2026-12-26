@@ -306,12 +306,12 @@ def test_what_cannot_be_set_changes_nothing(tmp_path, case: str) -> None:
     try:
         streams = _streams(model)
         if case == "same":
+            # the first ask for the current multiple sets the lines evenly; asking for that again is what changes nothing
             now = model.paragraph_line_spacing(1, _run_of(model, "1."))
-            result = _command(model, "1.", now.multiple).result
-            result = _command(model, "1.", model.paragraph_line_spacing(
-                1, _run_of(model, "1.")).multiple).result
+            assert _command(model, "1.", now.multiple).result is EditTextResult.SUCCESS
             streams = _streams(model)
-            assert result is EditTextResult.NO_CHANGE
+            again = model.paragraph_line_spacing(1, _run_of(model, "1.")).multiple
+            assert _command(model, "1.", again).result is EditTextResult.NO_CHANGE
         elif case == "no_room":
             command = _command(model, "1.", 2.0)
             assert command.result is EditTextResult.REJECTED

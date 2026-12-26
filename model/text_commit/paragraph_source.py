@@ -12,15 +12,26 @@ import logging
 from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass, replace
 from statistics import median
-from typing import Protocol
+from typing import Any, Protocol
 
 import fitz
 
 from model.paragraph_grouping import VisualLine, is_cjk
 from model.rtl_text import contains_rtl
 from model.text_commit.inspect import _deref_pdf_object, _effective_extgstate
-from model.text_commit.page_pass import PageGlyph, PagePass, Rect, ShowRecord
-from model.text_commit.struct_owners import LINKED_TYPES, owner_chains
+from model.text_commit.page_pass import (
+    REPLACEMENT_KEYS,
+    PageGlyph,
+    PagePass,
+    Rect,
+    ShowRecord,
+)
+from model.text_commit.struct_owners import (
+    LINKED_TYPES,
+    OwnerChain,
+    StructureUnreadable,
+    owner_chains,
+)
 from model.text_reflow import (
     ShareEvidence,
     SourceLine,
@@ -327,19 +338,44 @@ def _check_shows(
                 raise BindRefusal("artifact")
             if mark.tag == "OC":
                 raise BindRefusal("optional_content")
-            if index not in fixed and any(key in mark.props for key in _REFUSED_PROPS):
+            if mark.keys is None:
+                # Its property list was not read: it may carry other words
+                # for the text, or name an owner nobody looked at.
+                raise BindRefusal("marked_content_unreadable")
+            if index not in fixed and (
+                mark.keys & REPLACEMENT_KEYS
+                or any(key in mark.props for key in _REFUSED_PROPS)
+            ):
                 raise BindRefusal("replacement_text")
             if mark.mcid is None:
                 continue
-            if "owner_chains" not in notes:
-                notes["owner_chains"] = owner_chains(doc, page)
-            for node in notes["owner_chains"].get(mark.mcid, ()):
+            for node in _owners(doc, page, notes).get(mark.mcid, ()):
                 if index not in fixed and (
                     node.has_actual_text or node.has_alt or node.has_expansion
                 ):
                     raise BindRefusal("replacement_text")
                 if node.kind in LINKED_TYPES:
                     raise BindRefusal("linked_owner", node.kind)
+
+
+def _owners(
+    doc: fitz.Document, page: fitz.Page, notes: dict[str, Any]
+) -> dict[int, OwnerChain]:
+    """Who owns the page's marked content, read once per page pass.
+
+    A tree that cannot be read owns nothing provably and frees nothing
+    either: every show with an id is refused, never passed as unowned.
+    """
+    if "owner_chains" not in notes:
+        try:
+            notes["owner_chains"] = owner_chains(doc, page)
+        except StructureUnreadable as unreadable:
+            logger.info("structure tree unreadable on page %s: %s", page.number, unreadable)
+            notes["owner_chains"] = None
+    chains: dict[int, OwnerChain] | None = notes["owner_chains"]
+    if chains is None:
+        raise BindRefusal("structure_unreadable")
+    return chains
 
 
 def _check_graphics_state(

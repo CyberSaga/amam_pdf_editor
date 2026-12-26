@@ -139,7 +139,10 @@ def apply_patchset(
     fingerprint no longer matches, and :class:`SpliceError` when a stream's
     digest or expected bytes drifted.  All new stream contents are computed
     before the first ``update_stream`` call, so validation failures leave
-    the document byte-identical.
+    the document byte-identical.  A write that raises is taken back here
+    (every stream written so far, the one in flight included) before the
+    error leaves: the caller never holds a half-applied patch without a
+    handle to revert it.
 
     ``compress`` (Task 13 P3-C): forwarded verbatim to every
     ``doc.update_stream`` call.  FlateDecode compression costs are
@@ -176,8 +179,17 @@ def apply_patchset(
         prior_storage.append(capture_stream_storage(doc, stream_xref))
         updated.append((stream_xref, new_bytes))
 
-    for stream_xref, new_bytes in updated:
-        doc.update_stream(stream_xref, new_bytes, compress=compress)
+    written = 0
+    try:
+        for stream_xref, new_bytes in updated:
+            written += 1
+            doc.update_stream(stream_xref, new_bytes, compress=compress)
+    except BaseException:
+        # No handle exists yet for the caller to revert with: put back every
+        # stream this call wrote or was writing, then let the error out.
+        for storage in prior_storage[:written]:
+            restore_stream_storage(doc, storage)
+        raise
     logger.debug(
         "apply_patchset: page=%s streams=%s replacements=%s",
         patchset.page_xref,

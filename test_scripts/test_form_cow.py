@@ -175,6 +175,15 @@ def test_canary_a_tenth_of_a_point_fails_the_oracle(tmp_path):
         _assert_matches(edited, case.expected(twins.symbol(shift={1: (x + 0.1, y), 2: (x + 0.1, y)})), before, tmp_path)
 
 
+def test_a_configured_renderer_that_is_gone_fails_and_is_not_skipped(monkeypatch, tmp_path):
+    """``None`` means not installed, and skips; a ``PDF_EDITOR_PDFTOPPM`` that names no file is a fault of the set-up."""
+    gone = str(tmp_path / "gone" / "pdftoppm.exe")
+    monkeypatch.setenv("PDF_EDITOR_PDFTOPPM", gone)
+    assert oracle.pdftoppm() == gone
+    with pytest.raises(FileNotFoundError):
+        oracle.render_poppler(twins.CASES[0].spec.build(), tmp_path / "render", page=0)
+
+
 # ------------------------------------------------------------------------------------------------- refusals
 
 

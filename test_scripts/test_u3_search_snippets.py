@@ -1,8 +1,8 @@
-"""A page with many search hits is interpreted once for all its context snippets (U3).
+"""Search snippets: whole words of the hit's own text line, from the one interpretation the search makes.
 
-Each hit re-interpreted the whole page to read the few words around it: on a 402-page file 6486
-hits took 6 s, on a dense CAD page a third of a second each.  The snippets must stay exactly the
-text the per-hit extraction gave.
+A snippet used to be the text inside a box around the hit: it cut the words beside the hit into
+letters with runs of blanks and mixed in slices of the lines above and below.  Before U3 each hit
+also interpreted the whole page again (402-page file, 6486 hits: 6 s).
 """
 from __future__ import annotations
 
@@ -18,13 +18,12 @@ from model.tools.search_tool import SearchTool
 NEEDLE = "the"
 
 
-def _reference(page: fitz.Page, page_num: int) -> list[tuple[int, str, fitz.Rect]]:
-    """The per-hit extraction the snippets are defined by."""
-    out = []
-    for hit in visible_search(page, NEEDLE):
-        text = page.get_text("text", clip=hit + (-10, -5, 10, 5), sort=True)
-        out.append((page_num, text.strip().replace("\n", " "), hit))
-    return out
+def _line_texts(page: fitz.Page) -> list[str]:
+    """Every text line of the page, words parted by one space."""
+    lines: dict[tuple[int, int], list[str]] = {}
+    for word in page.get_text("words"):
+        lines.setdefault((word[5], word[6]), []).append(word[4])
+    return [" ".join(words) for words in lines.values()]
 
 
 def _lines(page: fitz.Page, count: int = 20) -> None:
@@ -117,20 +116,58 @@ CASES: list[Callable[[fitz.Document], None]] = [
 
 
 @pytest.mark.parametrize("build", CASES, ids=lambda f: f.__name__.strip("_"))
-def test_snippets_equal_the_per_hit_extraction(build) -> None:
+def test_snippets_are_whole_words_of_the_hits_own_line(build) -> None:
     doc = fitz.open()
     try:
         build(doc)
         doc = fitz.open("pdf", doc.tobytes())
         hits = 0
         for index in range(len(doc)):
-            expected = _reference(doc[index], index + 1)
-            assert SearchTool.search_page_in_doc(doc, index + 1, NEEDLE) == expected
+            found = SearchTool.search_page_in_doc(doc, index + 1, NEEDLE)
+            assert [(page, rect) for page, _, rect in found] == [(index + 1, r) for r in visible_search(doc[index], NEEDLE)]
+            lines = [f" {line} " for line in _line_texts(doc[index])]
+            for _, context, _ in found:
+                assert NEEDLE in context.lower()
+                assert any(f" {context.strip('…')} " in line for line in lines), context
             assert doc[index].rotation == fitz.open("pdf", doc.tobytes())[index].rotation
-            hits += len(expected)
+            hits += len(found)
         assert hits >= 2
     finally:
         doc.close()
+
+
+def _snippets(texts: list[str], needle: str, fontname: str = "helv") -> list[str]:
+    """The snippets of ``needle`` on a page with one line per text."""
+    with fitz.open() as doc:
+        page = doc.new_page(width=1800)
+        for row, text in enumerate(texts):
+            page.insert_text((40, 60 + 12 * row), text, fontsize=11, fontname=fontname)
+        return [context for _, context, _ in SearchTool.search_page_in_doc(doc, 1, needle)]
+
+
+def test_close_lines_do_not_leak_into_a_snippet() -> None:
+    assert _snippets(["above it all", "see the end", "below it all"], "the") == ["see the end"]
+
+
+def test_a_long_line_is_cut_between_words_around_the_match() -> None:
+    before, after = "alpha beta gamma delta " * 4, " one two three four five" * 6
+    (context,) = _snippets([before + "needle" + after], "needle")
+    assert context.startswith("…") and context.endswith("…")
+    assert len(context) <= 82
+    assert context.index("needle") <= 21  # a narrow results list still shows it
+    assert set(context.strip("…").split()) <= set((before + "needle" + after).split())
+
+
+def test_a_line_without_spaces_is_centred_on_each_match() -> None:
+    line = "壹貳參肆伍陸柒捌玖拾" * 4 + "搜尋" + "甲乙丙丁戊己庚辛壬癸" * 7 + "搜尋" + "子丑寅卯辰巳午未申酉" * 2
+    first, second = _snippets([line], "搜尋", "china-t")
+    assert "拾搜尋甲" in first and "癸搜尋子" in second
+    assert "癸搜尋子" not in first
+
+
+def test_a_match_over_several_words_keeps_them_all() -> None:
+    assert _snippets(["please find  these words here"], "find these") in ([], ["please find these words here"])
+    assert _snippets(["please find these words here"], "find these") == ["please find these words here"]
 
 
 def test_a_page_is_interpreted_once_for_all_its_snippets(monkeypatch) -> None:
@@ -157,21 +194,6 @@ def test_a_page_is_interpreted_once_for_all_its_snippets(monkeypatch) -> None:
         hits = SearchTool.search_page_in_doc(doc, 1, NEEDLE)
 
         assert len(hits) >= 40
-        assert len(runs) <= 2  # the search itself, and one recording for every snippet
-    finally:
-        doc.close()
-
-
-def test_a_page_that_cannot_be_recorded_still_gives_its_snippets(monkeypatch) -> None:
-    doc = fitz.open()
-    try:
-        _lines(doc.new_page())
-        expected = _reference(doc[0], 1)
-
-        def refuse(*_args, **_kwargs):
-            raise RuntimeError("no display list")
-
-        monkeypatch.setattr(fitz.mupdf, "fz_new_list_device", refuse)
-        assert SearchTool.search_page_in_doc(doc, 1, NEEDLE) == expected
+        assert runs == ["get_textpage"]  # the search itself; the snippets read its text page
     finally:
         doc.close()

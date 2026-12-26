@@ -38,8 +38,6 @@ MATRIX = (
     ("test-colored-background.pdf", 0), (LAYOUT, 0),
 )
 EDIT_MODES = ("word", "paragraph")
-#: The recorded freeze of the large-document search is 2 to 3 s; past this it has got worse.
-LARGE_SEARCH_FREEZE_CEILING_MS = 4500
 
 _EDIT_MODE_COMBO = (
     "[c for c in view.findChildren(W.QComboBox) if c.isVisible()"
@@ -50,7 +48,6 @@ _ANNOTS = "[[x.type[1], [round(v) for v in x.rect], (x.info.get('content') or ''
 _PAGES = "len(model.doc)"
 _IMAGES = "len(model.doc[0].get_images())"
 _IMAGE_BOXES = "[list(b) for x in model.doc[0].get_images() for b in model.doc[0].get_image_rects(x[0])]"
-_UNDO_ON = "view._action_undo.isEnabled()"
 
 
 class MissingFixture(Exception):
@@ -310,8 +307,6 @@ def search(app: App, r: Recorder, fx: Fixtures) -> None:
     middle = sorted(worsts)[1]
     r.check("large_document_stays_responsive", middle <= 1000,
             f"longest freeze of each of three searches {worsts} ms, middle {middle} ms")
-    r.check("large_document_freeze_not_worse", middle <= LARGE_SEARCH_FREEZE_CEILING_MS,
-            f"middle {middle} ms of {worsts}; the recorded gap is 2 to 3 s, the ceiling {LARGE_SEARCH_FREEZE_CEILING_MS} ms")
 
 
 def _pick_word(app: App, page: int) -> list[Any] | None:
@@ -706,7 +701,7 @@ def file_ops(app: App, r: Recorder, fx: Fixtures) -> None:
     r.check("watermark_undo_removes_it", app.ev(marks) == 0 and len(_annots(app)) == annots,
             f"after Ctrl+Z: {app.ev(marks)} watermark(s), {len(_annots(app))} of {annots} annotations left")
 
-    if not app.ev(_UNDO_ON) and "已修改" not in app.ev("view.status_bar.currentMessage()"):
+    if not app.ev("model.has_unsaved_changes()"):  # the undone watermark leaves the document as it was saved
         _draw_rectangle(app, 350, 320, 450, 380)
     app.focus_page_area()
     app.key("alt+f4", 1.2)

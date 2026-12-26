@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fitz
+from PySide6.QtWidgets import QStyledItemDelegate
 
 from view.pdf_view import PDFView
 
@@ -51,6 +52,46 @@ def test_enter_does_not_navigate_while_results_are_streaming(qapp) -> None:
         assert searches == ["needle"]
         assert jumps == []
         assert view.search_status_label.text() == "搜尋中..."
+    finally:
+        view.close()
+        view.deleteLater()
+
+
+def test_streamed_results_do_not_measure_every_earlier_row_again(qapp) -> None:
+    """6486 hits in 402 batches measured 1.3 million rows: the window stood still for up to 5 s."""
+
+    class CountingDelegate(QStyledItemDelegate):
+        measured = 0
+
+        def sizeHint(self, option, index):  # noqa: N802 (Qt override)
+            CountingDelegate.measured += 1
+            return super().sizeHint(option, index)
+
+    view = PDFView()
+    delegate = CountingDelegate()
+    try:
+        rows = view.search_results_list
+        rows.setItemDelegate(delegate)
+        for page in range(1, 101):
+            view.append_search_results([(page, f"hit {n}", fitz.Rect(0, 0, 9, 9)) for n in range(10)])
+            rows.doItemsLayout()  # what the event loop does between two batches
+        assert rows.count() == len(view.current_search_results) == 1000
+        assert CountingDelegate.measured < 1000  # about 50 000 when each batch measures every row
+    finally:
+        view.search_results_list.setItemDelegate(QStyledItemDelegate(view.search_results_list))
+        view.close()
+        view.deleteLater()
+
+
+def test_a_result_row_shows_the_snippet_as_the_model_gave_it(qapp) -> None:
+    view = PDFView()
+    try:
+        view.append_search_results([(3, "…the <b>words</b> beside it", fitz.Rect(0, 0, 9, 9))])
+        view.display_search_results([*view.current_search_results, (4, "short", fitz.Rect(0, 0, 9, 9))])
+        first, second = (view.search_results_list.item(i) for i in range(2))
+        assert first.text() == "頁 3: …the <b>words</b> beside it"
+        assert second.text() == "頁 4: short" and second.toolTip() == "short"
+        assert "&lt;b&gt;" in first.toolTip()  # document text is never read as markup
     finally:
         view.close()
         view.deleteLater()

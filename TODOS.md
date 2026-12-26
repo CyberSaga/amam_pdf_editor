@@ -1,8 +1,12 @@
 # TODOS
 
+## 2026-12-26 Editing coverage and interaction checks
+- [ ] Repeat the seven-document GUI sample after integration. Record word and paragraph edits separately (previously 3/7 and 0/7), verify saved output after reopening, and report explicit text reconstruction separately. Keep source identification and write safety checks intact.
+- [ ] Recheck large-file search pauses, preview text, first-drag copy, Ctrl+Z after page navigation, and Undo/Redo visibility at narrow window widths.
+
 ## 2026-12-23 Saving a very large file freezes the window (OA-20261223-03 = A: known limit, separate task)
 - [ ] Save As of the 334k-xref file (1,310 pages) keeps the window from repainting for 1.4 to 2.1 s, with or without a vector delete; hvac-dwg 0.20 s. Cause (profile, D65): three native `pdf_save_document` calls in a row inside `PDFModel.save_as`, about 0.67 s each. Every document uses this path, so a change (letting the window repaint between the three writes, or writing less often) needs its own design, tests for a handler running in between, and review.
-- [ ] The toolbar button 編輯向量物件 shows text while its neighbours show icons (seen in the real window, 12-23).
+- [ ] The toolbar button 編輯向量物件 shows text while its neighbours show icons (seen in the real window, 12-23). 12-26 working tree: `view/icons.py` maps it to `35_編輯向量物件.png` (the PNG is untracked, not committed); the real-window check is still owed.
 
 ## 2026-12-19 Write gate: reads that write the live handle (plans/doc-mutation-gate-proposal.md §9.1; text-fidelity scope)
 - [ ] `model/page_content_text.py` `content_textpage` sets a rotated page's rotation to 0 and back on the LIVE page: page object text ends identical, but `doc.is_dirty` flips False -> True (B7 step 7, D63: with an inherited or non-normal `/Rotate` the entry itself comes back REWRITTEN; kept out of an unpublished vector transaction by `ensure_page_index_built`'s deferral, D62). Reached from `ensure_page_index_built`, `get_text_selection_lines`, `get_char_context_at_point` and the view's `_prewarm_step`. Fix in text-fidelity scope (read `.agents/skills/pdf-text-fidelity/SKILL.md`): extract the unrotated text without touching the live page (for example on an isolated copy, or by undoing the rotation in coordinates). Pinned by `test_scripts/test_write_guard.py::test_a_read_that_writes_the_live_handle_is_a_finding_and_flips_is_dirty`; when fixed, flip that pin and drop the site from `_KNOWN_UNGATED_SITES` (lower `KNOWN_UNGATED_SITES_CEILING`). `model/text_commit/interpretation.py` `interpret_page` uses the same rotate-and-back pattern; its production callers are not measured yet.
@@ -222,7 +226,8 @@ Still open or owed:
   (page darkness 47.86 -> 11.08). The toolbar checkbox is one QAction for all tabs while the flags are per document.
   Intent is undocumented (FEATURES.md only says 'visibility toggle behavior'; the only test checks the flag bits; no decision
   covers it). Same-class audit: every other `AnnotationTool` write the controller performs goes through a `SnapshotCommand`
-  (`_record_annotation_mutation` and the `add_*` methods); the watermark mutators record no command either but keep a
+  (`_record_annotation_mutation` and the `add_*` methods); the watermark mutators recorded no command either (they do since
+  12-26: `model/watermark_history.py`, one `WatermarkCommand` per change) but keep a
   per-session modified flag in the tool (`has_unsaved_changes`), which the toggle lacks. Options: (A) a view-only
   preference, never written to the file (per-session state; hide at render time or restore the flags around every
   save/print/export; open sub-questions: which annotation kinds hide (today only Text/FreeText), whether print, the
@@ -641,6 +646,25 @@ mother plan section 6. Line numbers are as of the part-5 working tree.
   under the T16-4X glyph-coverage umbrella. Repro: open `test_files/test-complexed-layout.pdf` (a
   copy), edit one character of the first span, Apply: refused `no_source_match`. No `case_id` is
   added for it.
+- [ ] **Word edits the GUI matrix still refuses, measured 2026-12-26 (`text_matrix`, delete one character).**
+  One class is fixed (an unembedded simple font outside the attested families whose descriptor declares
+  Latin text, `issue18208.pdf` Calibri: the codes the bound show already paints now count as glyph evidence,
+  `test_text_commit_painted_glyph_proof.py`; a font with no such declaration refuses as before, the
+  `test_text_commit_widths_hardening.py` pins are untouched). Three classes are left; none is a binding
+  tolerance to loosen:
+  - the word is only part of one show and its line holds several shows (`test-colored-background.pdf` p1
+    `Revit` inside `[(Rev)-2(it )-2(Pre)] TJ`): `evidence_mismatch`. The click-time group
+    (`source_run.group_page_runs`) proves show == whole line only; a show-sized group for part of a line
+    needs its own proof and an editor that shows the show's text;
+  - one glyph per `Tj` (`test-hierarchy-bookmarks.pdf` `user`) or a word split over two shows in two fonts
+    (`test-horizontal-texts.pdf` `young` = PMingLiU `y` + Aptos `oung `): `no_source_match`. Needs a
+    multi-show edit; the paragraph path (Tier 2R, flag off) commits these pages on the model entry;
+  - typing a character the show does not paint in such an unembedded font still refuses `encoding_failed`,
+    and the label reads 「原字型沒有這個字」 although the cause is that the font is not embedded (wording).
+  Seen on the same cells with the explicit rebuild: `test-horizontal-texts.pdf` re-sets the NEXT line
+  (`run or not run`, Aptos) in Helvetica because its box overlaps the 48 pt word; `issue18208.pdf` drops
+  opacity-0 text under the box. With the paragraph flag on, a Tier 2R refusal (`unproven_clip` on
+  `test-complexed-layout.pdf`) reaches only the log: the outcome chain shows the Tier 0 reason.
 
 ## 2026-09-21 三份 CAD 圖面擴充實證
 
@@ -1804,7 +1828,7 @@ needs the exact GUI selection to pin down.
 
 
 - [ ] Night run 2026-11-08: process mode is now the default (cores-based 1-3 workers); ops other than open/background/GUI stalls are NOT >=20% faster than 0663a1c (search/rotate/undo/delete/insert/save equal; save is native garbage=4, heavy first search 10.6 s); dense-page zoom >=150% misses 250 ms (HVAC p25 DPR1.5: 266-418 ms); clip tiles rejected again (HVAC non-image diff up to 14/255); cold open p95 ~1.0 s office, 1.05-1.3 s HVAC/heavy. See handoff section 10. Open: child-side search / operation host, single-page save-failure live check, run.bat launcher check, real printer.
-  2026-11-11: dense-page zoom >=150% at DPR 1.5 is recorded as a KNOWN MISS (owner decision); the target stays unmet, not waived. Heavy first search (`test-large-file.pdf`, 402 pages, query "the", 6486 hits): 15.1 s in a profile; about 8 s is the per-hit `page.get_text(clip=)` context snippet (6486 clipped text-page rebuilds), about 3.5 s the per-page search text page. A display-list shortcut is rejected in `model/page_content_text.py` (segmentation drift); a words-based snippet changes the snippet text. Needs an owner decision on lazy/capped snippets before any change.
+  2026-11-11: dense-page zoom >=150% at DPR 1.5 is recorded as a KNOWN MISS (owner decision); the target stays unmet, not waived. Heavy first search (`test-large-file.pdf`, 402 pages, query "the", 6486 hits): 15.1 s in a profile; about 8 s is the per-hit `page.get_text(clip=)` context snippet (6486 clipped text-page rebuilds), about 3.5 s the per-page search text page. A display-list shortcut is rejected in `model/page_content_text.py` (segmentation drift); a words-based snippet changes the snippet text. Needs an owner decision on lazy/capped snippets before any change. 2026-12-26: snippets are now whole words of the hit's own line, read from the search's text page (no second interpretation, no cap, every hit kept).
 
 ## 2026-11-07 security integration: unresolved findings and accepted residuals
 

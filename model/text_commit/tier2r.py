@@ -49,7 +49,7 @@ from model.text_commit.paragraph_source import (
     bind_paragraph,
     bind_target,
 )
-from model.text_commit.patch import SpliceError, StalePlanError, apply_patchset
+from model.text_commit.patch import AppliedPatch, SpliceError, StalePlanError, apply_patchset
 from model.text_commit.transforms import UnsupportedPageGeometryError, page_visual_frame
 
 logger = logging.getLogger(__name__)
@@ -461,10 +461,21 @@ def _commit(
         copy.close()
 
     page_before = donor_fonts.page_text(doc, page) if prepared.donors else ""
+    applied: AppliedPatch | None = None
 
     def take_back() -> None:
-        if prepared.donors:
-            donor_fonts.restore_page(doc, page, page_before)
+        """Undo all this commit wrote to ``doc``: the stream, then the page.
+
+        Every way out of the commit that is not a success comes through here,
+        whatever was raised and wherever: a patched stream is never left
+        behind for the caller to find (it has no handle to revert with).
+        """
+        try:
+            if applied is not None:
+                applied.revert(doc)
+        finally:
+            if prepared.donors:
+                donor_fonts.restore_page(doc, page, page_before)
 
     xrefs: dict[str, int] = {}
     absent = None
@@ -496,11 +507,9 @@ def _commit(
     except StalePlanError as exc:
         failure = str(exc)
     except BaseException:
-        applied.revert(doc)
         take_back()
         raise
     if failure is not None:
-        applied.revert(doc)
         take_back()
         logger.warning("tier2r live verification failed, reverted: %s", failure)
         return Refusal(RejectReason.TIER2R_COMMIT_FAILED, terminal=True)

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QTabBar, QToolBut
 
 from controller.pdf_controller import PDFController
 from model.pdf_model import PDFModel
+from test_scripts.qt_teardown import dispose_pdf_view
 from view.pdf_view import PDFView
 
 
@@ -314,6 +315,127 @@ def test_page_navigation_keys_remain_owned_by_text_inputs(qapp) -> None:
     finally:
         view.close()
         qapp.processEvents()
+
+
+def _view_with_undo(qapp) -> tuple[PDFView, list[str], list[int]]:
+    """An active window on page 3 of 5 with one document step to undo."""
+    view = PDFView(defer_heavy_panels=True)
+    undone: list[str] = []
+    jumps: list[int] = []
+    view.sig_undo.connect(lambda: undone.append("undo"))
+    view.sig_page_changed.connect(jumps.append)
+    view.show()
+    view.activateWindow()
+    view.total_pages = 5
+    view.current_page = 2
+    view._update_page_counter()
+    view.update_undo_redo_enabled(True, False)
+    view.page_number_input.setFocus()
+    _pump_events(60)
+    assert qapp.focusWidget() is view.page_number_input
+    return view, undone, jumps
+
+
+def test_page_jump_returns_the_keyboard_so_ctrl_z_undoes_the_document(qapp) -> None:
+    view, undone, jumps = _view_with_undo(qapp)
+    try:
+        box = view.page_number_input
+        box.selectAll()
+        QTest.keyClicks(box, "4")
+        QTest.keyClick(box, Qt.Key_Return)
+        assert jumps == [3]
+        assert qapp.focusWidget() in (view.graphics_view, view.graphics_view.viewport())
+
+        QTest.keyClick(qapp.focusWidget(), Qt.Key_Z, Qt.ControlModifier)
+        assert undone == ["undo"]
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_ctrl_z_while_typing_a_page_number_undoes_the_typing_only(qapp) -> None:
+    view, undone, jumps = _view_with_undo(qapp)
+    try:
+        box = view.page_number_input
+        box.end(False)
+        QTest.keyClicks(box, "9")
+        assert box.text() == "39"
+        QTest.keyClick(box, Qt.Key_Z, Qt.ControlModifier)
+        assert box.text() == "3"
+        assert undone == [] and jumps == []
+        assert qapp.focusWidget() is box
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_refused_page_number_keeps_the_focus_in_the_box(qapp) -> None:
+    view, _undone, jumps = _view_with_undo(qapp)
+    try:
+        box = view.page_number_input
+        box.selectAll()
+        QTest.keyClicks(box, "99")
+        QTest.keyClick(box, Qt.Key_Return)
+        assert jumps == []
+        assert box.text() == "3"
+        assert qapp.focusWidget() is box
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_right_toolbar_shows_undo_and_redo_at_every_full_width(qapp) -> None:
+    """重做 used to fall into the overflow: the group was capped below its own size hint."""
+    view = PDFView(defer_heavy_panels=True)
+
+    def check(width: int) -> None:
+        view.resize(width, 800)
+        _pump_events(60)
+        assert view.width() == width
+        shown = {
+            button.text(): button.isVisible()
+            for button in view.toolbar_right.findChildren(QToolButton)
+            if button.objectName() != "qt_toolbar_ext_button"
+        }
+        assert shown == {"復原": True, "重做": True}, width
+        overflow = view.toolbar_right.findChild(QToolButton, "qt_toolbar_ext_button")
+        assert overflow is None or not overflow.isVisible(), width
+        assert view.toolbar_right.mapTo(view, view.toolbar_right.rect().topRight()).x() < view.width()
+
+    try:
+        view.show()
+        for theme_id in ("alpine-snow", "ink-porcelain"):
+            view.apply_theme(theme_id, persist=False)
+            for width in (1920, 1280, 900):
+                check(width)
+            view.resize(480, 360)
+            _pump_events(60)
+            assert view.width() == 480 and not view.toolbar_right.isVisible()
+            check(1280)
+    finally:
+        view.apply_theme("alpine-snow", persist=False)
+        dispose_pdf_view(view)
+        qapp.setStyleSheet("")
+
+
+def test_every_ribbon_action_has_an_icon(qapp) -> None:
+    view = PDFView(defer_heavy_panels=True)
+    try:
+        actions = [action for toolbar in view._collect_toolbars() for action in toolbar.actions() if action.text()]
+        assert {"編輯向量物件", "標記線", "文件資訊"} <= {action.text() for action in actions}
+        assert [action.text() for action in actions if action.icon().isNull()] == []
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_status_bar_offers_no_ctrl_k_command(qapp) -> None:
+    """The hint named a quick-command box that does not exist."""
+    view = PDFView(defer_heavy_panels=True)
+    try:
+        view.total_pages = 5
+        view._update_status_bar()
+        message = view.status_bar.currentMessage()
+        assert "頁面 1/5" in message and "縮放" in message
+        assert "Ctrl+K" not in message
+    finally:
+        dispose_pdf_view(view)
 
 
 def test_recent_files_menu_marks_missing_entries_and_opens_available_paths(qapp) -> None:

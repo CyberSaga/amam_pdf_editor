@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import fitz
 
-from model.page_content_text import visible_clip_texts, visible_search
+from model.page_content_text import visible_search_contexts
 
 from .base import ToolExtension
 
@@ -27,12 +27,9 @@ class SearchTool(ToolExtension):
         results: list[tuple[int, str, object]] = []
         if not doc or page_num < 1 or page_num > len(doc):
             return results
-        page = doc[page_num - 1]
         # GATE16-1: hit rects of upside-down (180-degree) text stay on their ink.
-        hits = visible_search(page, query)
-        contexts = visible_clip_texts(page, [inst + (-10, -5, 10, 5) for inst in hits])
-        for inst, context in zip(hits, contexts, strict=True):
-            results.append((page_num, context.strip().replace("\n", " "), inst))
+        for rect, context in visible_search_contexts(doc[page_num - 1], query):
+            results.append((page_num, context, rect))
         return results
 
     def search_page(self, page_num: int, query: str) -> list[tuple[int, str, object]]:

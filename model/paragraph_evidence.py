@@ -15,7 +15,11 @@ import fitz
 from model.paragraph_grouping import PageEvidence, Rect, VisualLine
 from model.text_commit.fonts import DocumentFontRegistry
 from model.text_commit.page_pass import build_page_pass
-from model.text_commit.struct_owners import owner_chains, paragraph_owner
+from model.text_commit.struct_owners import (
+    StructureUnreadable,
+    owner_chains,
+    paragraph_owner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +89,14 @@ class _Owners:
             return self._by_place
         self._by_place = []
         doc = self._page.parent
-        chains = owner_chains(doc, self._page)
+        try:
+            chains = owner_chains(doc, self._page)
+        except StructureUnreadable as unreadable:
+            # Grouping then goes by geometry alone.  Nothing is written from
+            # here; an edit of such a paragraph asks the tree again and is
+            # refused (``paragraph_source._owners``).
+            logger.info("structure tree unreadable on page %s: %s", self._page.number, unreadable)
+            return self._by_place
         if not chains:
             return self._by_place
         analysis = build_page_pass(

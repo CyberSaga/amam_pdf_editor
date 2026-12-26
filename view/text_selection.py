@@ -23,21 +23,46 @@ exception-as-control-flow and unifies the two selection managers. Covered by
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import fitz
 import shiboken6
-from PySide6.QtCore import QPoint, QPointF, QRectF
-from PySide6.QtGui import QBrush, QColor, QPen
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF
+from PySide6.QtGui import QBrush, QColor, QMouseEvent, QPen
+from PySide6.QtWidgets import QApplication, QGraphicsView
 
 from model.object_requests import TEXT_LOOKUP_PENDING
+from utils.qt_deferred import call_later
 
 if TYPE_CHECKING:
-    from view.pdf_view import PDFView
+    from view.pdf_view import PDFView, PendingTextClick
 
 
 _NUMERIC_TOKEN_SEPARATORS = {".", ",", "/"}
+
+#: A browse drag on a page still being analysed waits this long for the text index; then it pans, so a
+#: page that takes seconds to analyse can still be moved.  An ordinary page is ready in about 150 ms.
+PENDING_DRAG_MS = 700
+
+
+@dataclass
+class _PendingDrag:
+    """A browse drag begun before the page's text index was ready: a selection if it began on text,
+    else a pan.  ``end`` is the pointer in page coordinates, so a zoom meanwhile does not move it."""
+
+    click: PendingTextClick
+    press: QMouseEvent
+    move: QMouseEvent | None = None
+    release: QMouseEvent | None = None
+    end: fitz.Point | None = None
+
+
+def _copy_mouse_event(event: QMouseEvent) -> QMouseEvent:
+    """``event`` as it is now: Qt reuses the object it delivered."""
+    return QMouseEvent(
+        event.type(), event.position(), event.globalPosition(), event.button(), event.buttons(), event.modifiers()
+    )
 
 
 def numeric_token_bounds(text: str, index: int) -> tuple[int, int] | None:
@@ -89,6 +114,7 @@ class TextSelectionManager:
         self._selected_text_from_drag = False
         self._text_selection_start_doc_point = None
         self._text_selection_extra_rect_items = []
+        self._pending_drag: _PendingDrag | None = None
 
     def _selected_text_has_context(self) -> bool:
         return bool(
@@ -193,6 +219,72 @@ class TextSelectionManager:
         # Live highlight should only appear after snapping to actual text bounds.
         self._text_selection_rect_item.setVisible(False)
         self._text_selection_extra_rect_items = []
+
+    def hold_pending_drag(self, click: PendingTextClick, event: QMouseEvent) -> None:
+        """Keep a browse press on a page still being analysed (``click`` is the view's record of it)."""
+        drag = self._pending_drag = _PendingDrag(click, _copy_mouse_event(event))
+        call_later(self._view, PENDING_DRAG_MS, lambda: self._pending_drag_timed_out(drag))
+
+    def _current_pending_drag(self) -> _PendingDrag | None:
+        """The held drag, unless something newer ended its press (the view forgot the click)."""
+        drag = self._pending_drag
+        if drag is not None and self._view._pending_text_click is not drag.click:
+            drag = self._pending_drag = None
+        return drag
+
+    def follow_pending_drag(self, event: QMouseEvent, scene_pos: QPointF) -> bool:
+        """Record a move or the release of the held drag; ``False`` when the event is not part of one."""
+        drag = self._current_pending_drag()
+        if drag is None or drag.release is not None:
+            return False
+        page_idx = drag.click.page_num - 1
+        end_idx, end = self._view._scene_pos_to_page_and_doc_point(
+            self._view._clamp_scene_point_to_page(scene_pos, page_idx)
+        )
+        if end_idx == page_idx:
+            drag.end = fitz.Point(end)
+        if event.type() == QEvent.Type.MouseButtonRelease:
+            drag.release = _copy_mouse_event(event)
+        else:
+            drag.move = _copy_mouse_event(event)
+        return True
+
+    def resolve_pending_drag(self, click: PendingTextClick) -> None:
+        """The page's index is ready: the held drag selects from its press to where the pointer is now."""
+        drag, self._pending_drag = self._pending_drag, None
+        if drag is None or drag.click is not click:
+            return
+        page_idx = click.page_num - 1
+
+        def scene(point: fitz.Point) -> QPointF:
+            return self._view._doc_rect_to_scene_rect(page_idx, fitz.Rect(point, point)).topLeft()
+
+        start = scene(fitz.Point(click.x, click.y))
+        self._view._start_text_selection(start, page_idx)
+        if not self._text_selection_active:
+            self._pan_with(drag)
+            return
+        end = start if drag.end is None else scene(drag.end)
+        if drag.release is not None:
+            self._view._finalize_text_selection(end)
+        elif drag.end is not None:
+            self._view._update_text_selection(end, force=True)
+
+    def _pending_drag_timed_out(self, drag: _PendingDrag) -> None:
+        if self._current_pending_drag() is not drag:
+            return
+        self._pending_drag = None
+        self._view._pending_text_click = None
+        self._pan_with(drag)
+
+    def _pan_with(self, drag: _PendingDrag) -> None:
+        """Give the held events to the canvas, whose hand drag pans the page."""
+        canvas = self._view.graphics_view
+        QGraphicsView.mousePressEvent(canvas, drag.press)
+        if drag.move is not None:
+            QGraphicsView.mouseMoveEvent(canvas, drag.move)
+        if drag.release is not None:
+            QGraphicsView.mouseReleaseEvent(canvas, drag.release)
 
     def _update_text_selection(self, scene_pos: QPointF, force: bool = False) -> None:
         if not self._text_selection_active or self._text_selection_page_idx is None:

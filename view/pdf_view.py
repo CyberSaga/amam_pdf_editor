@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QStackedWidget,
@@ -572,9 +573,10 @@ def __getattr__(name: str) -> object:
 
 @dataclass(frozen=True)
 class PendingTextClick:
-    """A text-edit press whose page text index is still being built (A6, D-A6-9): data, not a
-    replay of the event.  ``x``/``y`` are the press in visual page coordinates; ``generation`` is
-    the view's ``_text_click_generation`` at the press."""
+    """A text-edit or browse press whose page text index is still being built (A6, D-A6-9): data, not
+    a replay of the event.  ``x``/``y`` are the press in visual page coordinates; ``generation`` is
+    the view's ``_text_click_generation`` at the press.  The drag that follows a browse press is held
+    by ``TextSelectionManager``."""
 
     page_num: int
     x: float
@@ -1820,9 +1822,8 @@ class PDFView(QMainWindow):
 
         bar_layout.addWidget(self.toolbar_tabs, 1)  # 讓分頁區優先取得水平空間
         # Fixed right section: 頁 X / Y, Zoom, 適應畫面, 復原, 重做
-        # 根因 1 排除：放寬上限，避免整區過窄導致 QToolBar 溢出（»）
+        # No width cap: any fixed number is too small for some font or theme and pushes 重做 into the overflow (»).
         right_widget = QWidget()
-        right_widget.setMaximumWidth(520)
         right_layout = QHBoxLayout(right_widget)
         right_layout.setContentsMargins(0, 0, 0, 0)
         self.page_counter_label = QLabel("頁 1 / 1")
@@ -1868,8 +1869,8 @@ class PDFView(QMainWindow):
         self.toolbar_right.setIconSize(QSize(12, 12))
         self.toolbar_right.addAction(self._action_undo_right)
         self.toolbar_right.addAction(self._action_redo_right)
-        # 根因 3 排除：確保「復原」「重做」兩顆按鈕都有空間，不進溢出選單
-        self.toolbar_right.setMinimumWidth(100)
+        # Fixed = always the size hint, so both buttons fit whatever the font and theme; the ribbon gives way instead.
+        self.toolbar_right.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         right_layout.addWidget(self.toolbar_right)
         bar_layout.addWidget(right_widget)
         bar_layout.addSpacing(12)
@@ -2166,6 +2167,9 @@ class PDFView(QMainWindow):
         self.search_input.returnPressed.connect(self._trigger_search)
         self.search_status_label = QLabel("找到 0 個結果")
         self.search_results_list = QListWidget()
+        # One measured row for all: otherwise each page of hits lays every earlier row out again, and a
+        # search with thousands of hits stops the window for seconds.  A cut-off row has its tooltip.
+        self.search_results_list.setUniformItemSizes(True)
         self.search_results_list.itemClicked.connect(self._on_search_result_clicked)
         nav_layout = QHBoxLayout()
         self.prev_btn = QPushButton("上一個")
@@ -2903,7 +2907,7 @@ class PDFView(QMainWindow):
             stacked.setCurrentWidget(page_info_card)
 
     def _update_status_bar(self):
-        """更新狀態列：已修改、模式、快捷鍵、頁/縮放；搜尋模式時顯示找到 X 個結果 • 按 Esc 關閉搜尋."""
+        """更新狀態列：已修改、模式、頁/縮放；搜尋模式時顯示找到 X 個結果 • 按 Esc 關閉搜尋."""
         if getattr(self, "_status_bar_override_message", None):
             self.status_bar.showMessage(self._status_bar_override_message)
             return
@@ -2922,7 +2926,6 @@ class PDFView(QMainWindow):
         if total > 0:
             parts.append(f"頁面 {cur + 1}/{total}")
         parts.append(f"縮放 {int(scale * 100)}%")
-        parts.append("Ctrl+K 快速指令")
         if getattr(self, "status_bar", None):
             self.status_bar.showMessage(" • ".join(parts))
 
@@ -3345,6 +3348,8 @@ class PDFView(QMainWindow):
             self._update_page_counter()
             return
         self.sig_page_changed.emit(page_num - 1)
+        # A finished jump hands the keyboard back: a focused QLineEdit claims Ctrl+Z for its own text.
+        self._focus_page_canvas()
 
     def _handle_canvas_navigation_key(self, event) -> bool:
         if self.current_mode != "browse" or self.text_editor or self._is_scene_focus_within_editor():
@@ -4808,7 +4813,18 @@ class PDFView(QMainWindow):
                 except Exception:
                     info = None
                 if info is TEXT_LOOKUP_PENDING:
-                    info = None  # a miss; the controller says why, nothing replays
+                    # Text or empty page is not known yet: hold the drag until the index is ready.
+                    self._clear_text_selection()
+                    self._pending_text_click = PendingTextClick(
+                        page_num=page_idx + 1,
+                        x=float(doc_point.x),
+                        y=float(doc_point.y),
+                        mode="browse",
+                        generation=self._text_click_generation,
+                    )
+                    self._ensure_text_selection_manager().hold_pending_drag(self._pending_text_click, event)
+                    event.accept()
+                    return
                 if info:
                     self._start_text_selection(scene_pos, page_idx)
                     event.accept()
@@ -5047,6 +5063,11 @@ class PDFView(QMainWindow):
                 return
             if self._text_selection_active:
                 self._update_text_selection(scene_pos)
+                event.accept()
+                return
+            if self._pending_text_click is not None and self._ensure_text_selection_manager().follow_pending_drag(
+                event, scene_pos
+            ):
                 event.accept()
                 return
             if event.buttons() & Qt.LeftButton:
@@ -5501,6 +5522,10 @@ class PDFView(QMainWindow):
             return
         if pending.generation != self._text_click_generation or pending.mode != self.current_mode:
             self._pending_text_click = None  # stale: never replayed
+            return
+        if pending.mode == "browse":
+            self._pending_text_click = None
+            self._ensure_text_selection_manager().resolve_pending_drag(pending)
             return
         if self.text_editor:
             self._pending_text_click = None  # an editor is active: leave its target and input alone
@@ -6390,6 +6415,14 @@ class PDFView(QMainWindow):
         if self.current_mode == 'browse' and event.button() == Qt.LeftButton and self._text_selection_active:
             scene_pos = self._event_scene_pos(event)
             self._finalize_text_selection(scene_pos)
+            event.accept()
+            return
+        if (
+            self.current_mode == 'browse'
+            and event.button() == Qt.LeftButton
+            and self._pending_text_click is not None
+            and self._ensure_text_selection_manager().follow_pending_drag(event, self._event_scene_pos(event))
+        ):
             event.accept()
             return
 
@@ -7299,8 +7332,12 @@ class PDFView(QMainWindow):
         has_results = bool(results)
         self.prev_btn.setEnabled(has_results)
         self.next_btn.setEnabled(has_results)
+        self._add_search_result_rows(results)
+
+    def _add_search_result_rows(self, results: list[tuple[int, str, fitz.Rect]]) -> None:
         for page_num, context, rect in results:
-            item = QListWidgetItem(f"頁 {page_num}: {context[:80]}...")
+            item = QListWidgetItem(f"頁 {page_num}: {context}")
+            item.setToolTip(plain_text(context))
             item.setData(Qt.UserRole, (page_num, rect))
             self.search_results_list.addItem(item)
 
@@ -7309,10 +7346,7 @@ class PDFView(QMainWindow):
             self.current_search_results = list(self.current_search_results) + list(results)
             return
         self.current_search_results = list(self.current_search_results) + list(results)
-        for page_num, context, rect in results:
-            item = QListWidgetItem(f"頁 {page_num}: {context[:80]}...")
-            item.setData(Qt.UserRole, (page_num, rect))
-            self.search_results_list.addItem(item)
+        self._add_search_result_rows(results)
 
     def _annotation_at_scene_pos(self, scene_pos: QPointF) -> dict | None:
         try:

@@ -50,7 +50,7 @@ from model.object_requests import (
     ResizeObjectRequest,
     RotateObjectRequest,
 )
-from model import ocr_history, pdf_optimizer, table_objects, text_index_jobs
+from model import ocr_history, pdf_optimizer, table_objects, text_index_jobs, watermark_history
 from model.content_scan import INLINE_REFUSED
 from model.pdf_model import (
     DamagedSessionSaveError,
@@ -5915,6 +5915,8 @@ class PDFController:
             if is_structural:
                 self.load_annotations()
                 self._schedule_stale_index_drain()
+        elif getattr(cmd, "changes_watermarks", False) is True:
+            self._redraw_watermarks()
         else:
             # 精準刷新：找出受影響的頁碼
             if hasattr(cmd, '_page_num'):
@@ -7084,36 +7086,54 @@ class PDFController:
         if not self.model.doc:
             show_error(self.view, "沒有開啟的 PDF 文件")
             return
-        try:
-            self.model.tools.watermark.add_watermark(pages, text, angle, opacity, font_size, color, font, offset_x, offset_y, line_spacing)
-            self._invalidate_active_render_state()
-            self._rebuild_continuous_scene(self.view.current_page)
-            self.load_watermarks()
+        if self._change_watermarks("新增", text, lambda: self.model.tools.watermark.add_watermark(
+            pages, text, angle, opacity, font_size, color, font, offset_x, offset_y, line_spacing,
+        )):
             self.view._show_watermark_panel()
-            self._refresh_document_tabs()
-        except Exception as e:
-            logger.error(f"新增浮水印失敗: {e}")
-            show_error(self.view, f"新增浮水印失敗: {e}")
 
     def update_watermark(self, wm_id: str, pages: list, text: str, angle: float, opacity: float, font_size: int, color: tuple, font: str, offset_x: float = 0, offset_y: float = 0, line_spacing: float = 1.3):
         """更新浮水印"""
         if not self.model.doc:
             return
-        if self.model.tools.watermark.update_watermark(wm_id, text=text, pages=pages, angle=angle, opacity=opacity, font_size=font_size, color=color, font=font, offset_x=offset_x, offset_y=offset_y, line_spacing=line_spacing):
-            self._invalidate_active_render_state()
-            self._rebuild_continuous_scene(self.view.current_page)
-            self.load_watermarks()
-            self._refresh_document_tabs()
+        self._change_watermarks("更新", text, lambda: self.model.tools.watermark.update_watermark(
+            wm_id, text=text, pages=pages, angle=angle, opacity=opacity, font_size=font_size, color=color, font=font,
+            offset_x=offset_x, offset_y=offset_y, line_spacing=line_spacing,
+        ))
 
     def remove_watermark(self, wm_id: str):
         """移除浮水印"""
         if not self.model.doc:
             return
-        if self.model.tools.watermark.remove_watermark(wm_id):
-            self._invalidate_active_render_state()
+        text = next((wm["text"] for wm in self.get_watermarks() if wm.get("id") == wm_id), "")
+        self._change_watermarks("移除", text, lambda: self.model.tools.watermark.remove_watermark(wm_id))
+
+    def _change_watermarks(self, action: str, text: str, change: Callable[[], object]) -> bool:
+        """One watermark change as one undo step, then the refresh.  False: nothing changed (told when it failed)."""
+        words = " ".join(text.split())
+        preview = words[:20] + "..." if len(words) > 20 else words
+        try:
+            done = watermark_history.record_change(self.model, f"{action}浮水印 '{preview}'", change)
+        except WriteGateBusy:
+            raise  # ``_live_only`` says the busy sentence
+        except Exception as e:
+            logger.error(f"{action}浮水印失敗: {e}")
+            show_error(self.view, f"{action}浮水印失敗: {e}")
+            return False
+        if done is False:
+            return False
+        self._invalidate_active_render_state()
+        self._redraw_watermarks()
+        self._update_undo_redo_tooltips()
+        return True
+
+    def _redraw_watermarks(self) -> None:
+        """After a change of the watermark list, its undo or its redo: every page may look different, none has another
+        size, and the user stays where they are."""
+        if self.view.continuous_pages:
             self._rebuild_continuous_scene(self.view.current_page)
-            self.load_watermarks()
-            self._refresh_document_tabs()
+        else:
+            self.show_page(self.view.current_page)
+        self.load_watermarks()
 
     def load_watermarks(self):
         """Load watermark list and update view."""

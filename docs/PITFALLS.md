@@ -375,8 +375,8 @@
 
 **Area:** `view/pdf_view.py` — right toolbar  
 **Symptom:** Redo button hidden behind `»` overflow; increasing right margin does not help.  
-**Cause:** `setMaximumWidth(320)` on the right block too small; stretch widget squeezes the toolbar to minimum.  
-**Fix:** `setMaximumWidth(420)`; remove stretch widget from `right_layout`; add `toolbar_right.setMinimumWidth(100)`.  
+**Cause:** a fixed `setMaximumWidth` on the right block (320, then 420, then 520) is smaller than its size hint for some font or theme, and the layout then shrinks the toolbar to its explicit minimum (100).  
+**Fix:** no width cap and no explicit minimum: `toolbar_right` has a `Fixed` horizontal size policy, so it is always as wide as its size hint and the ribbon gives way. No stretch widget in `right_layout`.  
 **File:** `view/pdf_view.py`
 
 ---
@@ -2221,3 +2221,10 @@ make it a named function the whole pipeline consults, not a local of stage one.
 - Cause: the writer prints integral reals as integers; D23's canonical-text exactness compares printed text, which is `/LC 1` on both sides, so it cannot see it
 - Fix: not fixed (TODOS, owner). Never normalise 1.0 to 1 in the resolver (it would be wrong for the source). A page that hits it is bytes-only until a rescan, logged
 - File: model/vector_paths/extgstate.py, test_scripts/test_vector_extgstate_wiring.py
+
+## A background PyMuPDF loop freezes the GUI thread unless it pauses, and a growing `QListWidget` re-measures every row
+- Area: Controller + View, search (`_SearchWorker`, `search_results_list`), any worker thread that loops over PyMuPDF calls
+- Symptom: searching a 402-page file (6486 hits) froze the window for up to 5 s offscreen, 1.7 to 2.5 s in the real window, although the search ran on a worker thread. Timing each part alone showed no stall.
+- Cause: (1) a `QListWidget` lays out all its rows after every batch added: 402 batches cost 6.2 s, 0.5 s with uniform sizes. (2) PyMuPDF holds the GIL through every call; the GUI thread needs the GIL many times per event-loop turn (event filters, slots) and each time waits out one whole call of the worker.
+- Fix: `setUniformItemSizes(True)` (rows are then as wide as the first one, so give a row that may be cut off a tooltip) and a real pause of 2 ms after each page; `time.sleep(0)` is not enough. Measure with a GUI-thread timer while the real worker runs.
+- File: controller/search_coordinator.py (`PAGE_YIELD_SECONDS`), view/pdf_view.py, test_scripts/test_search_enter_navigation.py, test_scripts/test_search_worker_flow.py

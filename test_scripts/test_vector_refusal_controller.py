@@ -28,7 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import main  # noqa: E402
 from controller import pdf_controller as controller_module  # noqa: E402
-from controller.object_op_refusals import REASON_SENTENCES, history_refusal_sentence  # noqa: E402
+from controller.object_op_refusals import REASON_SENTENCES, history_refusal_sentence, vector_refusal_sentence  # noqa: E402
 from controller.vector_edit_coordinator import VectorEditCoordinator  # noqa: E402
 from model import doc_bytes  # noqa: E402
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused  # noqa: E402
@@ -404,6 +404,26 @@ def test_every_refusal_code_reaches_the_user_as_its_own_sentence(qapp, monkeypat
         _close(view, model, qapp)
 
 
+def test_a_move_refused_by_the_model_toasts_the_move_wording(qapp, monkeypatch, tmp_path):
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_MOVE", "1")
+    controller, view, model, errors, toasts = _start(qapp, monkeypatch, tmp_path)
+    try:
+        token = _select(qapp, view, SQUARE)
+
+        def refused(plan, token_, **_kw):
+            model.last_object_op_refusal = ObjectOpRefused(ObjectOpRefusal.VECTOR_MEMORY)
+            return None
+
+        monkeypatch.setattr(model, "plan_vector_move", lambda *_a: object())
+        monkeypatch.setattr(model, "record_vector_delete", refused)
+        toasts.clear()
+        controller._on_vector_move(token, 10.0, 0.0)
+        assert toasts == [vector_refusal_sentence(ObjectOpRefusal.VECTOR_MEMORY, moving=True)]
+        assert "沒有移動" in toasts[0] and errors == []
+    finally:
+        _close(view, model, qapp)
+
+
 def test_the_sentences_are_the_contracts_word_for_word():
     """The other tests import the table, so a changed sentence would pass them (verification review, item 9).  These are
     the sentences of plans/vector-delete-ui-acceptance.md and OA-20261220-01."""
@@ -420,6 +440,17 @@ def test_the_sentences_are_the_contracts_word_for_word():
         assert said[r.VECTOR_HISTORY_DISK] == f"無法{verb}這一步：暫存空間不足或無法寫入，文件沒有變更。"
         assert said[r.VECTOR_HISTORY_STALE] == "文件剛有變動，這一步沒有執行，請再按一次。"
         assert said[r.VECTOR_HISTORY_MEMORY] == "記憶體不足，這一步沒有執行，文件沒有變更。"
+
+
+def test_a_refused_move_says_it_did_not_move():
+    r = ObjectOpRefusal
+    assert vector_refusal_sentence(r.VECTOR_MEMORY, moving=True) == "記憶體不足，選取的線條沒有移動，選取仍保留，可以稍後再試一次。"
+    assert vector_refusal_sentence(r.VECTOR_DISK_FULL, moving=True) == (
+        "暫存空間不足或無法寫入，選取的線條沒有移動；選取仍保留，釋出磁碟空間後可以再試一次。"
+    )
+    for code in r:
+        assert vector_refusal_sentence(code, moving=False) == REASON_SENTENCES[code], code
+        assert "沒有刪除" not in vector_refusal_sentence(code, moving=True), code
 
 
 # ---- (4) end to end: a FILE-rung delete, then Undo and Redo, through the controller ------------------------------------

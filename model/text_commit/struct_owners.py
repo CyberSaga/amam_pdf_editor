@@ -3,6 +3,10 @@
 Read-only.  ``owner_chains`` walks from every MCID of one page up to the root
 of the structure tree.  Nothing is cached: the walk is also what the plan token
 folds (``closure_digest``), so a stale answer would defeat its purpose.
+
+"Nobody owns this text" is an answer only a tree that was read can give.  A
+page tied to a tree of which a needed part cannot be read raises
+:class:`StructureUnreadable`; an empty or a shortened answer never stands for it.
 """
 from __future__ import annotations
 
@@ -44,6 +48,18 @@ class OwnerNode:
 
 OwnerChain = tuple[OwnerNode, ...]
 
+_READ_ERRORS = (RuntimeError, ValueError, PdfParseError, fitz.mupdf.FzErrorBase)
+
+
+class StructureUnreadable(Exception):
+    """The page is tied to a structure tree, and a part of it that the answer
+    needs could not be read (an object that does not load or parse, a value of
+    the wrong kind, more nodes than the walk follows).
+
+    Who owns its marked content is then not known, which is not the same as
+    "nobody": a caller that decides by owners has to refuse.
+    """
+
 
 class _Reader:
     def __init__(self, doc: fitz.Document) -> None:
@@ -51,11 +67,12 @@ class _Reader:
         self._objects: dict[int, object] = {}
 
     def load(self, xref: int) -> object:
+        """The object, parsed; ``None`` is the PDF null it holds, never an error."""
         if xref not in self._objects:
             try:
                 self._objects[xref] = parse_pdf_value(xref_object_exact(self._doc, xref))
-            except (RuntimeError, ValueError, PdfParseError, fitz.mupdf.FzErrorBase):
-                self._objects[xref] = None
+            except _READ_ERRORS as exc:
+                raise StructureUnreadable(f"object unreadable: {type(exc).__name__}") from exc
         return self._objects[xref]
 
     def deref(self, value: object) -> object:
@@ -63,7 +80,7 @@ class _Reader:
             if not isinstance(value, PdfRef):
                 return value
             value = self.load(_ref_number(value))
-        return None
+        raise StructureUnreadable("reference chain too long")
 
 
 def _ref_number(ref: PdfRef) -> int:
@@ -74,63 +91,102 @@ def _name(value: object) -> str:
     return str(value).lstrip("/") if value is not None else ""
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _number_tree(reader: _Reader, node: object, key: int) -> object:
-    """The entry ``key`` of a number tree, or ``None``."""
+    """The entry ``key`` of a number tree; ``None`` when the tree has none.
+
+    A node that is not what a number tree holds raises: an entry it might
+    have held cannot be told from one it does not hold.
+    """
     pending = [node]
     seen = 0
     while pending:
         seen += 1
         if seen > _MAX_NODES:
-            return None
+            raise StructureUnreadable("number tree too large")
         current = reader.deref(pending.pop())
         if not isinstance(current, dict):
-            continue
+            raise StructureUnreadable("number tree node is no dictionary")
         nums = reader.deref(current.get("Nums"))
-        if isinstance(nums, (list, tuple)):
-            for at in range(0, len(nums) - 1, 2):
-                if nums[at] == key:
+        if nums is not None:
+            if not isinstance(nums, list) or len(nums) % 2:
+                raise StructureUnreadable("number tree /Nums is malformed")
+            for at in range(0, len(nums), 2):
+                if _is_number(nums[at]) and nums[at] == key:
                     return nums[at + 1]
         kids = reader.deref(current.get("Kids"))
-        if isinstance(kids, (list, tuple)):
+        if kids is not None:
+            if not isinstance(kids, list):
+                raise StructureUnreadable("number tree /Kids is malformed")
             for kid in kids:
                 limits_node = reader.deref(kid)
-                if isinstance(limits_node, dict):
-                    limits = reader.deref(limits_node.get("Limits"))
-                    if (
-                        isinstance(limits, (list, tuple))
-                        and len(limits) == 2
-                        and all(isinstance(v, (int, float)) for v in limits)
-                        and not limits[0] <= key <= limits[1]
-                    ):
-                        continue
+                if not isinstance(limits_node, dict):
+                    raise StructureUnreadable("number tree kid is no dictionary")
+                limits = reader.deref(limits_node.get("Limits"))
+                if (
+                    isinstance(limits, list)
+                    and len(limits) == 2
+                    and all(_is_number(v) for v in limits)
+                    and not limits[0] <= key <= limits[1]
+                ):
+                    continue
                 pending.append(kid)
     return None
 
 
 def owner_chains(doc: fitz.Document, page: fitz.Page) -> dict[int, OwnerChain]:
-    """MCID -> its structure elements, innermost first.  Empty when untagged."""
+    """MCID -> its structure elements, innermost first.
+
+    Empty when nothing ties the page to a structure tree: the document has
+    none, the page has no ``/StructParents``, or the tree files nothing under
+    it.  Raises :class:`StructureUnreadable` when the page IS tied to a tree
+    and the way up from one of its ids cannot be read.
+    """
     try:
         root_kind, root_value = doc.xref_get_key(doc.pdf_catalog(), "StructTreeRoot")
         kind, value = doc.xref_get_key(page.xref, "StructParents")
-        if root_kind != "xref" or kind != "int":
-            return {}
-        root_xref = int(root_value.split()[0])
-        key = int(value)
-    except (RuntimeError, ValueError, IndexError, fitz.mupdf.FzErrorBase):
+    except _READ_ERRORS as exc:
+        raise StructureUnreadable(f"catalog or page unreadable: {type(exc).__name__}") from exc
+    if root_kind == "null" or kind == "null":
         return {}
     reader = _Reader(doc)
+    try:
+        # The root is compared by number with every element's /P, so it has to
+        # be an object of its own; /StructParents may be one.
+        if root_kind != "xref":
+            raise StructureUnreadable("/StructTreeRoot is no reference")
+        root_xref = int(root_value.split()[0])
+        if kind == "xref":
+            key = reader.load(int(value.split()[0]))
+        elif kind == "int":
+            key = int(value)
+        else:
+            raise StructureUnreadable("/StructParents is no integer")
+    except (ValueError, IndexError) as exc:
+        raise StructureUnreadable("/StructTreeRoot or /StructParents is malformed") from exc
+    if not isinstance(key, int) or isinstance(key, bool):
+        raise StructureUnreadable("/StructParents is no integer")
     root = reader.load(root_xref)
     if not isinstance(root, dict):
-        return {}
+        raise StructureUnreadable("the structure tree root is no dictionary")
     roles = reader.deref(root.get("RoleMap"))
-    role_map = (
-        {_name(k): _name(v) for k, v in roles.items()} if isinstance(roles, dict) else {}
-    )
-    entries = reader.deref(_number_tree(reader, root.get("ParentTree"), key))
-    if not isinstance(entries, (list, tuple)):
+    if roles is not None and not isinstance(roles, dict):
+        raise StructureUnreadable("/RoleMap is no dictionary")
+    role_map = {_name(k): _name(v) for k, v in (roles or {}).items()}
+    if root.get("ParentTree") is None:
         return {}
+    entries = reader.deref(_number_tree(reader, root["ParentTree"], key))
+    if entries is None:
+        return {}
+    if not isinstance(entries, list):
+        raise StructureUnreadable("the page's parent tree entry is no array")
     chains: dict[int, OwnerChain] = {}
     for mcid, owner in enumerate(entries):
+        if owner is None:
+            continue  # an id the tree gives to nobody
         chain = _chain(reader, owner, root_xref, role_map)
         if chain:
             chains[mcid] = chain
@@ -140,16 +196,31 @@ def owner_chains(doc: fitz.Document, page: fitz.Page) -> dict[int, OwnerChain]:
 def _chain(
     reader: _Reader, owner: object, root_xref: int, roles: dict[str, str]
 ) -> OwnerChain:
+    """The elements from ``owner`` upwards, the root not included.
+
+    The walk ends where there is nothing more to read: at the root, at an
+    element without a ``/P`` (real files hold such orphans, filed in the
+    parent tree and under no parent) or back at an element it has seen.  It
+    raises where something is there and was not read: an element that does
+    not load or is no dictionary, a ``/P`` that is no reference, or more
+    levels than it follows.
+    """
     nodes: list[OwnerNode] = []
     visited: set[int] = set()
-    while isinstance(owner, PdfRef) and len(nodes) < _MAX_DEPTH:
+    while owner is not None:
+        if not isinstance(owner, PdfRef):
+            raise StructureUnreadable("an owner is no reference")
         xref = _ref_number(owner)
         if xref == root_xref or xref in visited:
             break
+        if len(nodes) >= _MAX_DEPTH:
+            raise StructureUnreadable("more owners than the walk follows")
         visited.add(xref)
         element = reader.load(xref)
+        if element is None:
+            break  # a reference to no object is null
         if not isinstance(element, dict):
-            break
+            raise StructureUnreadable("an owner is no dictionary")
         kind = _name(element.get("S"))
         for _hop in range(8):
             if kind not in roles or roles[kind] == kind:
@@ -172,14 +243,25 @@ def _chain(
 
 
 def _index_in_parent(reader: _Reader, parent: object, xref: int) -> int:
-    holder = reader.deref(parent)
+    """Where ``xref`` stands among its parent's kids; -1 = it cannot be told.
+
+    Only the digest reads it.  A parent that cannot be read is the walk's to
+    report (its next step loads the same object), not this function's.
+    """
+    try:
+        holder = reader.deref(parent)
+    except StructureUnreadable:
+        return -1
     if not isinstance(holder, dict):
         return -1
     kids = holder.get("K")
     if isinstance(kids, PdfRef):
         if _ref_number(kids) == xref:
             return 0
-        kids = reader.deref(kids)
+        try:
+            kids = reader.deref(kids)
+        except StructureUnreadable:
+            return -1
     if isinstance(kids, (list, tuple)):
         for at, kid in enumerate(kids):
             if isinstance(kid, PdfRef) and _ref_number(kid) == xref:

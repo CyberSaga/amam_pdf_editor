@@ -125,7 +125,7 @@ Key functions include `ExportPagesDialog`, `_export_pages(...)`, `_resolve_image
 
 ## 10. Annotation, Watermark, Search, and OCR
 
-Annotations support rectangle, highlight, free-text, and visibility toggle behavior. Watermark workflows support add/update/remove with persisted metadata behavior. Search supports query and jump-to-result flow. OCR is optional and uses runtime dependency checks with actionable errors when required components are missing.
+Annotations support rectangle, highlight, free-text, and visibility toggle behavior. Watermark workflows support add/update/remove with persisted metadata behavior; each of the three is one undo step, in one history with the document edits. Search supports query and jump-to-result flow. OCR is optional and uses runtime dependency checks with actionable errors when required components are missing.
 
 Refresh behavior:
 - The annotation/watermark lists are controller-owned data refresh. Opening the sidebar tab does not force-refresh state.

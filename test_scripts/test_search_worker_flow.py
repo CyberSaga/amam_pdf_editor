@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import fitz
 from PySide6.QtCore import QCoreApplication, QEventLoop, QThread, QTimer
 
+from controller import search_coordinator
 from controller.pdf_controller import PDFController, _SearchBridge, _SearchWorker
 from controller.search_coordinator import SearchCoordinator
 from model.pdf_model import PublishedSnapshot
@@ -114,6 +115,26 @@ def test_search_worker_respects_cancel(qapp):
 
     assert 1 in pages_seen
     assert len(tool.calls) < 5
+
+
+def test_search_worker_pauses_after_every_page_with_or_without_hits(qapp, monkeypatch):
+    """PyMuPDF keeps the GIL for a whole call: only the pause lets the GUI thread run between pages."""
+    log: list[object] = []
+
+    class Tool:
+        def search_page_in_doc(self, _doc, page_num, _query):
+            log.append(page_num)
+            return [_hit(page_num, "x")] if page_num == 2 else []
+
+    class Clock:
+        @staticmethod
+        def sleep(seconds):
+            log.append("pause" if seconds > 0 else "no pause")
+
+    monkeypatch.setattr(search_coordinator, "time", Clock)
+    worker = _SearchWorker(Tool(), "x", total_pages=3, gen=1, doc_bytes=_sample_doc_bytes())
+    worker.run()
+    assert log == [1, "pause", 2, "pause", 3, "pause"]
 
 
 def test_search_worker_emits_failed_on_tool_exception(qapp):

@@ -18,10 +18,9 @@ EDGE = 6
 
 
 def pdftoppm() -> str | None:
-    configured = os.environ.get("PDF_EDITOR_PDFTOPPM")
-    if configured:
-        return configured if Path(configured).is_file() else None
-    return shutil.which("pdftoppm")
+    """``None`` only where Poppler is not installed.  A configured path is handed back as it is: one that names no file
+    fails where it is run, instead of skipping the Poppler checks."""
+    return os.environ.get("PDF_EDITOR_PDFTOPPM") or shutil.which("pdftoppm")
 
 
 def render_mupdf(data: bytes, page: int | None = None, dpi: int = DPI) -> list[np.ndarray]:

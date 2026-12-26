@@ -47,12 +47,17 @@ def run_sequence(
             except subprocess.TimeoutExpired:
                 code = None
         answer = workdir / "result.json"
+        unread = ""
         if answer.is_file():
-            return json.loads(answer.read_text(encoding="utf-8"))
-        kind = "timeout" if code is None else "crash"
+            try:
+                return json.loads(answer.read_text(encoding="utf-8"))
+            except ValueError as exc:  # cut off: a kill or a crash while the child wrote it
+                unread = f"result.json cannot be read: {exc}"
+        kind = "timeout" if code is None else "harness" if unread and code == 0 else "crash"
         tail = (workdir / "output.log").read_bytes()[-1500:].decode("utf-8", "replace")
-        return {"status": kind, "known": {}, "steps": [], "tail": tail, "violations": [
-            {"signature": f"{kind.upper()}/process", "code": kind.upper(), "kind": "process", "at": -1, "detail": f"exit code {code}"}]}
+        violations = [] if kind == "harness" else [
+            {"signature": f"{kind.upper()}/process", "code": kind.upper(), "kind": "process", "at": -1, "detail": f"exit code {code}"}]
+        return {"status": kind, "known": {}, "steps": [], "tail": tail, "violations": violations, **({"error": unread} if unread else {})}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

@@ -24,7 +24,7 @@ ICON_DIR: Path = _RESOURCES_DIR / "function_icons"
 # can pick the right size per DPI.
 APP_ICON_PATH: Path = _RESOURCES_DIR / "app_icon.ico"
 
-# Action label text -> PNG filename (33 ribbon actions).
+# Action label text -> PNG filename (36 ribbon actions).
 ACTION_ICON_MAP: dict[str, str] = {
     "開啟": "01_開啟.png",
     "列印": "02_列印.png",
@@ -60,6 +60,9 @@ ACTION_ICON_MAP: dict[str, str] = {
     # Key is the toolbar action label (拉正頁面); the asset is named 拉正PDF頁面.
     "拉正頁面": "33_拉正PDF頁面.png",
     "適應畫面": "34_適應畫面.png",
+    "編輯向量物件": "35_編輯向量物件.png",
+    "標記線": "36_標記線.png",
+    "文件資訊": "37_文件資訊.png",
 }
 
 

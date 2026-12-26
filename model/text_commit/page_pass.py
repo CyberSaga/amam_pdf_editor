@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -37,7 +37,8 @@ import fitz
 
 from model.text_commit.fonts import DocumentFontRegistry, FontCapability
 from model.text_commit.glyph_boxes import matrix_concat
-from model.text_commit.inspect import page_fingerprint, read_page_streams
+from model.text_commit.inspect import _deref_pdf_object, page_fingerprint, read_page_streams
+from model.text_commit.marked_content import resolve_properties_mapping
 from model.text_commit.pdf_lexer import (
     TokenKind,
     decode_hex_string,
@@ -138,18 +139,30 @@ class ShowRecord:
     next_needs_cursor: bool = False
 
 
+#: Property-list keys that put other words in the place of the glyphs.
+REPLACEMENT_KEYS = frozenset({"ActualText", "Alt", "E"})
+
+
 @dataclass(frozen=True)
 class MarkedContent:
-    """One ``BDC``/``BMC`` … ``EMC`` sequence of the page."""
+    """One ``BDC``/``BMC`` … ``EMC`` sequence of the page.
+
+    ``keys`` and ``mcid`` are the property list's own, whether it stands in
+    the stream (``/Tag << … >>``) or in the page's ``/Properties`` under the
+    name the operator gives (``/Tag /Name``).
+    """
 
     index: int
     tag: str
     props: bytes  # raw operand after the tag; b"" for BMC
-
-    @property
-    def mcid(self) -> int | None:
-        match = re.search(rb"/MCID\s+(\d+)", self.props)
-        return int(match.group(1)) if match else None
+    #: Top-level keys of the property list, names decoded; empty for ``BMC``.
+    #: ``None`` = the list could not be read: nothing is known about it, so a
+    #: reader that decides by its keys or its owner has to refuse.
+    keys: frozenset[str] | None = frozenset()
+    #: The list's ``/MCID``; ``None`` = it has none.
+    mcid: int | None = None
+    #: The ``/Properties`` name of a ``BDC /Tag /Name``; ``None`` otherwise.
+    resource: str | None = None
 
 
 @dataclass(frozen=True)
@@ -249,10 +262,146 @@ _FILL_DIRECT = frozenset({b"g", b"rg", b"k"})
 _STROKE_DIRECT = frozenset({b"G", b"RG", b"K"})
 
 
+def _unescape(name: str) -> str:
+    """A name without its slash, with ``#xx`` read as the byte it spells."""
+    return _NAME_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), name)
+
+
 def _decode_name(raw: bytes) -> str:
-    return _NAME_ESCAPE.sub(
-        lambda m: chr(int(m.group(1), 16)), raw[1:].decode("latin-1")
-    )
+    return _unescape(raw[1:].decode("latin-1"))
+
+
+_Operand = tuple[TokenKind, int, int]
+_Properties = tuple[frozenset[str], int | None]
+_SCALARS = frozenset(
+    {TokenKind.NUMBER, TokenKind.STRING, TokenKind.HEXSTRING, TokenKind.NAME, TokenKind.OPERATOR}
+)
+_OPENS = {TokenKind.DICT_OPEN: TokenKind.DICT_CLOSE, TokenKind.ARRAY_OPEN: TokenKind.ARRAY_CLOSE}
+
+
+def _value_end(tokens: Sequence[_Operand], at: int, end: int) -> int | None:
+    """Index after the one value that starts at ``at``; ``None`` = no value."""
+    kind = tokens[at][0]
+    if kind in _SCALARS:
+        return at + 1
+    if kind not in _OPENS:
+        return None
+    closes = [_OPENS[kind]]
+    at += 1
+    while at < end and closes:
+        kind = tokens[at][0]
+        if kind in _OPENS:
+            closes.append(_OPENS[kind])
+        elif kind is closes[-1]:
+            closes.pop()
+        elif kind not in _SCALARS:
+            return None
+        at += 1
+    return None if closes else at
+
+
+def _inline_properties(data: bytes, tokens: Sequence[_Operand]) -> _Properties | None:
+    """Keys and ``/MCID`` of a property list written in the stream, or ``None``.
+
+    Read token by token: an ``/MCID`` inside a string or a nested dictionary
+    is not the list's own, and a key spelled with ``#`` escapes is the key it
+    spells.  A list that is not key/value pairs, names a key twice or gives
+    ``/MCID`` anything but one whole number reads as ``None``.
+    """
+    end = len(tokens) - 1
+    if end < 1 or tokens[0][0] is not TokenKind.DICT_OPEN:
+        return None
+    if tokens[end][0] is not TokenKind.DICT_CLOSE:
+        return None
+    keys: set[str] = set()
+    mcid: int | None = None
+    at = 1
+    while at < end:
+        kind, start, stop = tokens[at]
+        if kind is not TokenKind.NAME or at + 1 >= end:
+            return None
+        key = _decode_name(data[start:stop])
+        after = _value_end(tokens, at + 1, end)
+        if key in keys or after is None:
+            return None
+        keys.add(key)
+        if key == "MCID":
+            kind, start, stop = tokens[at + 1]
+            if after != at + 2 or kind is not TokenKind.NUMBER or not data[start:stop].isdigit():
+                return None
+            mcid = int(data[start:stop])
+        at = after
+    return frozenset(keys), mcid
+
+
+def _marked_content(
+    index: int, data: bytes, op: bytes, operands: Sequence[_Operand]
+) -> MarkedContent:
+    """What a ``BMC``/``BDC`` opens.
+
+    Only the three operand shapes the operators have are read: ``/Tag``,
+    ``/Tag /Name`` and ``/Tag << … >>``.  Anything else keeps ``keys=None``.
+    """
+    tag = props = b""
+    if operands and operands[0][0] is TokenKind.NAME:
+        tag = data[operands[0][1] : operands[0][2]]
+        if op == b"BDC" and len(operands) > 1:
+            props = data[operands[1][1] : operands[-1][2]]
+    unread = MarkedContent(index, _decode_name(tag) if tag else "", props, keys=None)
+    rest = operands[1:]
+    if not tag or (op == b"BMC") != (not rest):
+        return unread
+    if op == b"BMC":
+        return replace(unread, keys=frozenset())
+    if len(rest) == 1 and rest[0][0] is TokenKind.NAME:
+        return replace(unread, resource=_decode_name(props))
+    found = _inline_properties(data, rest)
+    if found is None:
+        return unread
+    return replace(unread, keys=found[0], mcid=found[1])
+
+
+def _resolve_named(
+    doc: fitz.Document, page: fitz.Page, marked: Sequence[MarkedContent]
+) -> tuple[MarkedContent, ...]:
+    """Give every ``BDC /Tag /Name`` the keys and ``/MCID`` of the list it names.
+
+    The table is the page's own ``/Properties``, the one the page fingerprint
+    folds.  A name it does not answer (no table, a table the page inherits,
+    two spellings of the name, an entry that is no dictionary) stays unread.
+    """
+    if all(mark.resource is None for mark in marked):
+        return tuple(marked)
+    spelled: dict[str, list[object]] = {}
+    for name, value in (resolve_properties_mapping(doc, page) or {}).items():
+        spelled.setdefault(_unescape(name), []).append(value)
+    read: dict[str, _Properties | None] = {}
+    out: list[MarkedContent] = []
+    for mark in marked:
+        if mark.resource is None:
+            out.append(mark)
+            continue
+        if mark.resource not in read:
+            read[mark.resource] = _named_properties(doc, spelled.get(mark.resource, ()))
+        found = read[mark.resource]
+        out.append(mark if found is None else replace(mark, keys=found[0], mcid=found[1]))
+    return tuple(out)
+
+
+def _named_properties(doc: fitz.Document, values: Sequence[object]) -> _Properties | None:
+    if len(values) != 1:
+        return None
+    target = _deref_pdf_object(doc, values[0])
+    if not isinstance(target, dict):
+        return None
+    entries = {_unescape(key): value for key, value in target.items()}
+    if len(entries) != len(target):
+        return None
+    mcid = entries.get("MCID")
+    if "MCID" in entries and (not isinstance(mcid, int) or isinstance(mcid, bool) or mcid < 0):
+        # Also a reference: the fingerprint folds the list, not what it points to.
+        return None
+    return frozenset(entries), mcid if isinstance(mcid, int) else None
 
 
 class _Interpreter:
@@ -466,16 +615,8 @@ class _Interpreter:
                 raise _Malformed("gs_without_name")
             self._end_chunk()
         elif op in (b"BDC", b"BMC"):
-            tag = b""
-            props = b""
-            if operands and operands[0][0] is TokenKind.NAME:
-                tag = data[operands[0][1] : operands[0][2]]
-                if op == b"BDC" and len(operands) > 1:
-                    props = data[operands[1][1] : operands[-1][2]]
             self._mc_open.append(len(self.marked))
-            self.marked.append(
-                MarkedContent(len(self.marked), _decode_name(tag) if tag else "", props)
-            )
+            self.marked.append(_marked_content(len(self.marked), data, op, operands))
             self._end_chunk()
         elif op == b"EMC":
             if not self._mc_open:
@@ -818,7 +959,7 @@ def _analyse(
         shows=tuple(walker.shows),
         glyphs=glyphs,
         trace=trace,
-        marked=tuple(walker.marked),
+        marked=_resolve_named(doc, page, walker.marked),
         unbound=unbound,
         foreign_trace=tuple(t.index for t in trace if t.index not in painted),
     )

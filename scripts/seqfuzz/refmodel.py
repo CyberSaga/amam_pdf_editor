@@ -8,8 +8,8 @@ The observable state of a document is four channels, and every operation owns so
            delete what touches the table, a rebuild what touches the text it replaces, the redo of either the same again.
            A recognition adds what it recognised on the page it read, in place of what was recognised there before.
            Nothing else may lose, move, double or show one;
-* MARKS    the watermark list: texts, pages, looks, order.  Not history, drawn over the content, baked on save, taken back
-           on open; only a watermark step changes it;
+* MARKS    the watermark list: texts, pages, looks, order.  History like the content (one step per change), drawn over the
+           content, baked on save, taken back on open; only a watermark step, its undo and its redo change it;
 * META     dirty flag, history depth, encryption and permissions, page count.
 
 ``Reference.check`` compares the observation taken after a step with what the channels say, returns the violations and
@@ -151,6 +151,7 @@ class _Entry:
     before: dict[int, PageObs]
     after: dict[int, PageObs]
     erased: Erased = Erased()
+    marks: tuple[Marks, Marks] | None = None  # a watermark step: the list before it and after it
 
 
 def _places(pages: dict[int, PageObs]) -> dict[tuple[int, str], Rect]:
@@ -329,7 +330,7 @@ class Reference:
         """The document equals its file from here."""
         self._saved_top: _Entry | None = self.undo[-1] if self.undo else None
         self._saved_marks, self._saved_tokens = obs.marks, obs.tokens
-        self._transferred = self._marks_touched = False
+        self._transferred = False
         self._dirty_wrong = ""  # the code of a wrong flag that was reported and that the app has not put right since
 
     # ------------------------------------------------------------------ one step
@@ -347,8 +348,7 @@ class Reference:
             bad("ENCRYPTION", f"{was.encryption}/{was.permissions} -> {seen.encryption}/{seen.permissions}")
         if seen.repaired and not was.repaired:
             bad("DAMAGED", "a copy of the live document needs repair")
-        expected_marks = out.marks if step.kind == "watermark" and out.applied and out.marks is not None else was.marks
-        if differs := marks_differ(expected_marks, seen.marks):
+        if differs := marks_differ(self._expected_marks(step, was, out), seen.marks):
             bad("MARKS", differs)
         for number, page in seen.pages.items():
             if page.marked is not None and not changed_pixels(page.marked, page.pixels)[0]:
@@ -384,6 +384,14 @@ class Reference:
         self._meta(seen, bad)
         self.current = seen
         return found
+
+    def _expected_marks(self, step: Op, was: Obs, out: Outcome) -> Marks:
+        if out.applied and step.kind == "watermark" and out.marks is not None:
+            return out.marks
+        stack = {"undo": self.undo, "redo": self.redo}.get(step.kind)
+        if out.applied and stack and (recorded := stack[-1].marks) is not None:
+            return recorded[step.kind == "redo"]
+        return was.marks
 
     @staticmethod
     def _marks_redrawn(number: int, was: Obs, seen: Obs) -> int:
@@ -471,8 +479,8 @@ class Reference:
             bad("NO_EFFECT", f"page {out.page}: reported as done, the page's content is byte-identical")
         self._push(kind, out.page, was, seen, erased)
 
-    def _push(self, kind: str, page: int, was: Obs, seen: Obs, erased: Erased = Erased()) -> None:
-        self.undo.append(_Entry(kind, page, was.pages, seen.pages, erased))
+    def _push(self, kind: str, page: int, was: Obs, seen: Obs, erased: Erased = Erased(), marks: tuple[Marks, Marks] | None = None) -> None:
+        self.undo.append(_Entry(kind, page, was.pages, seen.pages, erased, marks))
         self.redo.clear()
 
     def _text_edit(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
@@ -593,7 +601,8 @@ class Reference:
     def _watermark(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "WATERMARK_CHANGED")
         self._tokens_kept(was, seen, bad)
-        self._marks_touched = True
+        if out.marks is not None and out.marks != was.marks:  # an update to what is there already is no step
+            self._push("watermark", out.page, was, seen, marks=(was.marks, out.marks))
 
     def _save_reopen(self, was: Obs, seen: Obs, out: Outcome, bad: Report) -> None:
         self._same_pages(was.pages, seen.pages, bad, "SAVE_CHANGED")
@@ -666,7 +675,7 @@ class Reference:
         code = ""
         if reasons and not seen.dirty:
             code = "DIRTY_MISSING_OCR" if reasons == {"ocr"} else "DIRTY_MISSING"
-        elif not reasons and seen.dirty and not self._marks_touched:
+        elif not reasons and seen.dirty:
             # Two causes: a write that was undone or saved is still counted, or a flag out of nowhere.  A stuck one keeps its name.
             stuck = self._dirty_wrong.startswith("DIRTY_SPURIOUS")
             code = self._dirty_wrong if stuck else "DIRTY_SPURIOUS_AFTER_WRITE" if self._written else "DIRTY_SPURIOUS"
