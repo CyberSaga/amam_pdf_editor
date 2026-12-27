@@ -183,6 +183,18 @@ class App:
         ImageGrab.grab().save(path)
         return str(path)
 
+    def toasts(self) -> list[str]:
+        """The short messages shown over the page area now.  They fade: read them right after the action."""
+        return self.ev(TOASTS)
+
+    def screen(self, page: int, x0: float, y0: float, x1: float, y1: float) -> Any:
+        """What the screen shows of a rectangle of the 0-based ``page`` (PDF points), as a PIL image.
+        Take one before and one after a step and compare them with ``changed_share``."""
+        from PIL import ImageGrab
+
+        corners = (*self.page_point(page, x0, y0), *self.page_point(page, x1, y1))
+        return ImageGrab.grab(tuple(int(v * self.dpr) for v in corners)).convert("RGB")
+
     # ---- positions -----------------------------------------------------------------------------------
 
     def center(self, widget_expr: str) -> list[int]:
@@ -333,6 +345,21 @@ class App:
             raise AppError(f"no button {text!r} in the dialog {self.dialog()}")
         self.click(*points[0], wait=wait)
 
+    def menu_at(self, page: int, x: float, y: float, wait: float = 0.8) -> list[str]:
+        """Right-click the page point; the entries of the menu that opened, which stays open."""
+        self.click(*self.page_point(page, x, y), button="r", wait=wait)
+        return self.ev("[a.text() for m in [app.activePopupWidget()] if m for a in m.actions() if a.text()]")
+
+    def menu_click(self, text: str, wait: float = 0.8) -> None:
+        """Click the entry with this exact text in the open menu."""
+        point = self.ev(
+            "(lambda m: ([(lambda q: [q.x(), q.y()])(m.mapToGlobal(m.actionGeometry(a).center()))"
+            f" for a in m.actions() if a.text() == {text!r}] or [None])[0] if m else None)(app.activePopupWidget())"
+        )
+        if not point:
+            raise AppError(f"no entry {text!r} in an open menu")
+        self.click(*point, wait=wait)
+
     def native_dialog(self, path: Path | str, wait: float = 1.5, timeout: float = 6.0) -> None:
         """Type ``path`` into the open Windows file dialog and accept it."""
         end = time.monotonic() + timeout
@@ -383,6 +410,22 @@ class App:
         return self.ev(f"[list(w[:5]) for w in model.doc[{page}].get_text('words')]")
 
 
+def changed_share(before: Any, after: Any, by: int = 24) -> float:
+    """The share (0 to 1) of pixels that differ between two images of the same size by more than
+    ``by`` in some channel.  Says whether something was drawn without assuming its colour."""
+    from PIL import ImageChops
+
+    if before.size != after.size:
+        raise ValueError(f"images of different size: {before.size}, {after.size}")
+    red, green, blue = ImageChops.difference(before.convert("RGB"), after.convert("RGB")).split()
+    most = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    return sum(most.histogram()[by + 1:]) / (before.width * before.height)
+
+
+TOASTS = (
+    "[l.text() for l in view.graphics_view.viewport().findChildren(W.QLabel)"
+    " if l.parent() is view.graphics_view.viewport() and l.isVisible()]"
+)
 _OPENED = (
     "bool(model.doc) and any({name!r} in view.document_tab_bar.tabText(i) for i in range(view.document_tab_bar.count()))"
 )

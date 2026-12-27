@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.gui_acceptance.checks import Recorder
+from scripts.gui_acceptance.driver import TOASTS as _TOASTS
 from scripts.gui_acceptance.driver import App
 
 REPO = Path(__file__).resolve().parents[2]
@@ -907,8 +908,7 @@ def select_copy(app: App, r: Recorder, fx: Fixtures) -> None:
     r.check("first_drag_after_open_copies", copied[0].strip() == word[4], f"selected {word[4]!r}, clipboard {copied[0]!r}")
     r.check("drag_select_then_copy", copied[1].strip() == word[4], f"selected {word[4]!r}, clipboard {copied[1]!r}")
 
-    app.click(*app.page_point(0, 300, 185), button="r", wait=0.6)
-    entries = app.ev("[x.text() for m in [app.activePopupWidget()] if m for x in m.actions() if x.text()]")
+    entries = app.menu_at(0, 300, 185)
     app.dismiss()
     r.check("context_menu_opens", len(entries) > 5, f"{len(entries)} entries: {entries[:6]}")
 
@@ -1011,10 +1011,6 @@ _BUILT_HERE.update({LOCKED_DOC: _build_locked, OCR_DOC: _build_ocr, IME_DOC: _bu
 
 _APPLY = "view.text_apply_btn"
 _APPLY_READY = f"{_APPLY}.isVisible() and {_APPLY}.isEnabled()"
-_TOASTS = (
-    "[l.text() for l in view.graphics_view.viewport().findChildren(W.QLabel)"
-    " if l.parent() is view.graphics_view.viewport() and l.isVisible()]"
-)
 
 
 def _open_run(app: App, page: int, x: float, y: float) -> str:

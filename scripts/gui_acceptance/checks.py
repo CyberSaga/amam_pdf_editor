@@ -4,7 +4,7 @@ A check has one of these outcomes:
 
 ``pass``   it held.
 ``fail``   it did not hold, and it is not a recorded gap: a regression, or a new finding.
-``known``  it did not hold, and ``known_gaps.KNOWN_GAPS`` records it: not a regression.
+``known``  it did not hold in the way ``known_gaps.KNOWN_GAPS`` records: not a new finding.
 ``fixed``  it held although ``known_gaps`` records it as a gap: remove the entry.
 ``error``  the area stopped before reaching its remaining checks.
 ``skip``   the area could not run (a test file is missing).
@@ -60,11 +60,17 @@ class Recorder:
     def check(self, name: str, ok: object, detail: object = "") -> bool:
         """Record ``<area>.<name>``.  A failing check gets a screenshot."""
         check_id = f"{self.result.area}.{name}"
-        known = check_id in KNOWN_GAPS
-        status = ("fixed" if known else "pass") if ok else ("known" if known else "fail")
+        gap = KNOWN_GAPS.get(check_id)
         text = str(detail)
-        if status == "known":
-            text = f"{text} | recorded gap: {KNOWN_GAPS[check_id]}" if text else f"recorded gap: {KNOWN_GAPS[check_id]}"
+        if ok:
+            status = "fixed" if gap else "pass"
+        elif gap and gap.seen in text:
+            status = "known"
+            text += f" | recorded gap: {gap.note}"
+        else:
+            status = "fail"
+            if gap:
+                text += f" | NOT the recorded gap, which shows {gap.seen!r}"
         shot = ""
         if not ok and self.app is not None:
             try:
@@ -167,6 +173,36 @@ def write_report(out_dir: Path, results: list[AreaResult], meta: dict[str, objec
     lines += ["", "## Passed", "", *(f"- {c.id}" + (f": {c.detail}" if c.detail else "") for c in checks if c.status == "pass"), ""]
     (out_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
     return summary
+
+
+def summarize(reports: list[dict[str, object]]) -> tuple[list[str], str]:
+    """The totals of a run made in several commands: printable lines and the verdict.  Give each
+    area's first run only; a re-run is reported next to the totals, not inside them."""
+    areas = [area for report in reports for area in report["areas"]]  # type: ignore[union-attr]
+    names = [area["area"] for area in areas]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        raise ValueError(f"in more than one report: {', '.join(twice)}; leave the re-run out")
+    heads = sorted({str(report.get("head")) for report in reports})
+    if len(heads) > 1:
+        raise ValueError(f"the reports are from different commits: {', '.join(heads)}")
+    found = [check for area in areas for check in area["checks"]]
+    order = ("pass", "fail", "known", "fixed", "error", "skip")
+
+    def tally(checks: list[dict[str, str]]) -> dict[str, int]:
+        return {status: sum(1 for c in checks if c["status"] == status) for status in order}
+
+    totals = tally(found)
+    verdict = "FAIL" if totals["fail"] or totals["error"] else "PASS"
+    seconds = sum(area["seconds"] for area in areas)
+    lines = [f"{verdict} at {heads[0] if heads else 'unknown'}: " + " | ".join(f"{s} {n}" for s, n in totals.items()) + f" | {len(areas)} areas, {seconds:.0f} s", ""]
+    for area in areas:
+        lines.append(f"{area['area']:16} {area['seconds']:6.1f} s  " + ", ".join(f"{s} {n}" for s, n in tally(area["checks"]).items() if n))
+    for status in order[1:]:
+        rows = [c for c in found if c["status"] == status]
+        if rows:
+            lines += ["", f"{status}:", *(f"  {c['id']}: {c['detail'][:300]}" + (f" | {c['shot']}" if c["shot"] and status == "fail" else "") for c in rows)]
+    return lines, verdict
 
 
 _HOLDS = ("pass", "fixed")
