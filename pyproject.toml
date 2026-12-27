@@ -164,11 +164,13 @@ markers = [
 # baseline methodology.
 source = ["model", "controller", "view"]
 branch = false
-# test_write_guard.py compiles its probes under this name, as if they were product
-# code. No such file exists, and `coverage report` fails on a missing source.
-omit = ["model/write_guard_probe.py"]
 
 [tool.coverage.report]
+# Guard tests compile probes under product paths that hold no file
+# (model/write_guard_probe.py, controller/mutant_site.py), and the report fails on a
+# missing source. Skip those with a warning; data whose paths match nothing at all
+# still fails ("No data to report").
+ignore_errors = true
 # R6.3 coverage FLOOR, set AT-OR-BELOW the measured baseline so it catches a real
 # regression without blocking unrelated PRs on a sub-percent dip. Measured combined
 # TOTAL = 78.7% on 2026-06-18 (15082 stmts / 3206 missed; 1443 passed / 20 skipped

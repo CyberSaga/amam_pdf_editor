@@ -346,9 +346,9 @@ jobs:
         # then the rerun); one hang used 51 of 60 min, so 90 keeps two hangs,
         # or a hang in the pure job (whole lane rerun), inside the step. If this
         # timeout fires instead, the runner is killed bare: no merged junit.
-        # --file-ceiling 2400 (default 3600): the slowest CI job is a pure part
-        # (10-24 min on windows, estimated 2026-12-27; ubuntu's whole pure
-        # lane 34 min). Worst case a ceiling kill at 40 min plus its rerun stays
+        # --file-ceiling 2400 (default 3600): the windows pure parts take 5-15 min
+        # each and the Qt part 50 min over all its files (measured 2026-12-27);
+        # the longest single job is ubuntu's whole pure lane, 34 min. Worst case a ceiling kill at 40 min plus its rerun stays
         # inside 90. Real hangs are caught by the 600 s stall kill, not by this
         # ceiling.
         # --cov --cov-data-only: one .coverage.<job> file per job, combined and
