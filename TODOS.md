@@ -1,5 +1,9 @@
 # TODOS
 
+## 2026-12-27 Windows CI green (PR #45)
+- [ ] The Windows leg was red since at least 12-10 and never ran the last ~40 pure files: the pure job hit its 40 min ceiling (slow, not hung). Now seven machines (`run_suite.py --pure-shard K/N`, `--cov-data-only`) plus a `coverage` job; ruff installed for the hook tests; speed tests time the code without the coverage tracer and get 3x on CI (`test_scripts/speed_limits.py`). Close when a CI run is green; then write the measured part times into the ci.yml budget comment.
+- [ ] `pip-audit` is red on Pillow 13.0.0 (CVE-2026-137940), no fixed release yet: owner decision.
+
 ## 2026-12-27 Vector deletion
 - [x] Show nonmodal deletion stages and results. Offer O to select straight strokes with identical endpoints before Delete. Keep nearby parallel lines separate.
 - [x] Endpoints within 0.001 pt count as coincident. Shift+O also takes the parallel lines within 0.5 pt, and each further press goes 0.5 pt on (OA-20261227-01 A): the wall lines of `before.pdf` are 19 strokes over 1.1 pt.

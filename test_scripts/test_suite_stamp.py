@@ -138,7 +138,7 @@ def test_stamps_live_in_the_git_common_dir_not_the_worktree(repo: Path) -> None:
 
 
 def _args(**over) -> argparse.Namespace:
-    base = {"files": None, "marker_expr": None, "passthrough": [], "lane": "all"}
+    base = {"files": None, "marker_expr": None, "passthrough": [], "lane": "all", "pure_shard": None}
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -148,6 +148,7 @@ def test_run_suite_stamps_only_whole_lane_runs() -> None:
     assert run_suite.stamp_lanes(_args(lane="qt")) == ("qt",)
     assert run_suite.stamp_lanes(_args(files=[Path("test_scripts/test_x.py")])) == ()
     assert run_suite.stamp_lanes(_args(marker_expr="not slow")) == ()
+    assert run_suite.stamp_lanes(_args(lane="pure", pure_shard=(1, 3))) == ()
     assert run_suite.stamp_lanes(_args(passthrough=["-k", "foo"])) == ()
 
 

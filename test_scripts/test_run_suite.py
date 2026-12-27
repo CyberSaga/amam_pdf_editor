@@ -720,6 +720,40 @@ def test_build_jobs_without_pure_files_has_no_empty_pure_job(tmp_path: Path, mon
     assert {j.name for j in jobs} == {"test_qt_a", "test_qt_b"}
 
 
+def test_pure_shards_split_the_pure_files_without_loss_or_overlap(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(run_suite, "REPO_ROOT", tmp_path)
+    files = [tmp_path / f"test_{c}.py" for c in "abcdefg"]
+    for path in files:
+        path.write_text("import json\n", encoding="utf-8")
+    shards = [run_suite.build_jobs(files, "pure", None, [], (k, 3)) for k in (1, 2, 3)]
+    assert [[job.name for job in shard] for shard in shards] == [["pure-1of3"], ["pure-2of3"], ["pure-3of3"]]
+    got = [path for (job,) in shards for path in job.files]
+    assert sorted(got) == files  # each file exactly once
+    assert max(len(job.files) for (job,) in shards) - min(len(job.files) for (job,) in shards) <= 1
+    assert run_suite.build_jobs(files[:1], "pure", None, [], (2, 3)) == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--lane", "pure", "--pure-shard", "0/3"], ["--lane", "pure", "--pure-shard", "4/3"],
+        ["--lane", "pure", "--pure-shard", "2"], ["--pure-shard", "1/3"], ["--lane", "qt", "--pure-shard", "1/3"],
+        ["--cov-data-only"],
+    ],
+)  # fmt: skip
+def test_a_shard_that_would_drop_tests_silently_is_refused(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        run_suite._parse_args(argv)
+
+
+def test_cov_data_only_keeps_the_data_files_for_a_later_combine(main_env) -> None:
+    argv = ["--cov", "--cov-data-only", "--files", str(main_env["pure"]), "--out", str(main_env["out"])]
+    assert run_suite.main([*argv, "--lane", "pure", "--pure-shard", "1/1"]) == 0
+    assert main_env["runs"] == []
+    ((_spec, kw),) = main_env["jobs"]
+    assert kw["base_env"]["COVERAGE_FILE"] == str(main_env["root"] / ".coverage.pure-1of1")
+
+
 # --------------------------------------------------------------------------- pytest_command / verdict
 
 

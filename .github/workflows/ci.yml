@@ -32,7 +32,9 @@ name: CI
 #     (plans/milestone-1-ci-quality-debt.md), the windows-latest leg is
 #     BLOCKING (flipped on the strength of 3 consecutive green PR-10 runs);
 #     ubuntu-latest stays advisory pending the Qt offscreen-teardown SIGBUS,
-#     issue #19. As of PR-12, the windows leg also gates on coverage: the
+#     issue #19. Since 2026-12-27 the windows leg is seven machines (the Qt
+#     files, and the pure files in six parts) and the coverage gate below
+#     is the `coverage` job over all of them. As of PR-12, the windows leg also gates on coverage: the
 #     `--cov-fail-under=0` override that shipped with PR-11 (to surface an
 #     advisory number safely) is removed, so pyproject.toml's
 #     `[tool.coverage.report] fail_under = 75` now governs on CI too — one
@@ -207,19 +209,50 @@ jobs:
     # NOTE: the name is double-quoted at the YAML level — the "#19" inside a
     # plain (unquoted) scalar starts a YAML comment (space + '#'), truncating
     # the ${{ }} expression and breaking workflow parsing outright.
-    name: "Functional suite (${{ matrix.os == 'windows-latest' && 'windows - BLOCKING' || 'ubuntu - advisory, issue #19' }})"
+    name: "Functional suite (${{ matrix.os == 'windows-latest' && 'windows - BLOCKING' || 'ubuntu - advisory, issue #19' }}, ${{ matrix.part }})"
     strategy:
       fail-fast: false
+      # Windows is split over seven machines (2026-12-27): the pure files need
+      # about 80 min there in one process (4 times a developer's machine, the
+      # coverage tracer included), so the 40 min ceiling killed them at 63 %
+      # and the last ~40 files never ran. Separate machines, not more children
+      # on one: the speed tests must not share their CPU.
+      # test_ci_workflow_yaml.py checks that the parts add up to the suite.
+      # Coverage: each part leaves its data files; the `coverage` job below
+      # combines them and applies pyproject.toml's fail_under=75.
       matrix:
-        os: [windows-latest, ubuntu-latest]
         include:
           - os: windows-latest
-            # Coverage gate (PR-12): pyproject.toml's [tool.coverage.report]
-            # fail_under=75 now governs this leg -- no override here. Evidence:
-            # PR-11's 3 consecutive green runs measured a stable 78% TOTAL on
-            # CI (local .venv measures 79%), so 75% has real headroom.
-            cov_args: "--cov"
+            part: qt
+            lane_args: "--lane qt"
+            cov_args: "--cov --cov-data-only"
+          - os: windows-latest
+            part: pure-1
+            lane_args: "--lane pure --pure-shard 1/6"
+            cov_args: "--cov --cov-data-only"
+          - os: windows-latest
+            part: pure-2
+            lane_args: "--lane pure --pure-shard 2/6"
+            cov_args: "--cov --cov-data-only"
+          - os: windows-latest
+            part: pure-3
+            lane_args: "--lane pure --pure-shard 3/6"
+            cov_args: "--cov --cov-data-only"
+          - os: windows-latest
+            part: pure-4
+            lane_args: "--lane pure --pure-shard 4/6"
+            cov_args: "--cov --cov-data-only"
+          - os: windows-latest
+            part: pure-5
+            lane_args: "--lane pure --pure-shard 5/6"
+            cov_args: "--cov --cov-data-only"
+          - os: windows-latest
+            part: pure-6
+            lane_args: "--lane pure --pure-shard 6/6"
+            cov_args: "--cov --cov-data-only"
           - os: ubuntu-latest
+            part: all
+            lane_args: "--lane all"
             cov_args: ""
     runs-on: ${{ matrix.os }}
     env:
@@ -263,6 +296,9 @@ jobs:
           # Previously missing entirely -> "No module named build" failed
           # every CI run.
           python -m pip install build setuptools wheel -c constraints-ci.txt
+          # The hook tests (test_ruff_on_edit_shell.py, test_codex_hooks.py,
+          # test_repo_conventions.py) run the real ruff.
+          python -m pip install ruff -c constraints-ci.txt
       - name: Show resolved environment (pin visibility)
         run: python -m pip list
       - name: Verify pikepdf native import (BLOCKING)
@@ -310,36 +346,34 @@ jobs:
         # then the rerun); one hang used 51 of 60 min, so 90 keeps two hangs,
         # or a hang in the pure job (whole lane rerun), inside the step. If this
         # timeout fires instead, the runner is killed bare: no merged junit.
-        # --file-ceiling 2400 (default 3600): the slowest CI job is the pure lane
-        # (750-1217 s alone; its slowdown beside the Qt lane on a 4-vCPU runner
-        # is unmeasured). With --parallel-lanes the budget is the longer lane plus
-        # hangs, not the sum: worst case a pure-lane ceiling kill at 40 min plus
-        # its whole-lane rerun stays inside 90. Real hangs are caught by the
-        # 600 s stall kill, not by this ceiling.
-        # --cov makes the runner write coverage.xml itself (one data file per
-        # job, combined at the end).
-        # --parallel-lanes (plans/CI-faster.md): the pure job (1217 s windows)
-        # runs beside the serial Qt lane (2130 s) instead of before it, on the
-        # 4-vCPU runner; with --qt-workers 1 at most two children, never two Qt
-        # children. Each job keeps its own supervisor, heartbeat, junit and rerun.
+        # --file-ceiling 2400 (default 3600): the slowest CI job is a pure part
+        # (10-24 min on windows, estimated 2026-12-27; ubuntu's whole pure
+        # lane 34 min). Worst case a ceiling kill at 40 min plus its rerun stays
+        # inside 90. Real hangs are caught by the 600 s stall kill, not by this
+        # ceiling.
+        # --cov --cov-data-only: one .coverage.<job> file per job, combined and
+        # checked by the `coverage` job.
+        # --parallel-lanes (ubuntu, the one leg with both lanes): the pure job
+        # runs beside the serial Qt lane; with --qt-workers 1 at most two
+        # children, never two Qt children.
         # --qt-workers 1 (plans/suite-runtime-step6-qt-parallel.md): the local
         # default is 2 Qt workers; CI stays on one Qt child until a CI parity
         # run proves 2 workers there (follow-up).
         continue-on-error: ${{ matrix.os == 'ubuntu-latest' }}
         timeout-minutes: 90
-        run: python scripts/run_suite.py --parallel-lanes --qt-workers 1 -m "not local_only and not needs_fixtures" --file-ceiling 2400 --junit pytest-report.xml ${{ matrix.cov_args }}
+        run: python scripts/run_suite.py ${{ matrix.lane_args }} --parallel-lanes --qt-workers 1 -m "not local_only and not needs_fixtures" --file-ceiling 2400 --junit pytest-report.xml ${{ matrix.cov_args }}
       - name: Upload junit report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-report-${{ matrix.os }}
+          name: pytest-report-${{ matrix.os }}-${{ matrix.part }}
           path: pytest-report.xml
           if-no-files-found: warn
       - name: Upload supervisor evidence (heartbeats, logs, stack dumps of hung files)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-suite-evidence-${{ matrix.os }}
+          name: run-suite-evidence-${{ matrix.os }}-${{ matrix.part }}
           path: |
             .run_suite/**/*.heartbeat
             .run_suite/**/*.log
@@ -348,8 +382,41 @@ jobs:
           # .run_suite/ is a dot-directory; upload-artifact v4 skips hidden paths
           # unless told otherwise (the 2026-10-23 hang drill uploaded nothing).
           include-hidden-files: true
-      - name: Upload coverage.xml (windows leg; advisory numbers, see PR-12)
-        if: always() && matrix.os == 'windows-latest'
+      - name: Upload this part's coverage data (windows; the coverage job combines the parts)
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-data-${{ matrix.part }}
+          path: .coverage.*
+          if-no-files-found: error
+          include-hidden-files: true
+
+  coverage:
+    name: Coverage floor over all windows parts (blocking)
+    # Runs only when every windows part passed: a red part has less coverage,
+    # and it already fails the run. Windows, so that the measured paths match.
+    needs: test-functional
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install coverage
+        run: python -m pip install coverage -c constraints-ci.txt
+      - name: Download every part's data files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-data-*
+          merge-multiple: true
+      - name: Combine and write coverage.xml
+        run: |
+          python -m coverage combine
+          python -m coverage xml
+      - name: Check the floor (pyproject.toml fail_under)
+        run: python -m coverage report
+      - name: Upload coverage.xml
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: coverage-xml-windows

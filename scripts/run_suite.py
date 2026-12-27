@@ -30,6 +30,7 @@ Usage (from anywhere; paths derive from this file)::
     python scripts/run_suite.py -m "not local_only" --junit report.xml --cov
     python scripts/run_suite.py --lane qt --qt-workers 1  # Qt files one at a time, discovery order
     python scripts/run_suite.py --lane pure -- -x     # args after -- go to pytest
+    python scripts/run_suite.py --lane pure --pure-shard 2/3 --cov --cov-data-only  # one CI machine's part
 """
 from __future__ import annotations
 
@@ -1487,9 +1488,17 @@ def discover(test_dir: Path = REPO_ROOT / "test_scripts") -> list[Path]:
 
 
 def build_jobs(
-    files: list[Path], lane: str, marker_expr: str | None, passthrough: list[str]
+    files: list[Path],
+    lane: str,
+    marker_expr: str | None,
+    passthrough: list[str],
+    pure_shard: tuple[int, int] | None = None,
 ) -> list[JobSpec]:
     """Qt files -> one job each (named after the stem); pure files -> one ``pure`` job.
+
+    *pure_shard* ``(k, n)`` keeps every n-th pure file from the k-th on: neighbours in name order are alike and
+    often slow together, so they land in different shards.  The job is then named ``pure-<k>of<n>``, because the
+    shards' coverage files and evidence meet in one directory.
 
     A job's name names every file its child owns (log, junit, heartbeat, evidence, ``.coverage.<name>``), and two
     Qt workers may run at once, so a stem that repeats (``--files a/test_x.py b/test_x.py``) gets ``-2``, ``-3``;
@@ -1513,8 +1522,12 @@ def build_jobs(
         else:
             pure_files.append(path)
     jobs: list[JobSpec] = []
+    pure_name = "pure"
+    if pure_shard is not None:
+        k, n = pure_shard
+        pure_files, pure_name = pure_files[k - 1 :: n], f"pure-{k}of{n}"
     if lane in ("pure", "all") and pure_files:
-        jobs.append(JobSpec("pure", pure_files, "pure", marker_expr, list(passthrough)))
+        jobs.append(JobSpec(pure_name, pure_files, "pure", marker_expr, list(passthrough)))
     if lane in ("qt", "all"):
         jobs.extend(qt_jobs)
     return jobs
@@ -1533,6 +1546,13 @@ def _positive_int(text: str) -> int:
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be at least 1, not {value}")
     return value
+
+
+def _shard(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+)/(\d+)", text)
+    if match is None or not 1 <= int(match[1]) <= int(match[2]):
+        raise argparse.ArgumentTypeError(f"not K/N with 1 <= K <= N: {text!r}")
+    return int(match[1]), int(match[2])
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1583,7 +1603,22 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"run up to N Qt files at once, longest first (default {DEFAULT_QT_WORKERS}); {QT_SERIAL_MARKER} files "
         "then run one at a time with no other Qt child alive; 1 runs the Qt files one at a time in discovery order",
     )
+    parser.add_argument(
+        "--pure-shard",
+        type=_shard,
+        metavar="K/N",
+        help="with --lane pure: only the K-th of N parts of the pure files (CI runs each part on its own machine)",
+    )
+    parser.add_argument(
+        "--cov-data-only",
+        action="store_true",
+        help="with --cov: leave the .coverage.<job> files for a later `coverage combine`, no report and no gate here",
+    )
     args = parser.parse_args(argv)
+    if args.pure_shard is not None and args.lane != "pure":
+        parser.error("--pure-shard needs --lane pure")
+    if args.cov_data_only and not args.cov:
+        parser.error("--cov-data-only needs --cov")
     args.passthrough = passthrough
     return args
 
@@ -1978,7 +2013,7 @@ def resolve_qt_workers(args: argparse.Namespace, env: Mapping[str, str] | None =
 
 def stamp_lanes(args: argparse.Namespace) -> tuple[str, ...]:
     """The lanes this run may stamp (scripts/suite_stamp.py): only a whole, unfiltered lane counts."""
-    if args.files or args.marker_expr or args.passthrough:
+    if args.files or args.marker_expr or args.passthrough or args.pure_shard:
         return ()
     return suite_stamp.REQUIRED_LANES if args.lane == "all" else (args.lane,)
 
@@ -2197,7 +2232,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.marker_expr is None and not args.files:
         print(f"run_suite: {FIXTURE_MARKER} tests included ({fixture_why})", flush=True)
-    jobs = build_jobs(files, args.lane, args.marker_expr, passthrough)
+    jobs = build_jobs(files, args.lane, args.marker_expr, passthrough, args.pure_shard)
     if not jobs:
         print("run_suite: no jobs selected (check --lane / --files)", flush=True)
         return 1
@@ -2227,7 +2262,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = aggregate(results, out_junit, time.monotonic() - started)
     rc = exit_code(summary)
-    if args.cov:
+    if args.cov and not args.cov_data_only:
         python = sys.executable
         subprocess.run([python, "-m", "coverage", "combine"], cwd=str(REPO_ROOT), check=False)
         subprocess.run([python, "-m", "coverage", "xml"], cwd=str(REPO_ROOT), check=False)

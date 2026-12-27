@@ -23,6 +23,7 @@ from model.text_commit.dto import CommitStatus, RejectReason
 from model.text_commit.engine import PlanRejection, TieredCommitEngine
 from model.text_commit.pdf_lexer import TokenKind, lex_content_stream
 from model.vector_paths.scan import PathFlag, scan_page
+from test_scripts.speed_limits import time_limit, untraced
 
 GHOST = b" EI 50 50 5 5 re f "
 TAIL = b" 10 10 5 5 re f "
@@ -468,15 +469,16 @@ def test_refused_images_do_not_stall_the_image_scanner(name: str) -> None:
         data = HOSTILE[name](size)
         best = float("inf")
         for _ in range(5):
-            start = time.perf_counter()
-            scan_stream(data)
-            best = min(best, time.perf_counter() - start)
+            with untraced():
+                start = time.perf_counter()
+                scan_stream(data)
+                best = min(best, time.perf_counter() - start)
             if best > 1:
                 break
         return best
 
     long = seconds(128 << 10)
-    assert long < 0.1
+    assert long < time_limit(0.1)
     assert long < 8 * seconds(32 << 10) + 0.01  # four times the bytes; quadratic would be sixteen
 
 

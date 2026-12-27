@@ -164,6 +164,9 @@ markers = [
 # baseline methodology.
 source = ["model", "controller", "view"]
 branch = false
+# test_write_guard.py compiles its probes under this name, as if they were product
+# code. No such file exists, and `coverage report` fails on a missing source.
+omit = ["model/write_guard_probe.py"]
 
 [tool.coverage.report]
 # R6.3 coverage FLOOR, set AT-OR-BELOW the measured baseline so it catches a real

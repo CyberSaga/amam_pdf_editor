@@ -23,6 +23,7 @@ from model.pdf_content_ops import (
     tokenize_content_stream,
 )
 from model.pdf_model import PDFModel
+from test_scripts.speed_limits import time_limit, untraced
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -577,9 +578,10 @@ def _best_time(fn, arg, repeats: int = 3) -> float:
 
     best = float("inf")
     for _ in range(repeats):
-        t0 = time.perf_counter()
-        fn(arg)
-        best = min(best, time.perf_counter() - t0)
+        with untraced():
+            t0 = time.perf_counter()
+            fn(arg)
+            best = min(best, time.perf_counter() - t0)
     return best
 
 
@@ -588,7 +590,7 @@ def test_nested_scope_scan_is_fast_and_scales_linearly():
     large = _nested_do_stream(4_000)
     assert len(large) >= 40_000
     t_large = _best_time(scan_stream, large)
-    assert t_large < 0.05, f"{t_large * 1000:.1f} ms"
+    assert t_large < time_limit(0.05), f"{t_large * 1000:.1f} ms"
     # the quadratic algorithm takes about 4x for 2x; linear stays near 2x (generous bound)
     assert t_large / _best_time(scan_stream, small) < 3.2
     # the reference is genuinely quadratic here, so the test distinguishes the two
