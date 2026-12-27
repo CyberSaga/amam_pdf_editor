@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import fitz
 
+from model.doc_bytes import encrypted_rewrite_loss
 from model.text_normalization import strip_unrenderable_controls
 from utils.pdf_object_source import exact_set_key
 
@@ -147,11 +148,13 @@ class WatermarkTool(ToolExtension):
 
     def on_session_open(self, session_id: str, doc: fitz.Document) -> None:
         watermarks = self._load_watermarks_from_doc(doc)
+        if watermarks and encrypted_rewrite_loss(doc) == "content":
+            watermarks = []  # view only: its ink cannot be taken back, so it stays a part of the page
         self._watermarks_by_session[session_id] = watermarks
         self._seed_page_identity(session_id, len(doc), watermarks)
         self._modified_sessions.discard(session_id)
         if watermarks:
-            self._model.write_gate.prepare_write()  # the one write of an open: the table must be settled first
+            self._model._settle_table_before_write()  # the one write of an open: the table must be settled first
             self._take_back_saved_copies(doc, watermarks)
 
     def adopt_session_watermarks(self, session_id: str, watermarks: list[dict], *, modified: bool) -> None:

@@ -63,6 +63,7 @@ from utils.pdf_object_source import (
     printed_objects,
     text_holds_empty_name,
     written_bytes_hold_empty_name,
+    xref_object_exact,
 )
 
 logger = logging.getLogger(__name__)
@@ -363,6 +364,88 @@ def source_is_encrypted(doc: fitz.Document) -> bool:
         return True  # unknown: treat as encrypted, i.e. keep plaintext in memory
 
 
+class EncryptedRewriteError(RuntimeError):
+    """A whole write of this encrypted document would damage it, so it was refused before anything was written
+    (OA-20261225-01 = A).  The message is plain zh-TW and can be shown as it is."""
+
+
+ENCRYPTED_REWRITE_MESSAGE = (
+    "這個加密檔的加密設定比較特殊，整份重寫會讓部分內容損壞，因此已取消，沒有寫出任何檔案。"
+    "檔案仍可檢視；小幅修改（例如新增註解）可以用「儲存」存回原檔。"
+    "如果編輯過程必須整份重寫檔案（例如刪除頁面、改寫文字或復原），就無法儲存。"
+)
+ENCRYPTED_VIEW_ONLY_MESSAGE = (
+    "這個加密檔的加密設定比較特殊，寫入任何修改都會讓頁面內容損壞，因此只能檢視，"
+    "無法編輯、搜尋、辨識文字、儲存、另存或列印。檔案沒有變更。"
+)
+UNSAVABLE_EDIT_MESSAGE = (
+    "注意：目前的修改無法儲存，也無法另存。\n這個加密檔的加密設定比較特殊，這次的編輯需要整份重寫檔案，"
+    "而重寫會讓部分內容損壞。原檔沒有變更；要繼續使用，請不儲存並關閉檔案後重新開啟。"
+)
+
+
+def encrypted_rewrite_loss(doc: fitz.Document) -> str | None:
+    """What MuPDF's whole write with ``encryption=KEEP`` damages in ``doc``: ``"content"``, ``"metadata"`` (only a
+    metadata stream, nothing a page shows) or ``None``.  Reads only.
+
+    An append encrypts the streams it writes with the same wrong method, so a ``"content"`` file takes no write at all
+    (``PDFModel._before_write``); on a ``"metadata"`` file an append is right.
+
+    Two faults of the writer (1.27.1; every encrypted file of the corpus compared stream by stream, 2026-12-27):
+
+    * it encrypts streams with the method for STRINGS (``/StrF``), a reader decrypts them with ``/StmF``;
+    * it encrypts a stream with a ``/Crypt`` filter of its own, which a reader takes as it is.
+
+    A stream with no bytes gets a wrong ``/Length`` too; it holds nothing to lose and is not reported."""
+    if not isinstance(doc, fitz.Document) or doc.is_closed or not doc.is_pdf or not source_is_encrypted(doc):
+        return None
+
+    def method(role: str) -> str:
+        kind, name = doc.xref_get_key(-1, f"Encrypt/{role}")
+        if kind != "name" or name == "/Identity":
+            return "/None"
+        return doc.xref_get_key(-1, f"Encrypt/CF{name}/CFM")[1]
+
+    if method("StmF") != method("StrF"):
+        return "content"
+    loss = None
+    for xref in range(1, doc.xref_length()):
+        try:
+            if not doc.xref_is_stream(xref) or "/Crypt" not in _filters(doc, xref):
+                continue
+            if doc.xref_get_key(xref, "Type")[1] != "/Metadata":
+                return "content"
+            loss = "metadata"
+        except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase) as exc:
+            # an unreadable object is none a write could damage further
+            logger.warning("encrypted document: the filter of object %d cannot be read: %s", xref, exc)
+    return loss
+
+
+def _filters(doc: fitz.Document, xref: int) -> list[str]:
+    kind, value = doc.xref_get_key(xref, "Filter")
+    if kind == "xref":
+        value = xref_object_exact(doc, int(value.split()[0]))
+    return re.findall(r"/[^\s/\[\]]+", value)
+
+
+def refuse_lossy_rewrite(doc: fitz.Document) -> None:
+    """Raise :class:`EncryptedRewriteError` when a file or a hand-off made by a whole write of ``doc`` would be damaged
+    in any way.  Snapshots that never leave the program refuse damaged page content only (:func:`serialize_doc`)."""
+    refuse_loss(encrypted_rewrite_loss(doc))
+
+
+def refuse_loss(loss: str | None) -> None:
+    if loss is not None:
+        raise EncryptedRewriteError(ENCRYPTED_VIEW_ONLY_MESSAGE if loss == "content" else ENCRYPTED_REWRITE_MESSAGE)
+
+
+def _refuse_lossy_snapshot(doc: fitz.Document, encryption: int) -> None:
+    """A snapshot with damaged pages would come back as the document (undo) or as a blank picture (render)."""
+    if encryption == fitz.PDF_ENCRYPT_KEEP and encrypted_rewrite_loss(doc) == "content":
+        refuse_loss("content")
+
+
 def serialize_doc(
     doc: fitz.Document,
     *,
@@ -391,6 +474,7 @@ def serialize_doc(
         "deflate": deflate,
         "encryption": encryption,
     }
+    _refuse_lossy_snapshot(doc, encryption)
     if in_memory or (encryption != fitz.PDF_ENCRYPT_KEEP and source_is_encrypted(doc)):
         return serialize_in_memory(doc, **options)
     try:
@@ -685,6 +769,7 @@ def serialize_in_memory(
         raise ValueError("document closed or encrypted")
     if doc.page_count < 1:
         raise ValueError("cannot save with zero pages")
+    _refuse_lossy_snapshot(doc, encryption)
     pdf = as_pdf(doc)
     opts = mupdf.PdfWriteOptions()
     opts.do_incremental = 0

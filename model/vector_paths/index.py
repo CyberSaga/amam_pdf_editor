@@ -680,6 +680,96 @@ def combine(old: np.ndarray, new: np.ndarray, how: Literal["replace", "add", "to
     return old ^ new
 
 
+# pt: endpoints this close are one point.  The stored coordinates carry float32 rounding, so a line drawn twice (in the
+# other direction, or under another matrix) differs by up to about 1e-4; a plotter's next pen stroke is 0.06 away.
+_SAME_POINT = 1e-3
+_BESIDE = 0.5  # pt: how far a parallel line may lie to count as beside another one
+
+
+def _single_strokes(index: VectorIndex) -> np.ndarray:
+    """The editable, visible paths that are one stroked segment and no dot."""
+    paths = index.paths
+    out = _editable(index) & (paths["seg_count"] == 1) & (paths["paint"] == PAINT_NAMES.index("S"))
+    out &= inside_clip(index) & ~_invisible(index)[1]
+    out[index.dots["path"]] = False
+    return out
+
+
+def line_overlaps(index: VectorIndex, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """(coincident, nearby): the lines with the chosen line's endpoints in page space (itself included), and the
+    other lines of the same length and direction within 0.5 pt of it.  None unless one straight stroke is chosen."""
+    paths = index.paths
+    chosen = np.flatnonzero(mask)
+    if len(chosen) != 1:
+        return None
+    row = chosen[0]
+    eligible = _single_strokes(index)
+    if not eligible[row]:
+        return None
+    # A bounding box only narrows the search. Opposite diagonals can share a box.
+    box = paths["bbox"][row]
+    for axis in range(4):
+        eligible &= np.abs(paths["bbox"][:, axis] - box[axis]) <= _BESIDE
+    rows = np.flatnonzero(eligible)
+    segments = index.segments[paths["seg_start"][rows]]
+    target = index.segments[paths["seg_start"][row]]
+    dx = target["x1"] - target["x0"]
+    dy = target["y1"] - target["y0"]
+    if target["from_cubic"] or (dx == 0 and dy == 0):
+        return None
+    exact = np.zeros(len(paths), dtype=bool)
+    nearby = np.zeros(len(paths), dtype=bool)
+    straight = ~segments["from_cubic"]
+    for x0, y0, x1, y1 in (("x0", "y0", "x1", "y1"), ("x1", "y1", "x0", "y0")):
+        start_dx = segments[x0] - target["x0"]
+        start_dy = segments[y0] - target["y0"]
+        end_dx = segments[x1] - target["x1"]
+        end_dy = segments[y1] - target["y1"]
+        gap = np.max(np.abs([start_dx, start_dy, end_dx, end_dy]), axis=0)
+        exact[rows] |= straight & (gap <= _SAME_POINT)
+        translated = (np.abs(start_dx - end_dx) <= _SAME_POINT) & (np.abs(start_dy - end_dy) <= _SAME_POINT)
+        nearby[rows] |= straight & translated & (np.hypot(start_dx, start_dy) <= _BESIDE)
+    return exact, nearby & ~exact
+
+
+def widen_lines(index: VectorIndex, mask: np.ndarray) -> np.ndarray | None:
+    """``mask`` and every line of the same length and direction within 0.5 pt of one of its lines.  None unless the
+    mask holds only such lines of one length and direction.  One step: a wide line needs one more call per 0.5 pt."""
+    chosen = np.flatnonzero(mask)
+    if len(chosen) == 0:
+        return None
+    rows = np.flatnonzero(_single_strokes(index))
+    segments = index.segments[index.paths["seg_start"][rows]]
+    straight = ~segments["from_cubic"]
+    rows, segments = rows[straight], segments[straight]
+    at = int(np.searchsorted(rows, chosen[0]))
+    if at == len(rows) or rows[at] != chosen[0]:
+        return None
+    start = np.stack([segments["x0"], segments["y0"]], axis=1).astype(np.float64)
+    end = np.stack([segments["x1"], segments["y1"]], axis=1).astype(np.float64)
+    along = end[at] - start[at]
+    if not along.any():
+        return None
+    same = np.abs(end - start - along).max(axis=1)
+    turned = np.abs(start - end - along).max(axis=1)
+    begin = np.where((turned < same)[:, None], end, start)  # where the line starts, read in the chosen direction
+    off = np.minimum(same, turned)
+    # A step may have added lines a rounding away from another first line: a chosen one gets more room than a new one.
+    family = (off <= _SAME_POINT) | (np.isin(rows, chosen) & (off <= 10 * _SAME_POINT))
+    rows, begin = rows[family], begin[family]
+    held = np.isin(rows, chosen)
+    if int(held.sum()) != len(chosen):
+        return None
+    out = mask.copy()
+    seeds = begin[held]
+    close = np.all((begin >= seeds.min(axis=0) - _BESIDE) & (begin <= seeds.max(axis=0) + _BESIDE), axis=1)
+    rows, begin = rows[close], begin[close]
+    for first in range(0, len(seeds), 256):
+        gap = begin[:, None, :] - seeds[None, first:first + 256, :]
+        out[rows[(np.hypot(gap[..., 0], gap[..., 1]) <= _BESIDE).any(axis=1)]] = True
+    return out
+
+
 def summary(index: VectorIndex, mask: np.ndarray) -> tuple[int, int, tuple[float, float, float, float] | None]:
     """(selected, skipped, bbox): a masked row that is not editable is skipped, never selected."""
     _check_mask(index, mask)

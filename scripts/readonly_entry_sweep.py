@@ -382,6 +382,11 @@ def _vector_pick(c: Context) -> None:
                 }:
                     raise
             c.model.reselect_moved_vectors(n, mask.copy(), selected)
+            token = c.model.live_vector_selection_token()
+            if token is not None:
+                c.model.vector_line_overlaps(token)
+                c.model.select_coincident_vector_lines(token)
+                c.model.widen_vector_line_selection(c.model.live_vector_selection_token())
     c.model.clear_vector_selection()
 
 
@@ -515,6 +520,10 @@ READERS: dict[str, tuple[str, Reader]] = {
     "get_object_info_at_point": (
         "page", lambda c: c.model.get_object_info_at_point(c.page.page_num, c.page.centre),
     ),
+    "has_ocr_layer": ("page", lambda c: c.model.has_ocr_layer(c.page.page_num)),
+    "ocr_text_at": ("page", lambda c: c.model.ocr_text_at(c.page.page_num, c.page.centre)),
+    "edits_need_a_refused_write": ("page", lambda c: c.model.edits_need_a_refused_write()),
+    "refuse_unsavable_rewrite": ("page", lambda c: c.model.refuse_unsavable_rewrite()),
     "image_scan_input": ("page", lambda c: c.model.image_scan_input(c.page.page_num)),
     "image_scan_set_key": ("page", lambda c: c.model.image_scan_set_key(c.page.page_num)),
     "image_scan_lookup": ("page", lambda c: c.model.image_scan_lookup(c.page.page_num)),

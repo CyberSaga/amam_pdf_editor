@@ -204,6 +204,13 @@ class VectorSelectionManager:
             return None
         return int(self.token)
 
+    def select_overlaps(self, with_nearby: bool = False) -> bool:
+        token = self._displayed_token()
+        if token is None:
+            return False
+        self._view.sig_vector_overlap.emit(token, with_nearby)
+        return True
+
     def delete_pressed(self) -> bool:
         """Del / Backspace in the vector mode.  True (the key is consumed) whenever a vector selection is displayed,
         even if the controller refuses the delete: it must never fall through to the object delete.  A selection
@@ -224,6 +231,10 @@ class VectorSelectionManager:
         delete = menu.addAction("刪除")
         delete.setEnabled(token is not None and self.supports_delete)
         delete.triggered.connect(lambda _checked=False, t=token: self._view.sig_vector_delete.emit(int(t)) if t is not None else None)
+        if token is not None and self.count == 1:
+            for text, nearby in (("選取端點重合的直線\tO", False), ("選取重合和鄰近平行的直線\tShift+O", True)):
+                overlap = menu.addAction(text)
+                overlap.triggered.connect(lambda _checked=False, t=token, n=nearby: self._view.sig_vector_overlap.emit(t, n))
         clear = menu.addAction("取消選取")
         clear.setEnabled(token is not None)
         clear.triggered.connect(lambda _checked=False, t=token: self._view.sig_vector_clear.emit(int(t)) if t is not None else None)

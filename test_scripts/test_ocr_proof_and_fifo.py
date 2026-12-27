@@ -143,7 +143,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
     monkeypatch.setattr(scan, "apply_ocr_spans", apply)
     controller = SimpleNamespace(
         model=scan,
-        view=SimpleNamespace(clear_vector_selection=lambda: None),
+        view=SimpleNamespace(clear_vector_selection=lambda: None, vector_delete_progress=lambda *_a: None, _show_toast=lambda *_a, **_k: None),
         _transaction_holds_document=lambda: False,
         _vector_pump=lambda *_: None,
         _invalidate_active_render_state=lambda: None,
@@ -152,6 +152,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
     )
     controller._record_vector_plan = MethodType(PDFController._record_vector_plan, controller)  # the real recorder
 
+    controller._delete_vector_selection = lambda token: PDFController._delete_vector_selection(controller, token)
     PDFController._on_vector_delete(controller, selected.token)
     assert trace == ["vector refresh", "prove"]
     assert scan.pending_ocr_count == 2

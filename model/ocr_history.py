@@ -535,6 +535,8 @@ def _accept(model: PDFModel, page_idx: int, layer: OcrLayer | None) -> None:
     if store is None or not _is_page(model.doc, page_idx):
         raise ocr_layer.OcrLayerError("no such page")
     old = _layer_of(store, model.doc, page_idx)
+    if old is not None:  # replaced text needs a whole write, and OCR text has no undo: refuse before the change
+        model.refuse_unsavable_rewrite()
     page_id = store.page_ids[page_idx]
     known = page_id in store.layers
     note_table(model)

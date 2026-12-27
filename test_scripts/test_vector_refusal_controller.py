@@ -267,7 +267,8 @@ def test_a_storage_refused_delete_keeps_the_selection_drawn_says_why_and_del_ret
         assert _press_delete(view).isAccepted()  # retry = press Del again on the drawn selection
         assert _wait(qapp, lambda: SQUARE_OP not in _stream(model)), (model.last_object_op_refusal, toasts)
         assert LINE_OP in _stream(model) and model.command_manager.undo_count == 1
-        assert toasts == [] and errors == []
+        assert toasts == ["已刪除 1 個向量物件｜Ctrl+Z 復原"] and errors == []
+        assert view._vector_progress.isHidden()
         _assert_nothing_drawn_and_actions(view, model, can_undo=True, can_redo=False)
     finally:
         _close(view, model, qapp, controller)
@@ -497,10 +498,11 @@ def test_a_file_rung_delete_then_undo_and_redo_through_the_controller(qapp, monk
         assert model.verify_vector_digest(cmd.vector_digest_after)
         _assert_nothing_drawn_and_actions(view, model, can_undo=True, can_redo=False)
         assert all(f.exists() for f in files)  # history files outlive the steps that read them
-        assert toasts == [] and errors == []
+        assert toasts == ["已刪除 1 個向量物件｜Ctrl+Z 復原"] and errors == []
         _select(qapp, view, LINE)  # the next selection in the latched session deletes too
         assert _press_delete(view).isAccepted()
         assert _wait(qapp, lambda: LINE_OP not in _stream(model))
-        assert cm.undo_count == 2 and toasts == [] and errors == []
+        assert cm.undo_count == 2 and errors == []
+        assert toasts == ["已刪除 1 個向量物件｜Ctrl+Z 復原"] * 2
     finally:
         _close(view, model, qapp)

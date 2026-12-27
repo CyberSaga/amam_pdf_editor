@@ -37,6 +37,18 @@ class ObjectRef:
 
 
 @dataclass(frozen=True)
+class OcrTextHit:
+    """One line of the page managed OCR text.  ``digest`` names the layer it was read from: a later recognition or
+    rewrite makes the hit stale.  ``rect`` is in displayed space."""
+
+    page_num: int
+    index: int
+    digest: str
+    text: str
+    rect: fitz.Rect
+
+
+@dataclass(frozen=True)
 class ObjectHitInfo:
     object_kind: str
     object_id: str

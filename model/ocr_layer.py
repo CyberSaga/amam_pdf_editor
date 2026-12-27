@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -78,6 +79,7 @@ class LayerSpan:
     rect: Rect4
     text: str
     ops: bytes
+    area: Rect4 | None = None  # of a rewritten line: the area it was recognised in; ``rect`` is that and the ink
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ class OcrLayer:
             {
                 "v": VERSION,
                 "bbox": self.bbox,
-                "spans": [[*span.rect, span.text, len(span.ops)] for span in self.spans],
+                "spans": [[*s.rect, s.text, len(s.ops), *([s.area] if s.area else [])] for s in self.spans],
                 "fonts": [[font.name, *font.objects] for font in self.fonts],
             },
             ensure_ascii=True,
@@ -123,6 +125,25 @@ class OcrLayer:
         if len(kept) == len(self.spans):
             return self
         return replace(self, spans=kept, digest="") if kept else None
+
+    def with_span(self, index: int, other: OcrLayer | None) -> OcrLayer | None:
+        """This layer with span ``index`` replaced by the spans of ``other`` (``None``: dropped); ``None`` when nothing is
+        left.  The recognised area stays covered, so a later redaction of it still finds the line."""
+        area = self.spans[index].area or self.spans[index].rect
+        new = () if other is None else tuple(replace(s, rect=_union(area, s.rect), area=area) for s in other.spans)
+        spans = (*self.spans[:index], *new, *self.spans[index + 1:])
+        if not spans:
+            return None
+        fonts = {font.name: font for font in self.fonts}
+        for font in () if other is None else other.fonts:
+            if fonts.setdefault(font.name, font) != font:
+                raise OcrLayerError(f"two different fonts are named {font.name}")
+        return OcrLayer(spans, tuple(fonts.values()), self.bbox if other is None else _union(self.bbox, other.bbox))
+
+    def span_at(self, x: float, y: float) -> int | None:
+        """The smallest span over a point of PDF user space; of equal ones the last."""
+        over = [(_area(s.rect), -i) for i, s in enumerate(self.spans) if _holds(s.rect, x, y)]
+        return -min(over)[1] if over else None
 
 
 @dataclass(frozen=True)
@@ -425,16 +446,21 @@ def read(doc: fitz.Document, page_xref: int) -> OcrLayer | None:
     return None if located is None else located[1]
 
 
+def _rect4(x0: Any, y0: Any, x1: Any, y1: Any) -> Rect4:
+    return (float(x0), float(y0), float(x1), float(y1))
+
+
 def _from_meta(meta: bytes, stream: bytes) -> OcrLayer:
     data = json.loads(meta)
     if data["v"] != VERSION:
         raise ValueError("version")
     spans: list[LayerSpan] = []
     pos = 0
-    for x0, y0, x1, y1, text, length in data["spans"]:
+    for x0, y0, x1, y1, text, length, *area in data["spans"]:
         if type(length) is not int or length < 0 or pos + length > len(stream):
             raise ValueError("span length")
-        spans.append(LayerSpan((float(x0), float(y0), float(x1), float(y1)), str(text), stream[pos : pos + length]))
+        rect = _rect4(x0, y0, x1, y1)
+        spans.append(LayerSpan(rect, str(text), stream[pos : pos + length], _rect4(*area[0]) if area else None))
         pos += length
     if not spans:
         raise ValueError("empty")
@@ -653,7 +679,27 @@ def without_layer(doc: fitz.Document, page_xref: int) -> Iterator[None]:
         attach(doc, page_xref, layer, reuse=ref)
 
 
+class OcrTextNotWritable(OcrLayerError):
+    """No built-in font has these characters (``args[0]``); nothing was changed."""
+
+
 # ------------------------------------------------------------------ building a layer
+
+# What ``Page.insert_text`` writes for one line: an optional turn, the origin, font and size.
+_NUM = rb"(-?[\d.]+)"
+_PLACED = re.compile(
+    rb"\s*q\s+BT\s+(?:" + rb"\s+".join([_NUM] * 6) + rb"\s+cm\s+)?1 0 0 1 " + _NUM + rb" " + _NUM + rb" Tm\s+/\S+ " + _NUM + rb" Tf "
+)
+
+
+def placement(span: LayerSpan) -> tuple[fitz.Point, float, int]:
+    """``(baseline origin in PDF user space, size, rotation)`` a span was written with."""
+    found = _PLACED.match(span.ops)
+    if found is None:
+        raise OcrLayerError("the OCR line was not written by this program's text writer")
+    turn = fitz.Matrix(*(float(v) for v in found.groups()[:6])) if found[1] is not None else fitz.Matrix(1, 1)
+    angle = round(math.degrees(math.atan2(turn.b, turn.a))) % 360
+    return fitz.Point(float(found[7]), float(found[8])) * turn, float(found[9]), angle
 
 
 def _font_record(doc: fitz.Document, name: str, xref: int) -> LayerFont:
@@ -742,6 +788,14 @@ def _ink_rects(page: fitz.Page, shows: list[int]) -> list[Rect4 | None]:
     return out
 
 
+def _area(r: Rect4) -> float:
+    return (r[2] - r[0]) * (r[3] - r[1])
+
+
+def _holds(r: Rect4, x: float, y: float) -> bool:
+    return r[0] <= x <= r[2] and r[1] <= y <= r[3]
+
+
 def _union(a: Rect4, b: Rect4) -> Rect4:
     return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
 
@@ -762,11 +816,13 @@ __all__ = [
     "SENTINEL_ORIGIN",
     "LayerRef",
     "LayerSpan",
+    "OcrTextNotWritable",
     "OcrLayer",
     "OcrLayerError",
     "attach",
     "base_page_text",
     "build",
+    "placement",
     "detach",
     "find",
     "forget_strings",

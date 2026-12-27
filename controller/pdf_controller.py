@@ -36,6 +36,8 @@ from model.edit_commands import (
     SnapshotCommand,
 )
 from model.edit_requests import RebuildConsent, StyleOverrides, UnkeepableGlyph
+from model.doc_bytes import UNSAVABLE_EDIT_MESSAGE, EncryptedRewriteError, refuse_lossy_rewrite
+from model.ocr_layer import OcrTextNotWritable
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
 from model.write_gate import WriteGateBusy
 from model.text_edit_refusal import TextEditRefusal, TextEditRefused
@@ -46,6 +48,7 @@ from model.object_requests import (
     InsertImageObjectRequest,
     MoveObjectRequest,
     ObjectLookupPending,
+    OcrTextHit,
     TEXT_LOOKUP_PENDING,
     ResizeObjectRequest,
     RotateObjectRequest,
@@ -374,6 +377,7 @@ class PDFController:
         self._optimize_worker: _OptimizePdfCopyWorker | None = None
         self._optimize_worker_bridge: _OptimizeWorkerBridge | None = None
         self._optimize_paused_session_id: str | None = None
+        self._unsavable_warned: set[str | None] = set()  # sessions told that their edits cannot be saved
         self._optimize_close_pending = False
         # F11-1: tab activations from outside the user's flow (forwarded
         # opens, worker completions) queued until no modal is up.
@@ -562,6 +566,7 @@ class PDFController:
         if hasattr(self.view, "sig_vector_select"):  # vector delete (card B7); the slots do nothing when it is switched off
             self.view.sig_vector_select.connect(self._live_only(self._on_vector_select))
             self.view.sig_vector_delete.connect(self._live_only(self._on_vector_delete))
+            self.view.sig_vector_overlap.connect(self._live_only(self._on_vector_overlap))
             self.view.sig_vector_clear.connect(self._live_only(self._on_vector_clear))
         if hasattr(self.view, "sig_vector_move"):
             self.view.sig_vector_move.connect(self._live_only(self._on_vector_move))
@@ -569,6 +574,9 @@ class PDFController:
         self.view.sig_search.connect(self._live_only(self.search_text))
         if hasattr(self.view, "sig_start_ocr"):
             self.view.sig_start_ocr.connect(self._live_only(self.start_ocr))
+        if hasattr(self.view, "sig_clear_page_ocr"):
+            self.view.sig_clear_page_ocr.connect(self._live_only(self.clear_page_ocr))
+            self.view.sig_rewrite_ocr_text.connect(self._live_only(self.rewrite_ocr_text))
         self.view.sig_undo.connect(self._live_only(self.undo))
         self.view.sig_redo.connect(self._live_only(self.redo))
         self.view.sig_mode_changed.connect(self._live_only(self._update_mode))
@@ -724,13 +732,29 @@ class PDFController:
                     self._refresh_document_tabs()
                 return None
             try:
-                return slot(*(args if accepted is None else args[:accepted]))
+                result = slot(*(args if accepted is None else args[:accepted]))
+                self._warn_of_an_unsavable_edit()
+                return result
             except WriteGateBusy:
                 self._refuse_busy(name)
+                return None
+            except EncryptedRewriteError as exc:  # raised before the first write: the document is as it was
+                logger.warning("%s refused: a whole write would damage this encrypted document", name)
+                show_error(self.view, str(exc))
                 return None
 
         guarded.__name__ = name
         return guarded
+
+    def _warn_of_an_unsavable_edit(self) -> None:
+        """Once per session, right after the edit that did it: what is on screen can no longer be saved."""
+        needs = getattr(self.model, "edits_need_a_refused_write", None)
+        if self._is_lost() or needs is None or needs() is not True:
+            return
+        session_id = self.model.get_active_session_id()
+        if session_id not in self._unsavable_warned:
+            self._unsavable_warned.add(session_id)
+            show_error(self.view, UNSAVABLE_EDIT_MESSAGE)
 
     @staticmethod
     def _lost_session_texts(error: SaveRecoveryError) -> tuple[str, str]:
@@ -2528,6 +2552,7 @@ class PDFController:
         if self._has_active_optimize_submission():
             self._show_optimize_progress_dialog("正在最佳化 PDF 副本...")
             return
+        refuse_lossy_rewrite(self.model.doc)  # before the dialogs
 
         meta = self.model.get_session_meta(active_sid) or {}
         source_path = meta.get("path") or "optimized.pdf"
@@ -2638,9 +2663,13 @@ class PDFController:
         # Background scene/index batches for the active tab can dominate large-PDF optimize latency.
         # The worker calls `PDFModel.save_optimized_copy(...)` (facade); optimizer internals live in `model/pdf_optimizer.py`.
         self._optimize_paused_session_id = session_id or self.model.get_active_session_id()
-        source = pdf_optimizer.capture_optimize_source(
-            self.model, self._optimize_paused_session_id
-        )
+        try:
+            source = pdf_optimizer.capture_optimize_source(
+                self.model, self._optimize_paused_session_id
+            )
+        except EncryptedRewriteError:
+            self._optimize_paused_session_id = None
+            raise
         accepted, credentials = self._prompt_optimize_output_credentials(source)
         if not accepted:
             self._optimize_paused_session_id = None
@@ -3378,7 +3407,7 @@ class PDFController:
         unsaved edits were kept), so it is shown as written, without the
         generic prefix that would read like an ordinary failed save.
         """
-        if isinstance(exc, (SaveRecoveryError, SourceChangedOnDiskError, DamagedSessionSaveError)):
+        if isinstance(exc, (SaveRecoveryError, SourceChangedOnDiskError, DamagedSessionSaveError, EncryptedRewriteError)):
             # SourceChangedOnDiskError: the save was refused, nothing written;
             # the message says why and that Save As is the way out (F10-FS-1).
             # DamagedSessionSaveError: same, for a session whose failed edit
@@ -5429,6 +5458,50 @@ class PDFController:
         """Facade: delegate background Surya OCR to the OcrCoordinator."""
         self._ocr_coordinator.start_ocr(request)
 
+    def page_has_ocr_text(self, page_num: int) -> bool:
+        return not self._is_lost() and self.model.has_ocr_layer(page_num)
+
+    def ocr_text_at(self, page_num: int, point: fitz.Point) -> OcrTextHit | None:
+        return None if self._is_lost() else self.model.ocr_text_at(page_num, point)
+
+    def clear_page_ocr(self, page_num: int) -> None:
+        try:
+            cleared = self.model.clear_ocr_layer(page_num)
+        except (WriteGateBusy, EncryptedRewriteError):
+            raise
+        except Exception:  # all or nothing: the page is what it was
+            logger.exception("clearing the OCR text of page %s failed", page_num)
+            show_error(self.view, "無法清除此頁的 OCR 文字，文件沒有變更。")
+            return
+        self._after_ocr_text_change(f"已清除第 {page_num} 頁的 OCR 文字" if cleared else "此頁沒有可清除的 OCR 文字", cleared)
+
+    def rewrite_ocr_text(self, hit: OcrTextHit, new_text: str) -> None:
+        text = " ".join(strip_unrenderable_controls(new_text).split())
+        if text == " ".join(hit.text.split()):
+            return
+        try:
+            changed = self.model.rewrite_ocr_text(hit, text)
+        except (WriteGateBusy, EncryptedRewriteError):
+            raise
+        except OcrTextNotWritable as exc:
+            show_error(self.view, f"OCR 文字無法寫入這些字元：{exc.args[0]}\n文件沒有變更。")
+            return
+        except Exception:
+            logger.exception("rewriting OCR text on page %s failed", hit.page_num)
+            show_error(self.view, "無法改寫這一行 OCR 文字，文件沒有變更。")
+            return
+        done = "已改寫 OCR 文字" if text else "已移除這一行 OCR 文字"
+        self._after_ocr_text_change(done if changed else "此頁的 OCR 文字已經變更，請重新點選", changed)
+
+    def _after_ocr_text_change(self, message: str, changed: bool) -> None:
+        if changed:
+            self._ocr_coordinator._after_ocr_applied()
+            clear_selection = getattr(self.view, "_clear_text_selection", None)
+            if callable(clear_selection):
+                clear_selection()  # it may show text that is gone
+            self._refresh_document_tabs()
+        self.view._show_toast(message, duration_ms=3000)
+
     def cancel_ocr(self) -> None:
         """Facade: cancel any in-flight OCR run (delegates to the coordinator)."""
         self._ocr_coordinator.cancel_ocr()
@@ -5607,6 +5680,42 @@ class PDFController:
             self._vector_drag_outline() if info.supports_move else None,
         )
 
+        if info.count == 1:
+            exact, nearby = self.model.vector_line_overlaps(info.token)
+            if exact > 1 or nearby:
+                message = f"端點重合共 {exact} 條，按 O 全選" if exact > 1 else "已選取 1 條"
+                if nearby:
+                    message += f"｜另有 {nearby} 條鄰近平行線，按 Shift+O 一併選取"
+                self.view._show_toast(message, duration_ms=4500)
+
+    def _on_vector_overlap(self, token: int, with_nearby: bool = False) -> None:
+        """O: the lines coincident with the selected one.  Shift+O: the parallel lines within 0.5 pt too; pressed
+        again it goes on from the lines selected by then, for a wide line made of many strokes."""
+        if self._transaction_holds_document():
+            return
+        if with_nearby:
+            widened = self.model.widen_vector_line_selection(token)
+            if widened is None:
+                self._vector_toast("Shift+O 只適用於長度和方向相同的直線")
+                return
+            count, added = widened
+            if not added:
+                self._vector_toast(f"0.5 pt 內沒有其他平行線（已選取 {count} 條）")
+                return
+            self._redraw_vector_selection()
+            message = f"已選取 {count} 條重合或鄰近的平行線，按 Delete 刪除｜再按 Shift+O 可往外擴大"
+        else:
+            exact, nearby = self.model.select_coincident_vector_lines(token)
+            if exact <= 1:
+                hint = f"，按 Shift+O 可選取 {nearby} 條鄰近平行線" if nearby else ""
+                self._vector_toast("沒有端點重合的直線" + hint)
+                return
+            self._redraw_vector_selection()
+            message = f"已選取 {exact} 條端點重合的直線，按 Delete 刪除"
+            if nearby:
+                message += f"｜另有 {nearby} 條鄰近線，按 Shift+O 一併選取"
+        self.view._show_toast(message, duration_ms=4500)
+
     def _latest_vector_request(self, page_num: int):
         """The pending scan request when it is the latest intent's and asks for ``page_num``; else None."""
         pending = getattr(self, "_vector_pending", None)
@@ -5662,7 +5771,6 @@ class PDFController:
 
     def _on_vector_delete(self, token: int) -> None:
         """Delete the selection that was displayed when the intent was made (Del, or the menu entry opened then)."""
-        from model.vector_paths.edit import plan_delete
         from utils.feature_flags import vector_edit_enabled
 
         if not vector_edit_enabled():
@@ -5670,8 +5778,17 @@ class PDFController:
         if self._transaction_holds_document():
             self._refuse_busy("vector_delete")
             return
+        self.view.vector_delete_progress(1)
+        try:
+            self._delete_vector_selection(int(token))
+        finally:
+            self.view.vector_delete_progress()
+
+    def _delete_vector_selection(self, token: int) -> None:
+        from model.vector_paths.edit import plan_delete
+        from model.vector_paths.index import summary
+
         model = self.model
-        token = int(token)
         page_num = model.vector_selection_page(token)
         inputs = model.vector_plan_inputs(token) if page_num is not None else None
         if page_num is None or inputs is None:  # the selection was replaced or its index is gone: act on nothing
@@ -5681,12 +5798,21 @@ class PDFController:
             self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
             return
         try:
+            count, _, _ = summary(inputs[0], inputs[1])
+            exact, nearby = model.vector_line_overlaps(token)
             plan = plan_delete(*inputs)
         except Exception:
             logger.exception("planning a vector delete failed")
             self._vector_toast("無法刪除這個選取")
             return
-        self._record_vector_plan(plan, token, page_num, "vector_delete", "無法刪除這個選取")
+        self.view.vector_delete_progress(2)
+        if self._record_vector_plan(plan, token, page_num, "vector_delete", "無法刪除這個選取"):
+            message = f"已刪除 {count} 個向量物件"
+            if exact > 1:
+                message += f"｜仍有 {exact - 1} 條重合線"
+            if nearby:
+                message += f"｜另有 {nearby} 條鄰近線"
+            self.view._show_toast(message + "｜Ctrl+Z 復原", duration_ms=4000)
 
     def _on_vector_move(self, token: int, dx: float, dy: float) -> None:
         """Move the displayed selection's movable part by a visual delta (page points), when a drag was released."""
@@ -5729,14 +5855,21 @@ class PDFController:
         model = self.model
 
         def notify_published(command) -> None:
+            if name == "vector_delete":
+                self.view.vector_delete_progress(3)
             self.view.clear_vector_selection()
             self._invalidate_active_render_state()
             self._refresh_after_command(command)
             self._update_undo_redo_tooltips()
 
+        def progress(done: int, total: int) -> None:
+            if name == "vector_delete":
+                self.view.vector_delete_progress(2, done, total)
+            self._vector_pump(done, total)
+
         try:
             # B7 drafts 3: the model edits a private draft and publishes document, history and index in one swap
-            cmd = model.record_vector_delete(plan, token, on_yield=self._vector_pump, on_published=notify_published)
+            cmd = model.record_vector_delete(plan, token, on_yield=progress, on_published=notify_published)
         except WriteGateBusy:
             self._refuse_busy(name)
             return False

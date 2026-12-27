@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from model.edit_commands import CommandManager, SnapshotCommand  # noqa: E402
 from model.object_op_refusal import ObjectOpRefusal  # noqa: E402
-from model.object_requests import VectorSelectionQuery  # noqa: E402
+from model.object_requests import OcrTextHit, VectorSelectionQuery  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
 from model.vector_paths import commit_state as cs  # noqa: E402
 from model.vector_paths.edit import plan_delete  # noqa: E402
@@ -176,6 +176,7 @@ REFUSAL_CALLS = {
     "save_as": lambda m: m.save_as(str(m.saved_path or "x.pdf") + ".out.pdf"),
     "apply_ocr_spans": lambda m: m.apply_ocr_spans(1, [SPAN]),
     "clear_ocr_layer": lambda m: m.clear_ocr_layer(1),
+    "rewrite_ocr_text": lambda m: m.rewrite_ocr_text(OcrTextHit(1, 0, "", "x", fitz.Rect()), "y"),
 }
 
 

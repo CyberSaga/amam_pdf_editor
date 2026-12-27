@@ -69,13 +69,12 @@ class DocumentWriteGate:
         # ever grows, so a cache keyed on it (the render copy, PDFModel.cached_isolated_copy) can never see an old
         # value again, and a write that moves no revision still retires it (doc-mutation-gate proposal 4.1).
         self.write_epoch = 0
-        # Run before every write is let in (``PDFModel._settle_table_before_write``): what must be true of the handle
-        # before an edit exists on it.  It must be cheap when there is nothing to do.
+        # Run before every write is let in (``PDFModel._before_write``): what must be true of the handle before an edit
+        # exists on it.  It must be cheap when there is nothing to do; a raise refuses the write.
         self.before_write: Callable[[], None] | None = None
 
     def prepare_write(self) -> None:
-        """A write is about to start: a gated entry, a lease, a ``CommandManager`` step, or the ink a session open
-        takes back.  Reads never come here."""
+        """A write is about to start: a gated entry, a lease or a ``CommandManager`` step.  Reads never come here."""
         if self.before_write is not None:
             self.before_write()
 
@@ -158,6 +157,7 @@ GATED_MODEL_METHODS: tuple[str, ...] = (
     "apply_pending_redactions",
     "apply_ocr_spans",
     "clear_ocr_layer",
+    "rewrite_ocr_text",
     "add_textbox",
     "add_image_object",
     "edit_text",
@@ -184,7 +184,7 @@ SESSION_CHANGING = frozenset(
 )
 
 # Gated entries that are no write of the active document by themselves, so they do not call ``prepare_write``: the session
-# changes, the open hook, which writes only when it takes ink back (``WatermarkTool.on_session_open`` calls it then), and
+# changes, the open hook, which writes only when it takes ink back (``WatermarkTool.on_session_open`` settles the table then), and
 # the saves with the page cleaning they start with (``apply_pending_redactions`` cleans the pages of earlier edits): every
 # edit they write out came through an entry that prepared, and without one there is nothing to lose (a save back onto the
 # open file prepares by itself, before it decides whether it may append).
@@ -201,6 +201,8 @@ NOT_A_WRITE_ENTRY: dict[str, str] = {
     "build_preview_insert_css": "pure string builder",
     "capture_optimize_source": "reads the live document into bytes",
     "get_object_info_at_point": "read-only hit test",
+    "has_ocr_layer": "reads whether the page has managed OCR text",
+    "ocr_text_at": "read-only hit test of the managed OCR text",
     "paragraph_line_spacing": "reads the text index and the paragraph's fonts; set_paragraph_line_spacing is the writer",
     "refresh_structural_indexes": "rebuilds derived indexes, not document content",
     "save_optimized_copy": "writes a copy file from a snapshot",

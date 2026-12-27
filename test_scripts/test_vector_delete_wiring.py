@@ -236,6 +236,94 @@ def test_a_memory_or_disk_refusal_keeps_the_selection_drawn_and_says_why(qapp, m
         _close(view, model, qapp)
 
 
+def test_overlap_selection_and_nonmodal_delete(qapp, monkeypatch, tmp_path):
+    line = b"20 370 m 120 370 l S "
+    nearby = b"20 370.25 m 120 370.25 l S "
+    monkeypatch.setattr(sys.modules[__name__], "BODY", nearby + line * 2 + b"120 370 m 20 370 l S ")
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    stages = []
+    progress = view.vector_delete_progress
+
+    def observe(stage=0, *args):
+        progress(stage, *args)
+        if stage:
+            assert view._vector_progress.isVisible()
+            stages.append(stage)
+
+    monkeypatch.setattr(view, "vector_delete_progress", observe)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        assert "重合共 3 條" in view._vector_toast_label.text()
+        assert view._vector_toast_label.testAttribute(Qt.WA_TransparentForMouseEvents)
+        _press_delete(view)
+        assert "仍有 2 條重合線" in view._vector_toast_label.text()
+        assert list(dict.fromkeys(stages)) == [1, 2, 3]
+        assert view._vector_progress.isHidden()
+        _pump(qapp)
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        QTest.keyClick(view, Qt.Key_O)
+        assert view._ensure_vector_selection_manager().count == 2
+        assert model.command_manager.undo_count == 1
+        _press_delete(view)
+        assert "已刪除 2 個" in view._vector_toast_label.text()
+        assert _stream(model).strip() == nearby.strip()
+        assert model.command_manager.undo_count == 2
+        controller.undo()
+        assert _stream(model).count(b" l S") == 3
+    finally:
+        _close(view, model, qapp)
+
+
+@pytest.mark.parametrize("route", ["key", "after_o", "menu"])
+def test_shift_o_takes_the_nearby_parallel_lines_with_the_coincident_ones(qapp, monkeypatch, tmp_path, route):
+    line = b"20 370 m 120 370 l S "
+    nearby = b"20 370.25 m 120 370.25 l S "
+    apart = b"20 371 m 120 371 l S 20 370.25 m 90 370.25 l S "  # 1 pt away; another length: neither is the same stroke
+    monkeypatch.setattr(sys.modules[__name__], "BODY", apart + nearby + b"120 370 m 20 370 l S " + line)
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        assert "Shift+O" in view._vector_toast_label.text()
+        manager = view._ensure_vector_selection_manager()
+        if route == "menu":
+            menu = manager.build_menu()  # keeps its actions alive
+            next(a for a in menu.actions() if "Shift+O" in a.text()).trigger()
+        else:
+            if route == "after_o":
+                QTest.keyClick(view, Qt.Key_O)
+                assert manager.count == 2 and "Shift+O" in view._vector_toast_label.text()
+            QTest.keyClick(view, Qt.Key_O, Qt.ShiftModifier)
+        assert manager.count == 3
+        assert "已選取 3 條" in view._vector_toast_label.text()
+        QTest.keyClick(view, Qt.Key_O, Qt.ShiftModifier)  # nothing more within 0.5 pt
+        assert manager.count == 3 and "沒有其他平行線" in view._vector_toast_label.text()
+        assert model.command_manager.undo_count == 0
+        _press_delete(view)
+        assert _stream(model).strip() == apart.strip()
+        controller.undo()
+        assert _stream(model).count(b" l S") == 5
+    finally:
+        _close(view, model, qapp)
+
+
+def test_shift_o_on_a_line_with_no_neighbour_changes_nothing(qapp, monkeypatch, tmp_path):
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        token = _selected_token(view)
+        QTest.keyClick(view, Qt.Key_O, Qt.ShiftModifier)
+        assert _selected_token(view) == token and view._ensure_vector_selection_manager().count == 1
+    finally:
+        _close(view, model, qapp)
+
+
 def test_the_context_menu_entry_deletes_the_selection_it_was_opened_on(qapp, monkeypatch, tmp_path):
     controller, view, model = _start(qapp, monkeypatch, tmp_path)
     try:

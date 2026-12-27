@@ -1,5 +1,17 @@
 # TODOS
 
+## 2026-12-27 Vector deletion
+- [x] Show nonmodal deletion stages and results. Offer O to select straight strokes with identical endpoints before Delete. Keep nearby parallel lines separate.
+- [x] Endpoints within 0.001 pt count as coincident. Shift+O also takes the parallel lines within 0.5 pt, and each further press goes 0.5 pt on (OA-20261227-01 A): the wall lines of `before.pdf` are 19 strokes over 1.1 pt.
+
+## 2026-12-27 Encrypted files a whole write damages (OA-20261225-01 A)
+- [x] Save As, print, optimized copy, tab detach and every save that needs a whole write refuse with the reason (`doc_bytes.encrypted_rewrite_loss`). On the 4 metadata files an append onto the own file is right, but only `xfa_bug1739502` gets one: the signature state of the other three is unreadable, and those are always written whole, so no edit on them can be saved. An edit that needs a whole write warns once, and replacing OCR text, which has no undo, is refused. `bug1782186` (page content) is view only: MuPDF appends with the wrong method too, so a saved edit blanked the page. 5 of 76 encrypted corpus files.
+- [ ] SCHEDULED: fix the write itself, then drop the refusal. MuPDF 1.27.1 encrypts streams with the string method (`/StrF`) where a reader uses `/StmF` (`bug1782186`), and encrypts streams that carry a `/Crypt` filter, which a reader takes as they are (4 files, metadata only). `test_the_detector_agrees_with_what_the_writer_does` fails when a new MuPDF writes them right. Options to compare: a corrected write through our own writer, or an upstream fix. The append of a `/StmF` ≠ `/StrF` file needs the same fix (`test_the_append_of_a_content_file_is_what_the_refusal_is_for`).
+- [ ] Same writer, nothing lost: a stream with no bytes gets `/Length 32` and an empty body in an AES file (`ichiji`, `secHandler`), so a reader finds junk in a stream that was empty. Not refused.
+
+## 2026-12-27 OCR text in the window (OA-20261224-01, OA-20261224-02 B)
+- [x] A recognised line is rewritten in a dialog (Edit Text press or right click), never dragged; the page menu clears a page's OCR text. Neither is part of Undo / Redo (A4-D25, A4-D26).
+
 ## 2026-12-26 Editing coverage and interaction checks
 - [x] Preserve hand dragging when text indexing fails, is discarded or is cancelled. Centre repeated matches in long unspaced search previews using the text line direction.
 - [ ] Repeat the seven-document GUI sample after integration. Record word and paragraph edits separately (previously 3/7 and 0/7), verify saved output after reopening, and report explicit text reconstruction separately. Keep source identification and write safety checks intact.

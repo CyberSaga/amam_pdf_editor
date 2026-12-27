@@ -333,3 +333,45 @@ def test_bad_mode_and_bad_mask_are_refused():
         qi.select(idx, (0, 0, 1, 1), 0.0, "lasso")  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         qi.combine(np.zeros(2, dtype=bool), np.zeros(3, dtype=bool), "add")
+
+
+def test_line_overlaps_absorb_float32_rounding_but_keep_a_plotter_pen_step_apart():
+    # Coordinates from test_files/cad_vector/before.pdf rows 30206 / 30210: one wall line drawn twice, in opposite
+    # directions, 0.000015 pt apart; the third is the next pen stroke of a wide line, 0.06 pt beside it.
+    idx = _scan(
+        "0.06 w 230.7 260.58099365 m 230.7 135.00099182 l S "
+        "230.7 135.00097656 m 230.7 260.58097839 l S "
+        "230.76 135.00097656 m 230.76 260.58099365 l S"
+    )
+    for row in (0, 1):
+        exact, nearby = qi.line_overlaps(idx, np.arange(3) == row)
+        assert _hits(exact) == [0, 1] and _hits(nearby) == [2]
+    exact, nearby = qi.line_overlaps(idx, np.arange(3) == 2)
+    assert _hits(exact) == [2] and _hits(nearby) == [0, 1]
+
+
+def test_widen_lines_grows_by_half_a_point_per_step_and_only_through_equal_parallel_lines():
+    # x = 10, 10.3, 10.6 (drawn upwards), 11.0; then another length, another direction, and one 0.6 pt further out
+    idx = _scan(
+        "0.06 w 10 10 m 10 90 l S 10.3 10 m 10.3 90 l S 10.6 90 m 10.6 10 l S 11 10 m 11 90 l S "
+        "10.1 10 m 10.1 80 l S 10 10 m 90 10 l S 11.6 10 m 11.6 90 l S"
+    )
+    n = np.arange(7)
+    first = qi.widen_lines(idx, n == 0)
+    assert _hits(first) == [0, 1]
+    second = qi.widen_lines(idx, first)
+    assert _hits(second) == [0, 1, 2]
+    third = qi.widen_lines(idx, second)
+    assert _hits(third) == [0, 1, 2, 3]
+    assert _hits(qi.widen_lines(idx, third)) == [0, 1, 2, 3]
+    assert qi.widen_lines(idx, (n == 0) | (n == 5)) is None  # not lines of one direction
+    assert qi.widen_lines(idx, n < 0) is None
+
+
+def test_widen_lines_joins_the_two_pen_directions_of_one_line():
+    idx = _scan(
+        "0.06 w 230.7 260.58099365 m 230.7 135.00099182 l S 230.7 135.00097656 m 230.7 260.58097839 l S "
+        "230.76 135.00097656 m 230.76 260.58099365 l S"
+    )
+    for row in range(3):
+        assert _hits(qi.widen_lines(idx, np.arange(3) == row)) == [0, 1, 2]

@@ -2228,3 +2228,9 @@ make it a named function the whole pipeline consults, not a local of stage one.
 - Cause: (1) a `QListWidget` lays out all its rows after every batch added: 402 batches cost 6.2 s, 0.5 s with uniform sizes. (2) PyMuPDF holds the GIL through every call; the GUI thread needs the GIL many times per event-loop turn (event filters, slots) and each time waits out one whole call of the worker.
 - Fix: `setUniformItemSizes(True)` (rows are then as wide as the first one, so give a row that may be cut off a tooltip) and a real pause of 2 ms after each page; `time.sleep(0)` is not enough. Measure with a GUI-thread timer while the real worker runs.
 - File: controller/search_coordinator.py (`PAGE_YIELD_SECONDS`), view/pdf_view.py, test_scripts/test_search_enter_navigation.py, test_scripts/test_search_worker_flow.py
+
+## MuPDF writes an encrypted file with the wrong method when `/StmF` and `/StrF` differ, or a stream has `/Crypt` (2026-12-27)
+- Symptom: after Save, Save As or print of `bug1782186.pdf` the pages are blank; four other files lose their XMP metadata. No error is raised. An incremental save has the first fault too, for every stream it writes.
+- Cause (1.27.1): the writer encrypts streams with the string method (`/StrF`), readers decrypt them with `/StmF`; and it encrypts a stream that has a `/Crypt` filter, which readers take as it is. An empty stream gets `/Length 32` with no bytes.
+- Fix: `doc_bytes.encrypted_rewrite_loss` detects both shapes; content shape = view only, metadata shape = appends only. Prove a save of an encrypted file by pixels or decoded streams, never by page text alone: an annotation's blank appearance does not show in the text.
+- File: model/doc_bytes.py, model/pdf_model.py (`_before_write`, `refuse_unsavable_rewrite`), test_scripts/test_encrypted_rewrite_refusal.py

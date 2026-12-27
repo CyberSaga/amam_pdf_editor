@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QProgressBar,
     QLineEdit,
     QListView,
     QListWidget,
@@ -651,11 +652,14 @@ class PDFView(QMainWindow):
     # and the token DRAWN in the current scene when the click was made (0 = none; B7 drafts 5, D32)
     sig_vector_select = Signal(int, float, float, float, str, int)
     sig_vector_delete = Signal(int)  # the token of the selection that was displayed when the intent was made
+    sig_vector_overlap = Signal(int, bool)  # the displayed token; True = the nearby parallel lines too (Shift+O)
     sig_vector_move = Signal(int, float, float)  # the dragged selection's token, the delta in page points (visual)
     sig_vector_clear = Signal(int)  # the displayed token the Clear was made on; 0 = unconditional (mode switch)
     sig_jump_to_result = Signal(int, object)
     sig_search = Signal(str)
     sig_start_ocr = Signal(object)  # OcrRequest
+    sig_clear_page_ocr = Signal(int)  # 1-based page
+    sig_rewrite_ocr_text = Signal(object, str)  # the OcrTextHit the user pointed at, the new text
     sig_undo = Signal()
     sig_redo = Signal()
     sig_mode_changed = Signal(str)
@@ -2933,9 +2937,41 @@ class PDFView(QMainWindow):
         self._status_bar_override_message = message or None
         self._update_status_bar()
 
+    def vector_delete_progress(self, stage: int = 0, done: int = 0, total: int = 0) -> None:
+        """Paint immediately, including before synchronous planning. No nested event loop."""
+        bar = getattr(self, "_vector_progress", None)
+        if not stage:
+            if bar is not None:
+                bar.hide()
+            return
+        viewport = self.graphics_view.viewport()
+        if bar is None:
+            bar = self._vector_progress = QProgressBar(viewport)
+            bar.setAttribute(Qt.WA_TransparentForMouseEvents)
+            bar.setAlignment(Qt.AlignCenter)
+            bar.setStyleSheet(
+                "QProgressBar { background: #eef2fa; color: #14254a; border: 1px solid #7794ca; border-radius: 5px; }"
+                "QProgressBar::chunk { background: #a9caff; }"
+            )
+        width = min(360, viewport.width())
+        bar.setGeometry((viewport.width() - width) // 2, viewport.height() - 98, width, 32)
+        label = ("準備刪除向量物件", "寫入並驗證文件", "更新頁面")[stage - 1]
+        bar.setFormat(f"{stage}/3  {label}…" + (f"  {done}/{total}" if total > 0 else ""))
+        bar.setRange(0, 3)
+        bar.setValue(stage)
+        bar.show()
+        bar.raise_()
+        bar.repaint()
+
     def _show_toast(self, message: str, duration_ms: int = 1500, tone: str = "success") -> None:
         """Show a brief overlay toast message at the bottom-center of the viewport."""
         toast = QLabel(plain_text(message), self.graphics_view.viewport())
+        toast.setAttribute(Qt.WA_TransparentForMouseEvents)
+        if self.current_mode == "vector":
+            previous = getattr(self, "_vector_toast_label", None)
+            if previous is not None and shiboken6.isValid(previous):
+                previous.hide()
+            self._vector_toast_label = toast
         toast.setAlignment(Qt.AlignCenter)
         if tone == "error":
             background = "rgba(180,40,40,220)"
@@ -2949,6 +2985,11 @@ class PDFView(QMainWindow):
         )
         toast.adjustSize()
         vp = self.graphics_view.viewport()
+        room = max(1, vp.width() - 16)
+        if self.current_mode == "vector" and toast.width() > room:  # wrapped only then: a wrapping label sizes itself narrow
+            toast.setWordWrap(True)
+            toast.setFixedWidth(room)
+            toast.adjustSize()
         x = (vp.width() - toast.width()) // 2
         y = vp.height() - toast.height() - 24
         toast.move(x, y)
@@ -3399,6 +3440,10 @@ class PDFView(QMainWindow):
                 return
         if self.current_mode == 'browse' and event.matches(QKeySequence.Copy):
             if self._copy_selected_text_to_clipboard():
+                event.accept()
+                return
+        if self.current_mode == "vector" and event.key() == Qt.Key_O and event.modifiers() in (Qt.NoModifier, Qt.ShiftModifier):
+            if self._ensure_vector_selection_manager().select_overlaps(event.modifiers() == Qt.ShiftModifier):
                 event.accept()
                 return
         if self.current_mode == "vector" and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -4903,6 +4948,9 @@ class PDFView(QMainWindow):
                         self._open_editor_from_hit(page_idx, info)
                         event.accept()
                         return
+                    if self._offer_ocr_rewrite(page_idx, doc_point):
+                        event.accept()
+                        return
                 except Exception as e:
                     logger.error(f"開啟編輯框失敗: {e}")
 
@@ -5545,6 +5593,29 @@ class PDFView(QMainWindow):
                 self._open_editor_from_hit(pending.page_num - 1, info)
             except Exception as exc:
                 logger.error(f"開啟編輯框失敗: {exc}")
+        else:
+            self._offer_ocr_rewrite(pending.page_num - 1, fitz.Point(pending.x, pending.y))
+
+    def _ocr_text_at(self, page_idx: int, doc_point: fitz.Point):
+        lookup = getattr(getattr(self, "controller", None), "ocr_text_at", None)
+        return lookup(page_idx + 1, doc_point) if callable(lookup) else None
+
+    def _offer_ocr_rewrite(self, page_idx: int, doc_point: fitz.Point) -> bool:
+        """An edit-mode press that hit no text of the page: OCR text there opens its dialog, after the press returned."""
+        hit = self._ocr_text_at(page_idx, doc_point)
+        if hit is None:
+            return False
+        call_later(self, 0, lambda: self._ask_ocr_rewrite(hit))
+        return True
+
+    def _ask_ocr_rewrite(self, hit) -> None:
+        """OCR text is invisible and belongs to the scan under it, so it is rewritten in a dialog and never dragged."""
+        text, ok = QInputDialog.getText(
+            self, "改寫 OCR 文字", "修正辨識結果（畫面不會改變，只影響搜尋與複製）。\n留空會移除這一行。此修改無法用 Ctrl+Z 復原。",
+            QLineEdit.Normal, hit.text,
+        )
+        if ok:
+            self.sig_rewrite_ocr_text.emit(hit, text)
 
     def drop_pending_text_click(self, page_num: int | None = None) -> None:
         """End the index wait, preserving a current browse gesture as a hand drag."""
@@ -6786,6 +6857,8 @@ class PDFView(QMainWindow):
                     "Edit Text",
                     lambda checked=False, idx=page_idx, hit=info: self._start_text_edit_from_hit(idx, hit),
                 )
+            else:
+                self._add_ocr_rewrite_action(menu, pos)
             menu.addSeparator()
             menu.addAction("Zoom In", lambda: self._zoom_relative(1.1))
             menu.addAction("Zoom Out", lambda: self._zoom_relative(1 / 1.1))
@@ -6802,6 +6875,9 @@ class PDFView(QMainWindow):
                 "在目前頁面後插入其他 PDF 頁面...",
                 lambda checked=False, p=current_page_num: self._insert_pages_from_file_at(p + 1),
             )
+            has_ocr = getattr(getattr(self, "controller", None), "page_has_ocr_text", None)
+            if callable(has_ocr) and has_ocr(current_page_num):
+                menu.addAction("清除此頁 OCR 文字", lambda checked=False, p=current_page_num: self._clear_page_ocr(p))
             menu.addSeparator()
         if self.current_mode == "objects":
             target = self._resolve_default_image_insert_target(pos)
@@ -6826,6 +6902,26 @@ class PDFView(QMainWindow):
         menu.addAction("旋轉頁面", self._rotate_pages)
         global_pos = self.graphics_view.mapToGlobal(pos) if getattr(self, "graphics_view", None) is not None else pos
         menu.exec_(global_pos)
+
+    def _add_ocr_rewrite_action(self, menu: QMenu, pos) -> None:
+        graphics_view = getattr(self, "graphics_view", None)
+        if graphics_view is None or getattr(self, "controller", None) is None:
+            return
+        hit = self._ocr_text_at(*self._scene_pos_to_page_and_doc_point(graphics_view.mapToScene(pos)))
+        if hit is not None:
+            menu.addAction("改寫 OCR 文字…", lambda checked=False: self._ask_ocr_rewrite(hit))
+
+    def _clear_page_ocr(self, page_num: int) -> None:
+        answer = QMessageBox.question(
+            self, "清除此頁 OCR 文字",
+            plain_text(
+                f"要清除第 {page_num} 頁的 OCR 文字嗎？\n畫面不會改變，但這一頁將無法再搜尋或複製辨識出的文字。"
+                "此動作無法用 Ctrl+Z 復原，需要時可重新辨識。"
+            ),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            self.sig_clear_page_ocr.emit(page_num)
 
     def _open_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "開啟PDF", "", "PDF (*.pdf)")

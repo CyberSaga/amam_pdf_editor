@@ -53,6 +53,8 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/thumbnail_coordinator.py", "ThumbnailCoordinator._worker_finished"),
     ("controller/page_render_coordinator.py", "PageRenderCoordinator._consume_process_reply"),
     ("controller/scan_verifier.py", "ScanVerifier.request"),
+    # shows a message about OCR text or an edit that cannot be saved; waits for the transaction to end, writes nothing
+    ("controller/ocr_coordinator.py", "OcrCoordinator._later"),
     ("controller/worker_registry.py", "WorkerRegistry._connect_reaper._Reaper.sweep"),
     # D34 (6a): clears the same-turn settle flag after a pumped history step; writes nothing
     ("controller/pdf_controller.py", "PDFController._end_history_step"),

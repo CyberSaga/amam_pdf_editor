@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 import fitz
 
-from model.doc_bytes import isolated_copy
+from model.doc_bytes import isolated_copy, refuse_lossy_rewrite
 from model.ocr_layer import without_layer
 from utils.path_staging import replace_file, staging_sibling
 from utils.pdf_object_source import exact_set_key
@@ -1057,6 +1057,7 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
         raise PdfOptimizeError(f"optimize source session is closed or missing: {resolved_sid}")
 
     doc = session.doc
+    refuse_lossy_rewrite(doc)
     encryption = _capture_encryption_descriptor(model, resolved_sid)
     secure_required = bool(getattr(session, "secure_save_required", False))
     protected = model.damaged_protected_paths(resolved_sid)

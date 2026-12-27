@@ -342,6 +342,11 @@ def _hit_test(model: PDFModel, tmp_path: Path) -> None:
     model.get_object_info_at_point(1, fitz.Point(100, 100))
 
 
+def _ocr_reads(model: PDFModel, tmp_path: Path) -> None:
+    model.has_ocr_layer(1)
+    model.ocr_text_at(1, fitz.Point(100, 100))
+
+
 def _refresh_indexes(model: PDFModel, tmp_path: Path) -> None:
     model.refresh_structural_indexes([1])
 
@@ -378,6 +383,8 @@ READERS = {
     "capture_print_snapshot_bytes": _print_snapshot_bytes,
     "capture_page_state": _page_state,
     "get_object_info_at_point": _hit_test,
+    "has_ocr_layer": _ocr_reads,
+    "ocr_text_at": _ocr_reads,
     "paragraph_line_spacing": _line_spacing,
     "refresh_structural_indexes": _refresh_indexes,
     "write_pruned_live_copy": _pruned_copy,

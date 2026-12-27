@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 import fitz
+import unicodedata
 
 # Optimizer internals live in `model/pdf_optimizer.py`.
 # `PDFModel` keeps the public facade stable and delegates to the internal module.
@@ -49,10 +51,12 @@ from model.object_requests import (
     MoveObjectRequest,
     ObjectHitInfo,
     ObjectLookupPending,
+    OcrTextHit,
     RotateObjectRequest,
 )
 from model.object_requests import ResizeObjectRequest, VectorSelectionInfo, VectorSelectionQuery
 from model.object_op_refusal import ObjectOpRefused
+from model.ocr_layer import OcrTextNotWritable
 from model.edit_requests import RebuildConsent, SourceShowRef, UnkeepableGlyph
 from model.joined_edit_runs import (
     JoinedEditGroup,
@@ -86,7 +90,7 @@ from model.geometry import (
 )
 from model.text_commit.dto import CommitOutcome, CommitStatus, RejectReason, TextCommitSettings
 from model.text_commit.engine import TieredCommitEngine
-from model.text_commit.transforms import insert_text_page_space
+from model.text_commit.transforms import insert_text_page_space, shape_writer_scale
 from model.text_commit.source_run import (
     SourceRunGroup,
     SourceRunResolver,
@@ -657,6 +661,8 @@ class DocumentSession:
     # table), so MuPDF may still rebuild the table from the file and drop every edit.  The session's first write loads
     # the rest (``PDFModel._settle_table_before_write``) and clears this.
     unread_objects: bool = False
+    # What a whole write of this encrypted file damages (``doc_bytes.encrypted_rewrite_loss``); "?" until asked.
+    rewrite_loss: str | None = "?"
     # ``_file_fingerprint`` of the file this session owns (``disk_fingerprint_path``,
     # canonical) as it opened or last wrote it.  A save back to that path whose
     # current fingerprint differs was rewritten by another program and is refused
@@ -746,7 +752,7 @@ class PDFModel:
         self._legacy_password: str | None = None
         self._legacy_block_manager: TextBlockManager = TextBlockManager()
         self.write_gate = DocumentWriteGate()
-        self.write_gate.before_write = self._settle_table_before_write
+        self.write_gate.before_write = self._before_write
         self._ocr_pending: list[tuple[Any, int, tuple, tuple | None]] = []
         self._ocr_draining = False
         self._legacy_command_manager: CommandManager = CommandManager()
@@ -1954,6 +1960,43 @@ class PDFModel:
         if walk.repaired:
             logger.info("開檔讀取全部物件時發現延遲損毀的 XREF 表，MuPDF 已於開檔時修復（尚無任何編輯）")
         return walk
+
+    def _before_write(self) -> None:
+        """``write_gate.prepare_write``: read what the open left unread, then refuse any write of a view-only file."""
+        self._settle_table_before_write()
+        if self._rewrite_loss() == "content":
+            doc_bytes.refuse_loss("content")
+
+    def _rewrite_loss(self) -> str | None:
+        """:func:`doc_bytes.encrypted_rewrite_loss` of the active document, asked once: an edit never changes the
+        encryption nor adds a ``/Crypt`` stream."""
+        session = self._active_session()
+        if session is None:
+            return None if self.doc is None else doc_bytes.encrypted_rewrite_loss(self.doc)
+        if session.rewrite_loss == "?":
+            session.rewrite_loss = doc_bytes.encrypted_rewrite_loss(session.doc)
+        return session.rewrite_loss
+
+    def refuse_unsavable_rewrite(self) -> None:
+        """For an edit that replaces saved text and has no undo: refuse it on a file no whole write can save."""
+        if self._rewrite_loss() is not None and self._known_signed() is not True:
+            doc_bytes.refuse_loss(self._rewrite_loss())
+
+    def _known_signed(self) -> bool | None:
+        """``None``: unknown, and then ``save_as`` writes whole, whatever was edited."""
+        try:
+            return document_has_a_signed_signature(self.doc, require_known=True)
+        except SignatureStateUnknown:
+            return None
+
+    def edits_need_a_refused_write(self) -> bool:
+        """Whether the session holds edits only a whole write could save, on a file that must not be written whole."""
+        if self.doc is None or self._rewrite_loss() is None:
+            return False
+        signed = self._known_signed()
+        if signed is None:
+            return self.session_has_unsaved_changes(self.get_active_session_id() or "")
+        return not signed and (self.secure_save_required or self._saved_content_blocks_incremental())
 
     def _settle_table_before_write(self, between: Callable[[], None] | None = None) -> None:
         """Load what the open left unread before the session's first write (``write_gate.prepare_write``).
@@ -4664,6 +4707,78 @@ class PDFModel:
         self.edit_count += 1
         return True
 
+    def _covering_ocr_font(self, text: str) -> str:
+        """The built-in font that writes every character of ``text`` so that it reads back; the usual one first.
+        Raises :class:`OcrTextNotWritable` naming what none of them has."""
+        wanted = Counter("".join(text.split()))
+        missing = wanted
+        for font in dict.fromkeys((self._pick_ocr_font(text), "helv", "china-t", "china-s", "japan", "korea")):
+            with fitz.open() as probe:
+                page = probe.new_page()
+                insert_text_page_space(page, fitz.Point(0, 100), text, fontname=font, fontsize=1, render_mode=3)
+                lost = wanted - Counter(content_text(page, clip=fitz.INFINITE_RECT()))
+            if not lost:
+                return font
+            missing = missing & lost
+        raise OcrTextNotWritable("".join(missing or lost))
+
+    def has_ocr_layer(self, page_num: int) -> bool:
+        """Whether the page holds OCR text this program manages (what :meth:`clear_ocr_layer` removes)."""
+        doc = self.doc
+        return doc is not None and 1 <= page_num <= len(doc) and ocr_history.page_layer(self, page_num - 1) is not None
+
+    def ocr_text_at(self, page_num: int, point: fitz.Point) -> OcrTextHit | None:
+        """The managed OCR line under ``point`` (displayed space), or ``None``.  Reads only."""
+        doc = self.doc
+        if doc is None or not self.has_ocr_layer(page_num):
+            return None
+        page = doc[page_num - 1]
+        layer, matrix = ocr_history.page_layer(self, page_num - 1), ocr_layer.user_space(page)
+        if layer is None or matrix is None:
+            return None
+        at = visual_to_unrotated_point(page, fitz.Point(point)) * matrix
+        index = layer.span_at(at.x, at.y)
+        if index is None:
+            return None
+        span = layer.spans[index]
+        shown = unrotated_to_visual_rect(page, fitz.Rect(span.rect) * ~matrix)
+        return OcrTextHit(int(page_num), index, layer.digest, span.text, shown)
+
+    def rewrite_ocr_text(self, hit: OcrTextHit, new_text: str) -> bool:
+        """Give the OCR line ``hit`` other text, at the same place and size (OA-20261224-01); an empty text removes the
+        line.  ``False``: nothing to change, or the page's OCR text is another one by now.  Like a recognition it is no
+        part of Undo / Redo, and all or nothing."""
+        if not self.doc or not 1 <= hit.page_num <= len(self.doc):
+            return False
+        page_idx = hit.page_num - 1
+        layer = ocr_history.page_layer(self, page_idx)
+        # invisible format characters (a pasted soft hyphen) have no glyph to write
+        text = " ".join("".join(ch for ch in new_text if unicodedata.category(ch) != "Cf").split())
+        if layer is None or layer.digest != hit.digest or text == " ".join(layer.spans[hit.index].text.split()):
+            return False
+        self.refuse_unsavable_rewrite()
+        line = None
+        if text:
+            fontname = self._covering_ocr_font(text)
+            old = layer.spans[hit.index]
+            origin, size, turn = ocr_layer.placement(old)
+
+            def insert(page: fitz.Page, words: str) -> tuple[str, tuple[float, float, float, float]]:
+                matrix = ocr_layer.user_space(page)
+                if matrix is None:
+                    raise ocr_layer.OcrLayerError("the page's coordinate space cannot be proven")
+                insert_text_page_space(
+                    page, origin * ~matrix, words, fontname=fontname, fontsize=size / shape_writer_scale(page),
+                    render_mode=3, rotate=turn,
+                )
+                area = fitz.Rect(old.area or old.rect) * ~matrix
+                return words, (area.x0, area.y0, area.x1, area.y1)
+
+            line = ocr_layer.build(self.doc, self.doc.page_xref(page_idx), [text], insert)
+        ocr_history.accept(self, page_idx, layer.with_span(hit.index, line))
+        self.edit_count += 1
+        return True
+
     @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num], appends=True)
     def add_textbox(
         self,
@@ -5150,6 +5265,12 @@ class PDFModel:
                     else:
                         with self.write_gate.begin("ocr_page", session_id) as lease:
                             outcome = self._apply_ocr_now(page_num, list(spans), lease=lease)
+                except doc_bytes.EncryptedRewriteError as exc:  # no retry can help, and the pages behind it may be fine
+                    logger.warning("OCR of page %s refused: %s", page_num, exc)
+                    outcome = Stale("refused: the file could not be saved afterwards")
+                    refused = getattr(self, "on_ocr_refused", None)
+                    if refused is not None:
+                        refused(page_num)
                 except Exception:
                     logger.exception("OCR write deferred for retry on page %s", page_num)
                     break
@@ -5625,6 +5746,48 @@ class PDFModel:
         """The page of the live selection ``token``; None when that token is not the live selection any more."""
         state = self._live_vector_selection()
         return int(state.page_num) if state is not None and state.token == token else None
+
+    def vector_line_overlaps(self, token: int) -> tuple[int, int]:
+        """(coincident, nearby) lines of the one line selected on screen; (0, 0) for any other selection."""
+        from model.vector_paths.index import line_overlaps
+
+        state = self._live_vector_selection()
+        if state is None or state.token != token:
+            return 0, 0
+        result = line_overlaps(state.index, state.mask)
+        if result is None:
+            return 0, 0
+        exact, nearby = result
+        return int(exact.sum()), int(nearby.sum())
+
+    def select_coincident_vector_lines(self, token: int) -> tuple[int, int]:
+        """Grow the one line selected on screen to its coincident lines; the counts of :meth:`vector_line_overlaps`.
+        A selection that has nothing to add stays as it is."""
+        from model.vector_paths.index import line_overlaps
+
+        exact, nearby = self.vector_line_overlaps(token)
+        state = self._live_vector_selection()
+        result = line_overlaps(state.index, state.mask) if exact > 1 and state is not None else None
+        if result is not None and state is not None:
+            self._set_vector_selection(state.page_num, result[0], state.index)
+        return exact, nearby
+
+    def widen_vector_line_selection(self, token: int) -> tuple[int, int] | None:
+        """Grow the lines selected on screen by the parallel lines within 0.5 pt of one of them (coincident ones too).
+        ``(selected now, added)``; None when the selection is not made of lines of one length and direction."""
+        from model.vector_paths.index import widen_lines
+
+        state = self._live_vector_selection()
+        if state is None or state.token != token:
+            return None
+        wider = widen_lines(state.index, state.mask)
+        if wider is None:
+            return None
+        count = int(wider.sum())
+        added = count - int(state.mask.sum())
+        if added:
+            self._set_vector_selection(state.page_num, wider, state.index)
+        return count, added
 
     def vector_selection_mask(self) -> Any:
         state = self._live_vector_selection()
@@ -6209,6 +6372,7 @@ class PDFModel:
         """
         if not self.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        doc_bytes.refuse_lossy_rewrite(self.doc)
         return self._encryption_keeping_bytes(self.doc)
 
     def _encryption_keeping_bytes(self, doc: fitz.Document) -> bytes:
@@ -6227,6 +6391,7 @@ class PDFModel:
         """Capture print input, pruning destructive-edit orphans when required."""
         if not self.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        doc_bytes.refuse_lossy_rewrite(self.doc)
         if not self.secure_save_required:
             return self.capture_worker_snapshot_bytes()
         return self._decrypted_snapshot_bytes(garbage=SECURE_SAVE_GARBAGE_LEVEL)
@@ -6300,6 +6465,7 @@ class PDFModel:
         doc: fitz.Document | None = self.doc
         if doc is None:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        doc_bytes.refuse_lossy_rewrite(doc)
         if garbage < 2:
             # Not ``_save_doc``: a save of the LIVE handle without ``no_new_id``
             # rewrites the live trailer's /ID (plans/b7-drafts.md P5); a print input
@@ -6649,7 +6815,12 @@ class PDFModel:
         incremental writes when changing encryption"). KEEP is a no-op for
         unencrypted docs and preserves the source encryption otherwise. Sibling to
         ``_roundtrip_live_doc`` (the funnel for the serialize-and-replace variant).
+
+        A whole write that would damage an encrypted document is refused first
+        (``EncryptedRewriteError``, OA-20261225-01); an append leaves its bytes alone.
         """
+        if not incremental:
+            doc_bytes.refuse_lossy_rewrite(doc)
         doc.save(
             target, garbage=garbage, incremental=incremental, encryption=fitz.PDF_ENCRYPT_KEEP
         )
@@ -8128,6 +8299,7 @@ class PDFModel:
         try:
             document_has_a_signed_signature(self.doc, require_known=True)
         except SignatureStateUnknown as exc:
+            doc_bytes.refuse_lossy_rewrite(self.doc)  # consent forces a whole write: do not ask for one that is refused
             if not allow_signature_loss:
                 raise
             force_full_rewrite = True
@@ -8342,6 +8514,8 @@ class PDFModel:
         in-place append nor the signed append is tried."""
         if self.doc is None:
             return
+        if self._rewrite_loss() == "content" or self.edits_need_a_refused_write():
+            doc_bytes.refuse_loss(self._rewrite_loss())  # before the cleaning below changes the session
         # Phase 6: 儲存前批次清理已修改頁面的 content stream，壓縮 PDF 大小
         self.apply_pending_redactions()
         new_path_resolved = Path(new_path).resolve()
@@ -8418,12 +8592,14 @@ class PDFModel:
                     else self._save_signed_by_appending(new_path, new_path_resolved, doc_name_resolved)
                 )
                 if declined is not None:
+                    doc_bytes.refuse_lossy_rewrite(self.doc)  # before the user is asked to give up a signature for it
                     if declined != SIGNED_APPEND_UNSIGNED:
                         self._signature_loss_gate(declined, new_path, allow_signature_loss)
                     self._full_save_to_path(new_path)
             else:
                 # The prepared clone (a watermark baked in) is always a full
                 # rewrite: a signed document asks first (SIG-DIALOG).
+                doc_bytes.refuse_lossy_rewrite(self.doc)
                 if document_has_a_signed_signature(self.doc):
                     self._signature_loss_gate("watermark_rewrite", new_path, allow_signature_loss)
                 # 若目標路徑為目前開啟的檔案，先寫暫存再覆蓋，避免 Windows Permission denied

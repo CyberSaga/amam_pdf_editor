@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import fitz
 
+from model.doc_bytes import refuse_lossy_rewrite
 from model.text_commit.inspect import StreamStorage, restore_stream_storage
 from model.write_gate import install_tools as _install_write_gate_on_tools
 from utils.pdf_object_source import note_written_text, xref_object_exact, xref_set_key_exact
@@ -294,6 +295,7 @@ class ToolManager:
         """Write the print-input snapshot to ``dest`` (no in-memory copy unless a secure prune needs a clone)."""
         if not self._model.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        refuse_lossy_rewrite(self._model.doc)
 
         session_id = self._active_session_id()
         page_count = len(self._model.doc)

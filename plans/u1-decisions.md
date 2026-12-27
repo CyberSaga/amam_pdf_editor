@@ -12,7 +12,7 @@ Corpus files are named by the first 16 hex digits of their SHA-256 (the sweep's 
 | F-B | Each inline-editor preview wrote a new `/ID` into the open document; with an indirect `/ID` an ordinary object changed too | the full sweeps before the fix did not call the preview. Called later on two corpus files (`3377f6eae9d1bc11`, `30c1fad08046fb07`): both. That it holds for every previewed file is code reading | reproduced, test | fixed |
 | F-C | An empty PDF name before a number or reference is glued to it by MuPDF's tight writer. Save As without an edit loses the image or font | 3 (`1a797292e9192c0e`, `6245a949d6d74186`, `dd657f1723cf357b`) | reproduced, test | fixed |
 | F-D | MuPDF gives an inline annotation without `/AP` an appearance and a new `/Rect` when the page is loaded; `is_dirty` stays False | 1 (`c327f921abfba23a`) | reproduced | recorded, not fixed |
-| F-E | A whole-file write that keeps the encryption damages a stream in some encrypted files (PyMuPDF alone does it). `4c021f37d739c823`: Save As gives a file without a readable page, the open page is blank afterwards, and the render and print copies are blank before any save. The other four lose only their XMP metadata; three of those already refuse Save As (signature state unknown). Saving back onto the file appends and is intact | 5 of 74 encrypted | reproduced on the current tree | owner decision OA-20261225-01 (class R), not fixed |
+| F-E | A whole-file write that keeps the encryption damages a stream in some encrypted files (PyMuPDF alone does it). `4c021f37d739c823`: Save As gives a file without a readable page, the open page is blank afterwards, and the render and print copies are blank before any save. The other four lose only their XMP metadata; three of those already refuse Save As (signature state unknown). Saving back onto the file appends and is intact | 5 of 74 encrypted | reproduced on the current tree | refused since 2026-12-27 (OA-20261225-01 = A), see 11; the write itself is scheduled in `TODOS.md` |
 | F-F | Text, search and image hit-test reads turn a rotated page to 0 and back | 36 of 36 files with a page turned by 90, 180 or 270 degrees | reproduced | belongs to lane A3 |
 | F-H | Adding a text box to a page whose image has the empty name drops the image: MuPDF's content cleaning (`clean_contents`) cannot resolve `/ Do`. Same with PyMuPDF alone | the 3 F-C files at most; synthetic file only | reproduced | recorded, not fixed |
 | F-G | A closed detached window keeps its view, controller and model (about 200 Qt objects) until the application quits | any | reproduced | separate patch |
@@ -82,6 +82,17 @@ the real path delete -> undo -> redo -> close (test). This agrees with D64.
     compare with failed (MuPDF: syntax error in an object, or an invalid key), so nothing was compared:
     `12cc65e222f51d78`, `176ef523a383236a`, `221baba068523537`, `1202e4c94155a002`, `e27b6af9ecbce8cc`,
     `ede76ce3aaa8a5d9`, `13ba78671c0ceaaf`, `26fd407cdfe12ec6`, `4fef58de1f25259b`, `cb27ff919c525e06`.
+
+11. **I. F-E: the damage is read from the file's structure (2026-12-27).** Two shapes lose content: `/StmF` and `/StrF` name different
+    methods, or a stream has a `/Crypt` filter. Compared with a real write and re-read, stream by stream, on 76 encrypted
+    corpus files: exactly the five files of F-E. `ichiji` and `secHandler` differ too, but only in a stream that was empty;
+    nothing is lost, so they are not refused. A write-and-compare before every save was not taken: about 2 s on 144 MB.
+    Files and hand-offs (save, print, optimize, detach) refuse both shapes. Snapshots inside the program refuse only the
+    first shape and `/Crypt` on something other than metadata, because damaged metadata shows on no page.
+    Correction after review, same day: an append is wrong on the first shape too (a text box saved back onto
+    `bug1782186` blanked its page, reproduced). So a file whose page content is at risk is view only: `PDFModel._before_write`
+    refuses every write before it starts. On the four metadata files an append is right and stays (three of them never get one: their signature state is unreadable, which forces a whole write); an edit that will need a
+    whole write warns once (`UNSAVABLE_EDIT_MESSAGE`), and a change of existing OCR text is refused, as Undo cannot take it back.
 
 ## By-products, not in scope
 
