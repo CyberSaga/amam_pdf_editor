@@ -1,8 +1,8 @@
 # TODOS
 
 ## 2026-12-27 Windows CI green (PR #45)
-- [ ] The Windows leg was red since at least 12-10 and never ran the last ~40 pure files: the pure job hit its 40 min ceiling (slow, not hung). Now seven machines (`run_suite.py --pure-shard K/N`, `--cov-data-only`) plus a `coverage` job; ruff installed for the hook tests; speed tests time the code without the coverage tracer and get 3x on CI (`test_scripts/speed_limits.py`). Run 52099751704: all seven parts passed (22161 tests, 0 failed), combined coverage 91 %; the coverage job itself failed on a probe name without a file (`ignore_errors` since). Close when the coverage job is green too. The floor of 75 could then go up, in a separate PR.
-- [ ] `pip-audit` is red on Pillow 13.0.0 (CVE-2026-137940), no fixed release yet: owner decision.
+- [x] DONE (run 52105869262 on 21a9a811, coverage job green). The Windows leg was red since at least 12-10 and never ran the last ~40 pure files: the pure job hit its 40 min ceiling (slow, not hung). Now seven machines (`run_suite.py --pure-shard K/N`, `--cov-data-only`) plus a `coverage` job; ruff installed for the hook tests; speed tests time the code without the coverage tracer and get 3x on CI (`test_scripts/speed_limits.py`). Run 52099751704: all seven parts passed (22161 tests, 0 failed), combined coverage 91 %; the coverage job itself failed on a probe name without a file (`ignore_errors` since). Close when the coverage job is green too. The floor of 75 could then go up, in a separate PR.
+- [ ] `pip-audit` ignores CVE-2026-137940 (Pillow 13.0.0, ImageMath, not used here; OA-20261227-02 A). When a fixed Pillow is out: upgrade the floor and the pin, drop `--ignore-vuln` and its test.
 
 ## 2026-12-27 Vector deletion
 - [x] Show nonmodal deletion stages and results. Offer O to select straight strokes with identical endpoints before Delete. Keep nearby parallel lines separate.

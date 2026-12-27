@@ -6,6 +6,7 @@ missing parser fails loudly instead of silently dropping the check (the pikepdf 
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -52,6 +53,19 @@ def test_the_suite_job_verifies_pikepdf_after_installing_it_and_before_running_t
         assert not gate.get("continue-on-error") and "if" not in gate, f"{name}: the pikepdf check is softened"
         checked += 1
     assert checked, "no job runs scripts/run_suite.py"
+
+
+def test_the_one_ignored_advisory_still_has_its_reasons() -> None:
+    """OA-20261227-02: only the ImageMath crash of Pillow 13.0.0 is ignored, while no fix exists and no code uses it."""
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert re.findall(r"--ignore-vuln[ =](\S+)", ci) == ["CVE-2026-137940"]
+    pins = (REPO_ROOT / "constraints-ci.txt").read_text(encoding="utf-8").splitlines()
+    assert "Pillow==13.0.0" in pins, "Pillow moved: drop --ignore-vuln CVE-2026-137940 from ci.yml and this test"
+    sources = [REPO_ROOT / "main.py"]
+    for top in ("model", "view", "controller", "utils", "src"):
+        sources += (REPO_ROOT / top).rglob("*.py")
+    users = [str(p) for p in sources if "ImageMath" in p.read_text(encoding="utf-8", errors="replace")]
+    assert not users, f"ImageMath is used, so the ignored advisory applies: {users}"
 
 
 def _suite_job() -> dict:

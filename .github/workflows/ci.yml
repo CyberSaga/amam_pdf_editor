@@ -84,7 +84,11 @@ jobs:
         run: python -m pip install --upgrade pip pip-audit
       - name: Audit core + optional requirements (BLOCKING)
         # Exits non-zero on any known advisory -> fails the build.
-        run: pip-audit -r requirements.txt -r optional-requirements.txt --progress-spinner off
+        # One exception (owner, OA-20261227-02): CVE-2026-137940, a crash in
+        # Pillow's ImageMath, which this app does not use; 13.0.0 is the newest
+        # release and has no fix. Upgrade and drop the exception once there is one
+        # (test_ci_workflow_yaml.py fails when the pin moves or ImageMath is used).
+        run: pip-audit -r requirements.txt -r optional-requirements.txt --progress-spinner off --ignore-vuln CVE-2026-137940
       - name: Audit OCR extra (advisory; documented upstream-blocked residuals)
         # surya-ocr transitively pins a vulnerable Pillow/transformers that no release
         # can currently avoid (see ocr-requirements.txt + TODOS.md). Surfaced, not gated.
