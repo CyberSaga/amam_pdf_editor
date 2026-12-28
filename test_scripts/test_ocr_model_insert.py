@@ -241,8 +241,9 @@ def test_pixmap_hash_helper():
 
 
 def _ocr_scan(tmp_path) -> str:
-    """A scanned page (an image of two text lines) with the app's own OCR
-    layer over it, saved and reopened like a real session."""
+    """A scanned page (an image of two text lines) with an OCR layer in the page's
+    own content: what other programs, and this app before A4, write.  It is ordinary
+    editable text; the app's managed layer is not (``test_ocr_history_edges.py``)."""
     source = fitz.open()
     drawn = source.new_page(width=400, height=300)
     drawn.insert_text((40, 100), "Invoice total amount", fontsize=16)
@@ -252,17 +253,13 @@ def _ocr_scan(tmp_path) -> str:
     scan = fitz.open()
     page = scan.new_page(width=400, height=300)
     page.insert_image(page.rect, pixmap=pix)
-    scan_path = tmp_path / "ocr_scan.pdf"
-    scan.save(str(scan_path))
+    for x0, y0, _x1, y1, word, *_rest in words:
+        height = y1 - y0
+        page.insert_text((x0, y1 - height * 0.12), word, fontname="helv", fontsize=height * 0.9, render_mode=3)
+    ocr_path = tmp_path / "ocr_scan_ocrd.pdf"
+    scan.save(str(ocr_path))
     scan.close()
     source.close()
-    model = PDFModel()
-    model.open_pdf(str(scan_path))
-    spans = [OcrSpan(bbox=tuple(w[:4]), text=w[4], confidence=0.99) for w in words]
-    assert model.apply_ocr_spans(1, spans) == len(spans)
-    ocr_path = tmp_path / "ocr_scan_ocrd.pdf"
-    model.save_as(str(ocr_path))
-    model.close()
     return str(ocr_path)
 
 

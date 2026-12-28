@@ -20,13 +20,16 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from controller.worker_registry import get_registry
 from model.edit_requests import StyleOverrides
+from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.preview import (
     PlanPreviewRenderer,
     PlanPreviewRequest,
     PlanPreviewResult,
     PreviewSessionInput,
 )
+from utils.qt_workers import retire_worker_with
 
 
 @dataclass(frozen=True)
@@ -121,18 +124,31 @@ class TextCommitPreviewCoordinator(QObject):
         self._session = session
         self._latest_generation = None
         self._purge_finished_retirees()
-        thread = QThread(self)
+        # No parent: the registry owns the thread until its OS thread has left, the retirement its worker, so
+        # both outlive a coordinator that goes away first (U3, 0xC0000409); its session is over then, too.
+        thread = QThread()
         worker = _PlanPreviewWorker(session)
         worker.moveToThread(thread)
+        retirement = retire_worker_with(thread, worker)
+        self.destroyed.connect(thread.quit)
         # Cross-thread delivery is automatic (queued) because the emitting
         # thread differs from the receiver's thread affinity.
         self._dispatch.connect(worker.render)
         self._shutdown.connect(worker.shutdown)
         worker.resulted.connect(self._accept_result)
         worker.failed.connect(self._accept_failure)
+        # The thread runs an event loop for the whole session: quitting it is the (non-blocking,
+        # idempotent) cancel the quit gate repeats.
+        if not get_registry().start_owned(thread, thread.quit):
+            # Shutdown began: no session, so ``request`` returns None and nothing is ever in flight.
+            retirement.release()
+            self._dispatch.disconnect(worker.render)
+            self._shutdown.disconnect(worker.shutdown)
+            self._session = None
+            self._latest_generation = None
+            return
         self._thread = thread
         self._worker = worker
-        thread.start()
 
     def end_session(self) -> None:
         """Stop accepting work; late results for this session are dropped."""
@@ -183,6 +199,9 @@ class TextCommitPreviewCoordinator(QObject):
         style_overrides: StyleOverrides | None = None,
         new_rect: tuple[float, float, float, float] | None = None,
         whitespace_reconstructed: bool = False,
+        paragraph: ParagraphBindTarget | None = None,
+        paragraph_text: str = "",
+        paragraph_only: bool = False,
     ) -> str | None:
         session = self._session
         if session is None:
@@ -204,6 +223,9 @@ class TextCommitPreviewCoordinator(QObject):
             style_overrides=style_overrides,
             new_rect=new_rect,
             whitespace_reconstructed=bool(whitespace_reconstructed),
+            paragraph=paragraph,
+            paragraph_text=paragraph_text,
+            paragraph_only=bool(paragraph_only),
         )
         self._latest_generation = identity.generation
         if self._inflight is not None:

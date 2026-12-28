@@ -14,11 +14,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 import fitz
 
+from model.inline_image_resources import device_space_redefined
 from model.text_commit.cid_fonts import (
     CidCapabilityFailure,
     PdfParseError,
@@ -34,6 +35,7 @@ from model.text_commit.evidence import (
     compute_evidence_key,
 )
 from model.text_commit.fonts import DocumentFontRegistry, FontCapability
+from model.text_commit.glyph_boxes import tj_item_spans
 from model.text_commit.marked_content import (
     resolve_default_visibility,
     update_marked_content_dependencies,
@@ -49,7 +51,8 @@ from model.text_commit.replay import (
     ShowOp,
     replay_page_streams,
 )
-from utils.pdf_object_source import xref_object_exact
+from model.text_commit.tj_run import align_gaps, item_bytes, kerns_between, without_gaps
+from utils.pdf_object_source import note_written_text, xref_object_exact
 from utils.pymupdf_refs import forget_walked_annot
 
 logger = logging.getLogger(__name__)
@@ -105,6 +108,10 @@ class SourceSpanBinding:
     # underflow count -- the evidence ``plan.py``'s admission gate folds.
     mc_wrappers: tuple[McWrapper, ...] = ()
     mc_emc_underflows: int = 0
+    # The spaces of the target text this ``TJ`` draws as kern gaps
+    # (:func:`model.text_commit.tj_run.align_gaps`); the show holds no code
+    # for them.  Empty when it holds the target text literally.
+    gaps: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1087,6 +1094,7 @@ def restore_annotation_parent_refs(
     """
     for xref, object_str in backup:
         if xref_object_exact(doc, xref) != object_str:
+            note_written_text(doc, object_str)
             doc.update_object(xref, object_str)
 
 
@@ -1174,6 +1182,7 @@ def restore_stream_storage(doc: fitz.Document, storage: StreamStorage) -> bool:
         ):
             return True
         doc.update_stream(xref, storage.raw, compress=False)
+        note_written_text(doc, storage.obj)
         doc.update_object(xref, storage.obj)
         exact_ok = (
             doc.xref_stream_raw(xref) == storage.raw
@@ -1207,7 +1216,7 @@ def restore_stream_storage(doc: fitz.Document, storage: StreamStorage) -> bool:
     return False
 
 
-_XREF_REF_RE = re.compile(r"(\d+)\s+\d+\s+R")
+_XREF_REF_RE = re.compile(r"(?<!\d)(\d+)\s+\d+\s+R")  # (?<!\d): linear on digit runs
 # A field tree larger than this is not walked to the end; the walk answers
 # "signed" instead (fail-closed), exactly as it does for an unreadable node.
 _MAX_FORM_FIELD_NODES = 4096
@@ -1282,7 +1291,100 @@ def _acroform_field_xrefs(doc: fitz.Document) -> tuple[int, ...] | None:
     return _reference_array_xrefs(doc, kind, value)
 
 
-def document_has_a_signed_signature(doc: fitz.Document) -> bool:
+# F16: /FT and /V are inheritable along a field's own /Parent chain.  A chain
+# still going past this many ancestors cannot be answered and fails closed.
+_MAX_FIELD_PARENT_HOPS = 32
+
+
+def _field_type_name(doc: fitz.Document, kind: str, value: str) -> str | None:
+    """An ``/FT`` value as ``xref_get_key`` returned it, as a name, or
+    ``None`` when the key is absent.
+
+    A direct name reads as it always did; ``/FT N 0 R`` is resolved one hop
+    and must be a name.  Any other value -- a string, a number, a reference
+    to a non-name or to no object -- raises ``ValueError`` (``RuntimeError``
+    for an object out of range), which the caller's handler turns into
+    "signed": a type nobody can read cannot prove "not a signature field".
+    """
+    if kind == "null":
+        return None
+    if kind == "name":
+        return value
+    if kind == "xref":
+        try:
+            target = int(value.split()[0])
+        except IndexError as exc:
+            raise ValueError("unreadable /FT reference") from exc
+        text = xref_object_exact(doc, target, compressed=True).strip()
+        if text.startswith("/"):
+            return text
+    raise ValueError("unreadable /FT")
+
+
+def _field_ancestors(doc: fitz.Document, xref: int) -> Iterator[int]:
+    """The xrefs up field ``xref``'s OWN ``/Parent`` chain, nearest first
+    (``xref`` itself excluded), read key by key.
+
+    The walk from ``/Fields`` only hands a type down ``/Kids``, so it never
+    visits a parent outside the list.  The chain ends quietly where an
+    inherited key's lookup ends too: no or a non-reference ``/Parent``, a
+    reference to no object and a cycle (every node on it is yielded by
+    then).  A direct ``/Parent`` dictionary (no xref to read on from) and a
+    chain longer than :data:`_MAX_FIELD_PARENT_HOPS` raise ``ValueError``.
+    Its own seen-set: the caller's field walk is never short-circuited.
+    """
+    seen = {xref}
+    while True:
+        kind, value = doc.xref_get_key(xref, "Parent")
+        if kind == "dict":
+            raise ValueError("direct /Parent dictionary")
+        if kind != "xref":
+            return
+        try:
+            parent = int(value.split()[0])
+        except IndexError as exc:
+            raise ValueError("unreadable /Parent reference") from exc
+        if parent in seen or not 1 <= parent < doc.xref_length():
+            return
+        if len(seen) > _MAX_FIELD_PARENT_HOPS:
+            raise ValueError("field /Parent chain over the hop bound")
+        seen.add(parent)
+        yield parent
+        xref = parent
+
+
+def _parent_field_type(doc: fitz.Document, xref: int) -> str | None:
+    """The ``/FT`` field ``xref`` inherits along its own ``/Parent`` chain:
+    the nearest ancestor's that has one (read by :func:`_field_type_name`)."""
+    for ancestor in _field_ancestors(doc, xref):
+        kind, value = doc.xref_get_key(ancestor, "FT")
+        field_type = _field_type_name(doc, kind, value)
+        if field_type is not None:
+            return field_type
+    return None
+
+
+def _parent_chain_has_a_value(doc: fitz.Document, xref: int) -> bool:
+    """True when an ancestor on field ``xref``'s own ``/Parent`` chain
+    carries a non-null ``/V`` (the value the field inherits)."""
+    return any(
+        doc.xref_get_key(ancestor, "V")[0] != "null"
+        for ancestor in _field_ancestors(doc, xref)
+    )
+
+
+class SignatureStateUnknown(ValueError):
+    """The document's signature state cannot be determined.
+
+    Raised only by document_has_a_signed_signature(..., require_known=True).
+    It means "unknown", never "signed" or "unsigned". The default call
+    still answers True (fail closed) for the same situations.
+    """
+
+
+def document_has_a_signed_signature(
+    doc: fitz.Document, *, require_known: bool = False
+) -> bool:
     """True when at least one signature field carries an actual signature.
 
     ``/SigFlags`` **declares that signature fields exist**; it does not attest
@@ -1306,19 +1408,33 @@ def document_has_a_signed_signature(doc: fitz.Document) -> bool:
     tree, and a ``/SigFlags`` that declares signatures while ``/Fields`` is
     empty all answer ``True``.  "Unreadable" never covers a legal shape: an
     indirect ``/Fields N 0 R`` or ``/Kids N 0 R`` array is resolved and
-    walked, not refused (R10 F10-SIG-1).
+    walked, not refused (R10 F10-SIG-1).  A field's ``/FT`` is a direct name
+    or ``/FT N 0 R`` naming one, else unreadable; a field without one also
+    inherits it along its own ``/Parent`` chain, and a signature field
+    without a ``/V`` inherits that the same way (F16).
+
+
+    ``require_known=True`` raises SignatureStateUnknown on ambiguous input;
+    save/delete must not interpret unknown as permission to append.
     """
+
+    def _unknown(reason: str, cause: BaseException | None = None) -> bool:
+        if require_known:
+            raise SignatureStateUnknown(
+                f"signature state unknown: {reason}"
+            ) from cause
+        return True
+
     try:
         sig_flags = doc.get_sigflags()
         field_xrefs = _acroform_field_xrefs(doc)
         if field_xrefs is None:
-            return True  # unparseable: cannot prove "unsigned"
+            return _unknown("unparseable field tree")
         if not field_xrefs:
-            # () -> no AcroForm / no fields.  A positive /SigFlags claims
-            # signatures exist while the field tree says otherwise; that
-            # contradiction does not prove "unsigned".  -1 (key absent) and 0
-            # with no fields is simply an unsigned document.
-            return sig_flags > 0
+            if sig_flags > 0:
+                # /SigFlags claims signatures, /Fields is empty: contradiction.
+                return _unknown("positive /SigFlags with no fields")
+            return False
         seen: set[int] = set()
         # (xref, inherited /FT from the parent field, if any)
         queue: list[tuple[int, str | None]] = [(x, None) for x in field_xrefs]
@@ -1328,29 +1444,38 @@ def document_has_a_signed_signature(doc: fitz.Document) -> bool:
                 continue
             seen.add(xref)
             if len(seen) > _MAX_FORM_FIELD_NODES:
-                return True
+                return _unknown("form field node budget exceeded")
             kind, value = doc.xref_get_key(xref, "FT")
-            field_type = value if kind == "name" else inherited_type
+            if kind == "null" or (kind != "name" and inherited_type == "/Sig"):
+                field_type = inherited_type
+                if field_type != "/Sig" and _parent_field_type(doc, xref) == "/Sig":
+                    field_type = "/Sig"
+            else:
+                field_type = _field_type_name(doc, kind, value)
             if field_type == "/Sig":
                 value_kind, _ = doc.xref_get_key(xref, "V")
-                if value_kind != "null":
+                if value_kind != "null" or _parent_chain_has_a_value(doc, xref):
                     return True
             kids_kind, kids_value = doc.xref_get_key(xref, "Kids")
             if kids_kind == "null":
                 continue
-            # Inline or indirect (`/Kids N 0 R`) array; anything else is
-            # unreadable.  An empty /Kids stays fail-closed (unchanged).
             kid_refs = _reference_array_xrefs(doc, kids_kind, kids_value)
             if not kid_refs:
-                return True
+                return _unknown("unreadable or empty /Kids")
             queue.extend((ref, field_type) for ref in kid_refs)
-    except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase):
+    except SignatureStateUnknown:
+        # Subclass of ValueError: must not be swallowed by the handler below.
+        raise
+    except (RuntimeError, ValueError, fitz.mupdf.FzErrorBase) as exc:
+        if require_known:
+            raise SignatureStateUnknown(
+                "signature state unknown: probe failed"
+            ) from exc
         logger.warning(
             "document_has_a_signed_signature: probe failed; refusing fail-closed"
         )
         return True
     return False
-
 
 def page_has_widgets_or_signatures(doc: fitz.Document, page: fitz.Page) -> bool:
     """True when the page has form widgets or the document is signed.
@@ -1544,6 +1669,8 @@ def _cid_show_candidates(
     replay: PageReplay,
     target_text: str,
     registry: DocumentFontRegistry,
+    streams: dict[int, bytes],
+    gapped: dict[int, tuple[tuple[int, int], ...]],
 ) -> tuple[list[ShowOp], BindingFailure | None]:
     """Type0 leg of binding: decode each CID show and match the target.
 
@@ -1551,6 +1678,9 @@ def _cid_show_candidates(
     show is only REMEMBERED (first one wins) and surfaces solely when no
     show matches at all — a broken, unrelated Type0 font never blocks a
     target that another show satisfies.
+
+    A show that matches with kern gaps for spaces is recorded in ``gapped``
+    (by ``id``) as well.
     """
     matches: list[ShowOp] = []
     remembered: BindingFailure | None = None
@@ -1583,7 +1713,38 @@ def _cid_show_candidates(
             continue
         if decoded == target_text:
             matches.append(show)
+            continue
+        gaps = _gap_alignment(show, streams, decoded, target_text, capability.cid.decode_show_bytes)
+        if gaps:
+            matches.append(show)
+            gapped[id(show)] = gaps
     return matches, remembered
+
+
+def _gap_alignment(
+    show: ShowOp,
+    streams: dict[int, bytes],
+    decoded: str,
+    target_text: str,
+    decode: Callable[[bytes], object],
+) -> tuple[tuple[int, int], ...]:
+    """The kern gaps that make this ``TJ`` read ``target_text``, or ``()``."""
+    if (
+        show.operator != "TJ"
+        or show.array_item_count < 2
+        or len(decoded) >= len(target_text)
+        or decoded.replace(" ", "") != target_text.replace(" ", "")
+    ):
+        return ()
+    stream = streams.get(show.stream_xref)
+    spans = tj_item_spans(stream, show) if stream is not None else None
+    if stream is None or spans is None:
+        return ()
+    items = [decode(item_bytes(stream, span)) for span in spans if span.kind == "string"]
+    texts = [item for item in items if isinstance(item, str)]
+    if len(texts) != len(items):
+        return ()
+    return align_gaps(texts, kerns_between(spans), target_text) or ()
 
 
 def trm_bind_rejection(
@@ -1693,6 +1854,11 @@ def bind_source_text(
             RejectReason.MALFORMED_STREAM,
             "content stream contains constructs the replay cannot account for",
         )
+    if device_space_redefined(doc, page, (data for _, data in streams)):
+        return BindingFailure(
+            RejectReason.MALFORMED_STREAM,
+            "the page redefines a device colour space, so the end of its inline image is not proven",
+        )
 
     target_bytes: bytes | None
     try:
@@ -1711,6 +1877,24 @@ def bind_source_text(
         if target_bytes is not None
         else []
     )
+    # T16-4X S4: the page shows a space where a ``TJ`` only moves the pen.
+    # Same byte-level reading as the leg above, for the same simple fonts.
+    stream_by_xref = dict(streams)
+    gapped: dict[int, tuple[tuple[int, int], ...]] = {}
+    if target_bytes is not None and b" " in target_bytes:
+        for s in replay.shows:
+            if s.operator != "TJ" or s.array_item_count < 2:
+                continue
+            gaps = _gap_alignment(
+                s,
+                stream_by_xref,
+                s.decoded_bytes.decode("latin-1"),
+                target_text,
+                lambda data: data.decode("latin-1"),
+            )
+            if gaps:
+                candidates.append(s)
+                gapped[id(s)] = gaps
     cid_candidate_ids: frozenset[int] = frozenset()
     cid_failure: BindingFailure | None = None
     if registry is not None:
@@ -1720,7 +1904,7 @@ def bind_source_text(
         # origin, and duplicates across the two legs must trip the same
         # ambiguity contract as duplicates within one leg.
         cid_candidates, cid_failure = _cid_show_candidates(
-            page, replay, target_text, registry
+            page, replay, target_text, registry, stream_by_xref, gapped
         )
         seen = {id(s) for s in candidates}
         candidates = candidates + [
@@ -1834,7 +2018,9 @@ def bind_source_text(
                 RejectReason.FONT_FACE_UNAVAILABLE,
                 "type0 capability vanished between decode and reproduction",
             )
-        reproduced = cid.encode_first_wins(target_text)
+        reproduced = cid.encode_first_wins(
+            without_gaps(target_text, gapped.get(id(show), ()))
+        )
         if isinstance(reproduced, CidCapabilityFailure):
             return BindingFailure(reproduced.reason, reproduced.detail)
         if reproduced != show.decoded_bytes:
@@ -1844,7 +2030,7 @@ def bind_source_text(
                 "source show operand bytes",
             )
 
-    stream_bytes = dict(streams)[show.stream_xref]
+    stream_bytes = stream_by_xref[show.stream_xref]
     origin_page = _origin_in_page_space(page, show, frame=page_frame)
     assert origin_page is not None  # page_frame was proven above
     return SourceSpanBinding(
@@ -1855,4 +2041,5 @@ def bind_source_text(
         origin_page=origin_page,
         mc_wrappers=replay.wrappers_for(show),
         mc_emc_underflows=replay.mc_emc_underflows,
+        gaps=gapped.get(id(show), ()),
     )

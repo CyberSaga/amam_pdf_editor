@@ -6,7 +6,8 @@ autouse fixtures that make the LEAKER (not an innocent later test) red:
 * ``gui``    -- a visible top-level ``PDFView`` / inline editor outlived the test;
 * ``thread`` -- a ``QThread`` started during the test is still running;
 * ``modal``  -- a modal dialog call (``QMessageBox.*`` / ``QDialog.exec``) was not patched or marked
-  ``real_modal``.
+  ``real_modal``;
+* ``view``   -- a top-level ``PDFView``, hidden ones too, outlived the test (report-only: a warning).
 
 Every test that creates Qt objects runs its inner test file through ``runpytest_subprocess``: an in-process
 inner run would leak into THIS test's own guards and into the outer ``QApplication``.  The plugin is imported
@@ -320,6 +321,50 @@ def test_gui_guard_fails_the_leaker_once_and_hides_the_leak(pytester, monkeypatc
     assert "test_gui_leak.py::test_leaks_view" in out
     assert "visible top-level PDFView" in out
     assert "ERROR test_gui_leak.py::test_second_is_clean" not in out
+
+
+_VIEW_LEAKER = """
+from view.pdf_view import PDFView
+
+_KEEP = []
+
+
+def test_leaves_a_hidden_view():
+    _KEEP.append(PDFView())  # never shown, never destroyed: hidden, so the gui guard cannot see it
+
+
+def test_second_is_clean():
+    assert True
+"""
+
+_VIEW_CLEAN = """
+import qt_teardown
+from view.pdf_view import PDFView
+
+
+def test_destroys_its_view():
+    view = PDFView()
+    view.show()
+    view.close()
+    assert qt_teardown.destroy_closed_view(view)
+"""
+
+
+def test_view_guard_names_the_test_that_leaves_a_hidden_view(pytester, monkeypatch) -> None:
+    pytester.makepyfile(test_view_leak=_source(_VIEW_LEAKER))
+    result = _run_inner(pytester, monkeypatch)
+    result.assert_outcomes(passed=2, warnings=1)  # report-only (_VIEW_GUARD_FAILS): a warning, never an error
+    out = result.stdout.str()
+    assert "leak guard [view]: 1 top-level PDFView (1 hidden)" in out
+    assert "test_view_leak.py::test_leaves_a_hidden_view" in out
+    assert "test_view_leak.py::test_second_is_clean" not in out
+
+
+def test_view_guard_is_silent_for_a_test_that_destroys_its_view(pytester, monkeypatch) -> None:
+    pytester.makepyfile(test_view_clean=_source(_VIEW_CLEAN))
+    result = _run_inner(pytester, monkeypatch)
+    result.assert_outcomes(passed=1)
+    assert "leak guard" not in result.stdout.str()
 
 
 def test_gui_guard_is_silent_for_a_test_that_disposes_its_view(pytester, monkeypatch) -> None:
@@ -713,11 +758,12 @@ def test_record_mode_reports_the_gui_leaker_without_failing(pytester, monkeypatc
         "-p", PLUGIN, "-p", "no:cacheprovider", "--strict-markers", timeout=SUBPROCESS_TIMEOUT_S
     )
     result.assert_outcomes(passed=2)  # record mode never fails a test
-    lines = report.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1, lines
-    entry = json.loads(lines[0])
+    entries = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    # The leaked window is visible (gui guard) and is a top-level PDFView (view guard): one line each.
+    assert sorted(e["guard"] for e in entries) == ["gui", "view"], entries
+    assert all(e["nodeid"].endswith("test_gui_leak.py::test_leaks_view") for e in entries)
+    (entry,) = [e for e in entries if e["guard"] == "gui"]
     assert set(entry) == {"guard", "nodeid", "module", "detail", "pid"}
-    assert entry["guard"] == "gui"
     assert entry["module"] == "test_gui_leak.py"
     assert entry["nodeid"].endswith("test_gui_leak.py::test_leaks_view")
     assert "PDFView" in entry["detail"]

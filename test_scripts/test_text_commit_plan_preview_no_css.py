@@ -31,6 +31,8 @@ from view.text_editing import PreviewBackedInlineTextEditor, elide_composing_par
 from test_scripts.qt_teardown import dispose_pdf_view  # noqa: E402
 from test_scripts.type0_fixture_builder import build_identity_h_fixture  # noqa: E402
 
+pytestmark = pytest.mark.qt_serial  # a fixed 400 ms pump must cover a 150 ms debounce + CSS render (2.7x headroom)
+
 _W, _H = 240, 60
 _BLUE = 0xFF0000FF
 _GREEN = 0xFF00FF00

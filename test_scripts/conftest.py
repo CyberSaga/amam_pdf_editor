@@ -12,6 +12,12 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QApplication
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Print diagnostics (src/printing/print_diagnostics.py) must not append test
+# prints to the user's real log; tests that read the log set their own path.
+os.environ["PDF_EDITOR_PRINT_LOG"] = os.devnull
+os.environ["PDF_EDITOR_RENDER_WORKER"] = "thread"
+# Process-mode tests must not depend on the machine's core count or free memory.
+os.environ["PDF_EDITOR_RENDER_WORKERS"] = "1"
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -21,7 +27,61 @@ if str(ROOT) not in sys.path:
 # PDF_EDITOR_TEST_HEARTBEAT is set.  Registered here, not via addopts "-p", because
 # this initial conftest has already put the repo root on sys.path for every launcher
 # (python -m pytest, bare pytest, any cwd).
-pytest_plugins = ("scripts.pytest_heartbeat", "scripts.pytest_leak_guards")
+pytest_plugins = ("scripts.pytest_heartbeat", "scripts.pytest_leak_guards", "scripts.pytest_write_guard")
+
+
+_SETTINGS_DIR_PREFIX = "pdf_editor_test_settings_"
+
+
+def _sweep_stale_settings_dirs(parent: Path, now: float | None = None) -> None:
+    """Remove the per-process settings dirs of children that never reached atexit (run_suite kills a stalled or
+    over-ceiling child's tree).  Only dirs a day old or older: a live run's concurrent children keep theirs."""
+    import shutil
+    import time
+
+    stale_before = (time.time() if now is None else now) - 24 * 3600
+    for old in parent.glob(f"{_SETTINGS_DIR_PREFIX}*"):
+        try:
+            if old.is_dir() and old.stat().st_mtime < stale_before:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _isolate_preferences_store() -> None:
+    """Point the app's preferences at per-process INI files (plans/suite-runtime-step6-qt-parallel.md 2.4).
+
+    ``utils.preferences._make_default_store`` is ``QSettings(ORG, APP)``: on Windows the user's real HKCU key.  A
+    test that opens a repository file through the controller adds it to the recent-files list, so every suite run
+    wrote the owner's real list, and concurrent Qt children (run_suite --qt-workers) read-modified-wrote one store.
+    Each test process now starts from its own empty store, the legacy migration source included; a test that
+    injects or monkeypatches a store of its own still gets that one.
+    """
+    import atexit
+    import shutil
+    import tempfile
+
+    from utils import preferences
+
+    _sweep_stale_settings_dirs(Path(tempfile.gettempdir()))
+    root = Path(tempfile.mkdtemp(prefix=f"{_SETTINGS_DIR_PREFIX}{os.getpid()}_"))
+
+    def ini_store(name: str):
+        def make():
+            from PySide6.QtCore import QSettings
+
+            return QSettings(str(root / f"{name}.ini"), QSettings.Format.IniFormat)
+
+        return make
+
+    for factory, name in (("_make_default_store", "preferences"), ("_make_legacy_store", "legacy_preferences")):
+        if not callable(getattr(preferences, factory, None)):  # a rename must not silently un-isolate the suite
+            raise RuntimeError(f"utils.preferences.{factory} is gone: update conftest._isolate_preferences_store")
+        setattr(preferences, factory, ini_store(name))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+
+
+_isolate_preferences_store()
 
 
 @pytest.fixture(scope="session")
@@ -76,6 +136,20 @@ def _logging_enabled():
     logging.disable(logging.NOTSET)
     yield
     logging.disable(logging.NOTSET)
+
+
+@pytest.fixture(autouse=True)
+def _drop_child_process_registry_entries():
+    """A child launched through ``start_owned_child`` stays registered until its owner's finished
+    handling clears it; a fake process that never exits would otherwise leak its entry into the
+    process-global registry and make a later quit gate wait for it."""
+    yield
+    module = sys.modules.get("controller.worker_registry")
+    if module is not None:
+        registry = module.get_registry()
+        for entry in registry.registered():
+            if isinstance(entry, module._ChildEntry):
+                registry.unregister(entry)
 
 
 @pytest.fixture

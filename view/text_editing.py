@@ -5,6 +5,7 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import fitz
 from PySide6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
@@ -28,18 +29,32 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QTextEdit
 from shiboken6 import isValid as _qt_object_alive
 
-from model.edit_commands import EditTextResult  # re-exported for view/controller (pure DTO enum, no mutation surface)
 from model.edit_requests import EditTextRequest, MoveTextRequest, StyleOverrides  # re-exported for view/controller
-from utils.cjk_ext_b_font import ExtBSubsetNotReady, htmlbox_args_with_ext_b
 from utils.qt_deferred import call_later
 from utils.render_limits import safe_render_scale as _safe_render_scale
-from utils.text_chars import OBJECT_REPLACEMENT_CHARACTER, split_unrenderable
-from view.ext_b_subset_worker import ExtBSubsetService
+from utils.text_chars import OBJECT_REPLACEMENT_CHARACTER, css_font_family, split_unrenderable
 from view.text_edit_reasons import (
     effective_rejection_reason,
     rebuild_offered_for,
     rejection_reason_text,
 )
+
+if TYPE_CHECKING:
+    from model.edit_commands import EditTextResult
+    from view.ext_b_subset_worker import ExtBSubsetService
+
+
+def __getattr__(name: str) -> object:
+    """M6 cold open: ``model.edit_commands`` (and, through it, ``model.text_commit.inspect``)
+    costs ~55 ms and is not needed for the first sharp paint, so the ``EditTextResult``
+    re-export (PEP 562) loads it on first use."""
+    if name == "EditTextResult":
+        from model.edit_commands import EditTextResult
+
+        globals()[name] = EditTextResult
+        return EditTextResult
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 logger = logging.getLogger(__name__)
 
@@ -1274,8 +1289,9 @@ class PreviewRenderer:
                 r, g, b = (int(c * 255) for c in color)
                 family = _alias_font_family(font_name)
                 lh_css = f" line-height: {line_height}pt;" if line_height > 0 else ""
+                # F14: ``font_name`` is the PDF span's font name; keep it inert.
                 css = (
-                    f"span {{ font-family: {family}; font-size: {font_size}pt;{lh_css} "
+                    f"span {{ font-family: {css_font_family(family)}; font-size: {font_size}pt;{lh_css} "
                     f"color: rgb({r},{g},{b}); white-space: pre-wrap; }}"
                 )
                 html = f"<span>{_html_mod.escape(text or '')}</span>"
@@ -1287,6 +1303,8 @@ class PreviewRenderer:
             # chokepoint (model.font_stream_compaction.insert_htmlbox_tracked) adds,
             # so a typed U+20B9F previews as its glyph, not .notdef.  The view may
             # not import model, hence the shared utils helper.
+            from utils.cjk_ext_b_font import ExtBSubsetNotReady, htmlbox_args_with_ext_b
+
             box_kwargs: dict = {"css": css, "scale_low": 1}
             try:
                 html, box_kwargs = htmlbox_args_with_ext_b(
@@ -1636,6 +1654,8 @@ class PreviewBackedInlineTextEditor(InlineTextEditor):
         self._ext_b_pending = pending
         service = self._ext_b_service
         if service is None:
+            from view.ext_b_subset_worker import ExtBSubsetService
+
             service = ExtBSubsetService(self)
             service.subsets_ready.connect(self._on_ext_b_subsets_ready)
             self._ext_b_service = service
@@ -1947,6 +1967,18 @@ class PreviewBackedInlineTextEditor(InlineTextEditor):
         self.viewport().update()
         self.plan_token_state_changed.emit()
         return True
+
+    def offer_shift(self, generation: int, token: str) -> None:
+        """The current text fits only if the paragraphs below move down."""
+        if generation == self._plan_generation:
+            self._shift_offer = (generation, token)
+            self.plan_token_state_changed.emit()
+
+    def current_shift_token(self) -> str | None:
+        offer = getattr(self, "_shift_offer", None)
+        if offer is None or offer[0] != self._plan_generation or self._preedit_text:
+            return None
+        return offer[1]
 
     def plan_rejection_reason(self) -> str | None:
         """The refusal code recorded for the CURRENT generation, else None."""
@@ -2498,6 +2530,22 @@ class TextEditManager:
             view.text_font.currentIndexChanged.connect(view._on_edit_font_family_changed)
             view._edit_font_family_connected = True
 
+    def fit_editor_to_raster(self, raster_height_px: int) -> None:
+        """Make the box as tall as a re-set paragraph's raster, never lower than
+        it opened, so a line the edit adds is on screen before Apply."""
+        view = self._view
+        editor = view.text_editor.widget() if view.text_editor else None
+        if editor is None or float(view.text_editor.rotation()) != 0.0:
+            return
+        height = max(int(getattr(editor, "_height", editor.height())), int(raster_height_px))
+        change = height - editor.height()
+        if change == 0:
+            return
+        editor.setFixedHeight(height)
+        # The page clamp of a drag holds the source span, not the added line.
+        view._editing_height_pad_px = max(0, int(view._editing_height_pad_px) + change)
+        self.refresh_text_editor_mask_color()
+
     def _install_editor_in_scene(
         self,
         editor: PreviewBackedInlineTextEditor,
@@ -2930,6 +2978,7 @@ class TextEditManager:
         reason: TextEditFinalizeReason = TextEditFinalizeReason.CLICK_AWAY,
         *,
         allow_rebuild: bool = False,
+        shift: bool = False,
     ) -> TextEditFinalizeResult | None:
         view = self._view
         if view._finalizing_text_edit:
@@ -2940,7 +2989,7 @@ class TextEditManager:
             return None
         view._finalizing_text_edit = True
         try:
-            result = self.finalize_text_edit_impl(reason, allow_rebuild=allow_rebuild)
+            result = self.finalize_text_edit_impl(reason, allow_rebuild=allow_rebuild, shift=shift)
             view._last_text_edit_finalize_result = result
             logger.debug(
                 "text edit finalize: reason=%s intent=%s outcome=%s delta=%s",
@@ -3013,15 +3062,7 @@ class TextEditManager:
             return False
         if not self._plan_preview_applies():
             return True
-        text_changed = _normalize_for_edit_compare(
-            editor.toPlainText()
-        ) != _normalize_for_edit_compare(editor.property("original_text") or "")
-        if not (
-            text_changed
-            or _editing_style_changed(view)
-            or _editing_position_changed(view)
-            or _editing_page_changed(view)
-        ):
+        if not self.has_changes():
             return True
         token_of = getattr(editor, "current_plan_token", None)
         return callable(token_of) and token_of() is not None
@@ -3099,11 +3140,49 @@ class TextEditManager:
             TextEditFinalizeReason.APPLY, allow_rebuild=True
         )
 
+    def has_changes(self) -> bool:
+        """Whether the open box holds anything that is not on the page yet."""
+        view, editor = self._view, self._live_editor()
+        if editor is None:
+            return False
+        original = editor.property("original_text")
+        return (
+            _editor_is_composing(editor)
+            or _normalize_for_edit_compare(editor.toPlainText())
+            != _normalize_for_edit_compare(original if original is not None else "")
+            or _editing_style_changed(view)
+            or _editing_position_changed(view)
+            or _editing_page_changed(view)
+        )
+
+    def _shift_token(self) -> str | None:
+        view = self._view
+        if (
+            _editing_style_changed(view)
+            or _editing_position_changed(view)
+            or _editing_page_changed(view)
+        ):
+            return None
+        token_of = getattr(self._live_editor(), "current_shift_token", None)
+        return token_of() if callable(token_of) else None
+
+    def shift_offered(self) -> bool:
+        """Whether "推開下方段落" would apply the current input."""
+        return self._shift_token() is not None
+
+    def request_shift(self) -> TextEditFinalizeResult | None:
+        """The explicit choice to make room by moving the paragraphs below: the
+        same request as Apply, bound to the candidate the preview proved."""
+        if not self.shift_offered():
+            return None
+        return self.finalize_text_edit(TextEditFinalizeReason.APPLY, shift=True)
+
     def finalize_text_edit_impl(
         self,
         reason: TextEditFinalizeReason = TextEditFinalizeReason.CLICK_AWAY,
         *,
         allow_rebuild: bool = False,
+        shift: bool = False,
     ) -> TextEditFinalizeResult:
         """``allow_rebuild`` is the explicit "改用重建文字…" consent (UI step
         10): an argument of THIS call only, never stored, so it cannot leak
@@ -3249,7 +3328,7 @@ class TextEditManager:
             self._teardown_editor()
             return _result(TextEditOutcome.NO_OP)
         else:
-            if not allow_rebuild and not self.apply_permitted():
+            if not allow_rebuild and not shift and not self.apply_permitted():
                 # Plan preview is on and the typed input has no verified
                 # preview yet: nothing may be committed.  (The explicit
                 # rebuild consent bypasses the token gate by design,
@@ -3283,6 +3362,8 @@ class TextEditManager:
                     if hasattr(editor, "current_plan_token") and not allow_rebuild
                     else None
                 )
+                if shift:
+                    plan_token = self._shift_token()
                 request = EditTextRequest(
                     page=session.edit_page + 1,
                     rect=session.original_rect,
@@ -3352,6 +3433,8 @@ class TextEditManager:
             if hasattr(editor, "plan_rejection_reason")
             else None
         )
+        from model.edit_commands import EditTextResult
+
         known, edit_result = self._pull_edit_result()
         refusal_reason = self._pull_refusal_reason() if known else None
         if not known or edit_result is EditTextResult.SUCCESS:
@@ -3385,6 +3468,8 @@ class TextEditManager:
         ``(False, None)`` when the View has no Controller pull API; an
         unknown value counts as "not SUCCESS" (never assume success)."""
         controller = getattr(self._view, "controller", None)
+        from model.edit_commands import EditTextResult
+
         pull = getattr(controller, "consume_last_edit_result", None)
         if not callable(pull):
             return False, None
@@ -3594,16 +3679,9 @@ class TextEditManager:
             settle()
         if _editor_is_composing(editor):
             return True
-        text = editor.toPlainText()
         if getattr(view, "editing_intent", "edit_existing") == "add_new":
-            return bool(text.strip())
-        return bool(
-            _normalize_for_edit_compare(text)
-            != _normalize_for_edit_compare(editor.property("original_text") or "")
-            or _editing_style_changed(view)
-            or _editing_position_changed(view)
-            or _editing_page_changed(view)
-        )
+            return bool(editor.toPlainText().strip())
+        return self.has_changes()
 
     def _teardown_editor(self) -> None:
         """Remove the inline editor and clear every per-session attribute.

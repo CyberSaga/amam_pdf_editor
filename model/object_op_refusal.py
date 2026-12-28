@@ -35,8 +35,33 @@ class ObjectOpRefusal(str, enum.Enum):
     # The operation does not apply to this object (cross-page move, rotating a kind
     # that cannot turn, a form-nested image).
     NOT_SUPPORTED = "not_supported"
+    # The image sits in a long content stream the program has not finished checking in the
+    # background yet; nothing was changed and the same action works a moment later.
+    ANALYSING = "analysing"
     # Anything else (a content-stream rewrite that could not be applied).
     OPERATION_FAILED = "operation_failed"
+    # Vector path editing (CAD cards B5/B6): the page or document cannot be edited this way (frame not proved, an
+    # encrypted source, a repeated page object, vector editing latched off for the session).
+    VECTOR_PAGE_UNSUPPORTED = "vector_page_unsupported"
+    # The selection is older than the page: a changed content stream, frame, document or an already used token.
+    VECTOR_SELECTION_STALE = "vector_selection_stale"
+    # Nothing in the selection can be edited (every selected record is skipped).
+    VECTOR_NOTHING_EDITABLE = "vector_nothing_editable"
+    # The commit changed something it did not declare (rule B) or could not be verified; the document was restored.
+    VECTOR_COMMIT_REJECTED = "vector_commit_rejected"
+    # Undo/Redo of a vector delete (B7 drafts 6a): the stored step reopened differently from what was recorded
+    # (digest or sidecar mismatch; repeats on every try), could not be opened or was repaired, the document or the
+    # history moved while it was checked (retryable), or there was not enough memory to check it.
+    VECTOR_HISTORY_MISMATCH = "vector_history_mismatch"
+    VECTOR_HISTORY_UNREADABLE = "vector_history_unreadable"
+    VECTOR_HISTORY_STALE = "vector_history_stale"
+    VECTOR_HISTORY_MEMORY = "vector_history_memory"
+    # B7 drafts 6b (storage ladder, design 2.4 / 2.8): a delete for which the RAM draft ran out of memory and the disk
+    # rung was not allowed or ran out of memory too; a delete, Undo or Redo whose private disk write failed (full or
+    # unwritable temp volume).  The delete codes keep the selection (``vector_paths.commit.KEEPS_SELECTION``).
+    VECTOR_MEMORY = "vector_memory"
+    VECTOR_DISK_FULL = "vector_disk_full"
+    VECTOR_HISTORY_DISK = "vector_history_disk"
 
 
 @dataclass(frozen=True)

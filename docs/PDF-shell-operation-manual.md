@@ -195,7 +195,7 @@ Windows Registry Editor Version 5.00
 
 ---
 
-## 8) Quick verification commands
+## 9) Quick verification commands
 
 Headless merge and confirm page count:
 
@@ -204,5 +204,3 @@ $out = Join-Path $env:TEMP "merged.pdf"
 python main.py --merge $out test_files\1.pdf test_files\2.pdf
 python -c "import fitz; d=fitz.open(r'%s'); print(d.page_count)" $out
 ```
-
-If you want, tell me what your desired “shell integration” surface looks like (context-menu verbs, “Send to”, drag-drop, etc.), and I’ll map it onto the next F3/Future phase without touching registry unless you explicitly approve it.

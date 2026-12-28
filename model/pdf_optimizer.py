@@ -20,13 +20,14 @@ import os
 import secrets
 import shutil
 import sys
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import fitz
 
+from model.doc_bytes import isolated_copy, refuse_lossy_rewrite
+from model.ocr_layer import without_layer
 from utils.path_staging import replace_file, staging_sibling
 from utils.pdf_object_source import exact_set_key
 
@@ -76,7 +77,7 @@ class PdfOptimizeOptions:
     remove_metadata: bool = False
     remove_xml_metadata: bool = False
     content_cleanup: bool = True
-    garbage_level: int = 3
+    garbage_level: int = 1
     deflate_streams: bool = True
     deflate_images: bool = True
     deflate_fonts: bool = True
@@ -187,6 +188,15 @@ def _transcode_image_payload(
     Image = _pil_image()
     if Image is None:
         raise RuntimeError("PIL not available in image rewrite worker; install Pillow")
+    # The bytes are an untrusted PDF image stream and Pillow sniffs their format, so
+    # PostScript ones (bare, or nested in a container such as IPTC that reopens its
+    # payload unrestricted) reach the EPS plugin, whose load() runs Ghostscript on
+    # them.  Switch Pillow's Ghostscript rasterizer off: such an image then fails with
+    # the OSError Pillow raises when gs is not installed, and the caller skips it.
+    # Set on every call so the serial path and every pool worker process are covered.
+    from PIL import EpsImagePlugin
+
+    EpsImagePlugin.gs_binary = False
     image = Image.open(io.BytesIO(image_bytes))
     try:
         image.load()
@@ -263,7 +273,7 @@ def preset_optimize_options(preset: str) -> PdfOptimizeOptions:
             image_jpeg_quality=78,
             remove_metadata=False,
             remove_xml_metadata=False,
-            garbage_level=2,
+            garbage_level=1,
             use_object_streams=True,
             linearize=False,
             compression_effort=3,
@@ -284,7 +294,18 @@ def preset_optimize_options(preset: str) -> PdfOptimizeOptions:
     return PdfOptimizeOptions()
 
 
+def clamp_garbage_level(level: int) -> int:
+    """Clamp an optimize garbage level to 1..4.
+
+    Level 0 is never offered: it leaves deleted content in the file, so a 0 (or
+    negative) value passed programmatically is raised to 1.
+    """
+    return max(1, min(4, int(level)))
+
+
 def normalize_optimize_options(options: PdfOptimizeOptions) -> PdfOptimizeOptions:
+    if int(options.garbage_level) != clamp_garbage_level(options.garbage_level):
+        options = replace(options, garbage_level=clamp_garbage_level(options.garbage_level))
     if options.linearize and options.use_object_streams:
         return replace(options, use_object_streams=False)
     return options
@@ -339,16 +360,29 @@ def resolve_optimize_execution_profile(
     )
 
 
-def _document_bytes(model: PDFModel, doc: fitz.Document, *, no_new_id: int = 0) -> bytes:
-    """``doc.tobytes(garbage=0, no_new_id=...)`` (decrypting, as before) via the native sink.
+def _document_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
+    """``doc.tobytes(garbage=0, no_new_id=1)`` (decrypting, as before) via the native sink.
 
     Always in memory: the optimizer's working documents are routinely decrypted
     copies of an encrypted source (``capture_optimize_source``), which must never be
     written to a temp file (H10-2 Part B).
     """
     return model.serialize_document_bytes(
-        doc, garbage=0, no_new_id=no_new_id, encryption=fitz.PDF_ENCRYPT_NONE, in_memory=True
+        doc, garbage=0, encryption=fitz.PDF_ENCRYPT_NONE, in_memory=True
     )
+
+
+def _isolated_plain_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
+    """Decrypted ``garbage=0`` bytes of a session's LIVE handle, read through a private copy (D15, 1b).
+
+    Never :func:`_document_bytes` on the live handle itself: ``encryption=NONE`` on an
+    authenticated encrypted handle rewrites its trailer ``/ID`` and breaks its crypt
+    state, so the next KEEP save writes streams that no longer decrypt (blank pages;
+    measured 1.27.1, ``test_live_handle_isolation.py``).  The copy is authenticated
+    with the owning session's password and closed before this returns.
+    """
+    with isolated_copy(doc, model.password_for_handle(doc)) as copy:
+        return _document_bytes(model, copy)
 
 
 def _session_doc(model: PDFModel, session_id: str | None) -> fitz.Document | None:
@@ -398,7 +432,7 @@ def current_document_size_bytes(model: PDFModel, session_id: str | None) -> int:
     source_path = model._resolve_file_backed_optimize_source(session_id)
     if source_path is not None:
         return source_path.stat().st_size
-    return len(_document_bytes(model, doc, no_new_id=1))
+    return len(_isolated_plain_bytes(model, doc))
 
 
 def build_working_doc_for_optimized_copy(model: PDFModel, session_id: str | None) -> fitz.Document:
@@ -417,7 +451,7 @@ def build_working_doc_for_optimized_copy(model: PDFModel, session_id: str | None
         # baked and stored), as ``capture_optimize_source`` treats it; running
         # the save hooks over it again baked a second copy (F17-COH-2).
         return fitz.open(str(source_path))
-    working_doc = fitz.open("pdf", _document_bytes(model, doc, no_new_id=1))
+    working_doc = fitz.open("pdf", _isolated_plain_bytes(model, doc))
     prepared_doc = model.tools.prepare_doc_for_save(session_id, working_doc) if session_id else None
     if prepared_doc is None:
         return working_doc
@@ -433,11 +467,15 @@ def make_active_audit_cache_key(model: PDFModel) -> tuple | None:
     session = model._sessions_by_id.get(session_id)
     if session is None:
         return None
+    # ``write_epoch``, not ``edit_count``: undo and redo never change the count, so a key ending in it
+    # served the pre-undo audit after an undo (test_audit_cache_follows_undo).  Not ``content_revision``
+    # either: it misses a gated write that records no command (an annotation).
+    revision = model.write_gate.write_epoch
     source_path = model._resolve_file_backed_optimize_source(session_id)
     if source_path is not None:
         stat = source_path.stat()
-        return ("file", session_id, stat.st_size, stat.st_mtime_ns, len(model.doc), model.edit_count)
-    return ("memory", session_id, len(model.doc), model.doc.xref_length(), model.edit_count)
+        return ("file", session_id, stat.st_size, stat.st_mtime_ns, len(model.doc), revision)
+    return ("memory", session_id, len(model.doc), model.doc.xref_length(), revision)
 
 
 def blank_metadata_dict(doc: fitz.Document) -> dict[str, str]:
@@ -485,7 +523,7 @@ def build_pdf_audit_report(model: PDFModel, doc: fitz.Document | None = None) ->
     if source_path is not None:
         total_bytes = source_path.stat().st_size
     else:
-        total_bytes = len(_document_bytes(model, target_doc))
+        total_bytes = len(_isolated_plain_bytes(model, target_doc))
     image_xrefs: set[int] = set()
     font_xrefs: set[int] = set()
     content_xrefs: set[int] = set()
@@ -567,10 +605,11 @@ def apply_optimize_options(
 
     if options.content_cleanup and execution_profile.run_content_cleanup:
         for page_index in range(len(working_doc)):
-            try:
-                working_doc[page_index].clean_contents()
-            except Exception as exc:
-                logger.warning("clean_contents 失敗（頁面 %s）: %s", page_index + 1, model._safe_exc_message(exc))
+            with without_layer(working_doc, working_doc.page_xref(page_index)):  # it would melt the OCR layer in (A4)
+                try:
+                    working_doc[page_index].clean_contents()
+                except Exception as exc:
+                    logger.warning("clean_contents 失敗（頁面 %s）: %s", page_index + 1, model._safe_exc_message(exc))
 
     if options.remove_metadata:
         with exact_set_key(working_doc):
@@ -717,6 +756,8 @@ def rewrite_images_from_source_in_parallel(
     settings = model._image_rewrite_settings(options)
     tasks = [(int(xref), float(usage["max_dpi"]), settings) for xref, usage in image_usage.items()]
     try:
+        from concurrent.futures import ProcessPoolExecutor
+
         with ProcessPoolExecutor(
             max_workers=worker_count,
             initializer=_init_image_rewrite_worker,
@@ -757,6 +798,8 @@ def rewrite_extracted_images_in_parallel(
         for xref, page_index, max_dpi, image_bytes in extracted_images
     ]
     try:
+        from concurrent.futures import ProcessPoolExecutor
+
         with ProcessPoolExecutor(max_workers=worker_count) as executor:
             for xref, page_index, rewritten, error in executor.map(_rewrite_extracted_image_task, tasks):
                 if error:
@@ -819,7 +862,7 @@ def requires_post_save_packaging(options: PdfOptimizeOptions) -> bool:
 
 def fast_save_kwargs(options: PdfOptimizeOptions) -> dict[str, int]:
     return {
-        "garbage": 1 if int(options.garbage_level) > 0 else 0,
+        "garbage": clamp_garbage_level(options.garbage_level),
         "clean": 0,
         "deflate": int(bool(options.deflate_streams or options.deflate_images or options.deflate_fonts)),
         "deflate_images": 0,
@@ -832,26 +875,35 @@ def fast_save_kwargs(options: PdfOptimizeOptions) -> dict[str, int]:
 
 def postprocess_optimized_pdf_with_pikepdf(
     model: PDFModel,
-    source_path: Path,
+    source_path: Path | io.BytesIO,
     options: PdfOptimizeOptions,
 ) -> None:
     pikepdf = _pikepdf()
     if pikepdf is None:
         raise PdfOptimizeError("目前環境缺少 pikepdf，無法套用 linearize / object streams。")
+    save_kwargs = {
+        "compress_streams": bool(options.deflate_streams or options.deflate_images or options.deflate_fonts),
+        "object_stream_mode": (
+            pikepdf.ObjectStreamMode.generate
+            if options.use_object_streams
+            else pikepdf.ObjectStreamMode.preserve
+        ),
+        "linearize": bool(options.linearize),
+        "recompress_flate": False,
+    }
+    if isinstance(source_path, io.BytesIO):
+        # F8: a decrypted intermediate is repacked in memory -- no ``.packed`` sibling.
+        repacked = io.BytesIO()
+        with pikepdf.open(io.BytesIO(source_path.getvalue())) as pdf:
+            pdf.save(repacked, **save_kwargs)
+        source_path.seek(0)
+        source_path.truncate()
+        source_path.write(repacked.getvalue())
+        return
     repacked_path = staging_sibling(source_path, "packed")
     try:
         with pikepdf.open(str(source_path)) as pdf:
-            pdf.save(
-                str(repacked_path),
-                compress_streams=bool(options.deflate_streams or options.deflate_images or options.deflate_fonts),
-                object_stream_mode=(
-                    pikepdf.ObjectStreamMode.generate
-                    if options.use_object_streams
-                    else pikepdf.ObjectStreamMode.preserve
-                ),
-                linearize=bool(options.linearize),
-                recompress_flate=False,
-            )
+            pdf.save(str(repacked_path), **save_kwargs)
         replace_file(repacked_path, source_path)
     finally:
         if repacked_path.exists():
@@ -861,10 +913,15 @@ def postprocess_optimized_pdf_with_pikepdf(
                 pass
 
 
+def _save_target(temp_save: Path | io.BytesIO) -> str | io.BytesIO:
+    """``Document.save``'s target: a staging path as ``str``, the in-memory sink as is (F8)."""
+    return temp_save if isinstance(temp_save, io.BytesIO) else str(temp_save)
+
+
 def save_optimized_working_doc(
     model: PDFModel,
     working_doc: fitz.Document,
-    temp_save: Path,
+    temp_save: Path | io.BytesIO,
     options: PdfOptimizeOptions,
 ) -> None:
     if model._requires_post_save_packaging(options) and _pikepdf() is None:
@@ -872,7 +929,7 @@ def save_optimized_working_doc(
             "目前環境缺少 pikepdf，無法套用 linearize 後處理。"
             "請執行 pip install pikepdf 後重試，或取消勾選「最佳化快速網頁檢視」。"
         )
-    working_doc.save(str(temp_save), **model._fast_save_kwargs(options))
+    working_doc.save(_save_target(temp_save), **model._fast_save_kwargs(options))
     if model._requires_post_save_packaging(options):
         model._postprocess_optimized_pdf_with_pikepdf(temp_save, options)
 
@@ -880,15 +937,50 @@ def save_optimized_working_doc(
 def _encryption_method_for(encryption_meta: str) -> int:
     """Map a PyMuPDF ``metadata['encryption']`` string to a save-time method const.
 
-    Defaults to AES-256 for unrecognised strings — re-encrypting never *weakens* the
-    protection below the strongest standard, so an unknown method falls back up, not down.
+    AES-128 and AES-256 sources keep their method. Everything else gets AES-256: an RC4
+    source (RC4-40, a 40-bit key brute-forceable whatever the password; RC4-128, a broken
+    cipher) and an unrecognised string alike, so the copy is never written with RC4 and
+    re-encrypting never *weakens* the protection — an unknown method falls back up.
     """
     enc = (encryption_meta or "").upper()
     if "AES" in enc:
         return fitz.PDF_ENCRYPT_AES_128 if "128" in enc else fitz.PDF_ENCRYPT_AES_256
-    if "RC4" in enc or " V1" in enc or " V2" in enc or "40-BIT" in enc:
-        return fitz.PDF_ENCRYPT_RC4_40 if "40" in enc else fitz.PDF_ENCRYPT_RC4_128
     return fitz.PDF_ENCRYPT_AES_256
+
+
+# ISO 32000-1 Table 22: (governing bit, extended bit) pairs a revision-2 handler implies.
+_R2_IMPLIED_PERMISSIONS = (
+    (int(fitz.PDF_PERM_PRINT), int(fitz.PDF_PERM_PRINT_HQ)),  # bit 12 <- bit 3
+    (int(fitz.PDF_PERM_COPY), int(fitz.PDF_PERM_ACCESSIBILITY)),  # bit 10 <- bit 5
+    (int(fitz.PDF_PERM_MODIFY), int(fitz.PDF_PERM_ASSEMBLE)),  # bit 11 <- bit 4
+    (int(fitz.PDF_PERM_ANNOTATE), int(fitz.PDF_PERM_FORM)),  # bit 9 <- bit 6
+)
+
+
+def _permissions_for_reencryption(permissions: int, encryption_meta: str) -> int:
+    """Return the /P mask under which the AES copy grants exactly the source's effective
+    permissions.
+
+    ISO 32000-1 Table 22: a revision-2 handler (RC4-40) ignores /P bits 9-12 -- form fill,
+    accessibility extraction, assembly and high-quality print are implied by bits 6, 5, 4
+    and 3. The copy of an RC4 source is AES-256 (revision 6), which obeys bits 9-12, so for
+    a revision-2 source each extended bit is set or cleared to match its governing bit. A
+    raw bit set here is a grant the source already made, not a widening. Revision 3+ masks
+    mean the same under revision 6 and are returned unchanged, as is a mask whose source
+    revision cannot be read from the ``R<n>`` token of ``encryption_meta`` (MuPDF formats
+    it as e.g. ``"Standard V1 R2 40-bit RC4"``).
+    """
+    revisions = [
+        tok[1:]
+        for tok in (encryption_meta or "").split()
+        if tok[:1] == "R" and tok[1:].isdecimal()
+    ]
+    if not revisions or int(revisions[0]) >= 3:
+        return permissions
+    p = int(permissions)
+    for governing, extended in _R2_IMPLIED_PERMISSIONS:
+        p = (p | extended) if p & governing else (p & ~extended)
+    return p
 
 
 @dataclass(frozen=True)
@@ -938,7 +1030,7 @@ def _capture_encryption_descriptor(
     password = session.password if session is not None else model.password
     auth_level = session.auth_level if session is not None else None
     method = _encryption_method_for(enc_meta)
-    permissions = int(getattr(doc, "permissions", -1))
+    permissions = _permissions_for_reencryption(int(getattr(doc, "permissions", -1)), enc_meta)
     return EncryptionDescriptor(session_id, password, method, permissions, auth_level, True)
 
 
@@ -965,6 +1057,7 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
         raise PdfOptimizeError(f"optimize source session is closed or missing: {resolved_sid}")
 
     doc = session.doc
+    refuse_lossy_rewrite(doc)
     encryption = _capture_encryption_descriptor(model, resolved_sid)
     secure_required = bool(getattr(session, "secure_save_required", False))
     protected = model.damaged_protected_paths(resolved_sid)
@@ -993,12 +1086,12 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
         )
 
     # Clone first: save preparation may embed overlays and must never touch the live doc.
-    cloned = fitz.open("pdf", _document_bytes(model, doc, no_new_id=1))
+    cloned = fitz.open("pdf", _isolated_plain_bytes(model, doc))
     prepared: fitz.Document | None = None
     try:
         prepared = model.tools.prepare_doc_for_save(resolved_sid, cloned)
         captured_doc = prepared if prepared is not None else cloned
-        payload = _document_bytes(model, captured_doc, no_new_id=1)
+        payload = _document_bytes(model, captured_doc)
     finally:
         if prepared is not None and prepared is not cloned:
             prepared.close()
@@ -1068,11 +1161,14 @@ def _open_optimize_snapshot(snapshot: OptimizeSourceSnapshot) -> fitz.Document:
 
 def reapply_source_encryption(
     enc: EncryptionDescriptor,
-    source_path: str | Path,
+    source_path: str | Path | io.BytesIO,
     dest_path: str | Path,
     credentials: OptimizeOutputCredentials | None = None,
 ) -> None:
-    """Encrypt the (plaintext) optimized file at ``source_path`` into ``dest_path``.
+    """Encrypt the (plaintext) optimized document at ``source_path`` into ``dest_path``.
+
+    ``source_path`` is the in-memory sink the pipeline keeps that plaintext in (F8: it
+    never touches disk), or a file.
 
     The optimize pipeline rebuilds the working doc from *decrypted* bytes, so without this
     the optimized copy of a password-protected PDF would be unprotected (R5.5). We re-apply
@@ -1097,7 +1193,11 @@ def reapply_source_encryption(
         raise PdfOptimizeError("encrypted output credentials are missing")
     owner_pw = selected.owner_password
     user_pw = selected.user_password
-    reopened = fitz.open(str(source_path))
+    reopened = (
+        fitz.open("pdf", source_path.getvalue())
+        if isinstance(source_path, io.BytesIO)
+        else fitz.open(str(source_path))
+    )
     try:
         reopened.save(
             str(dest_path),
@@ -1135,7 +1235,12 @@ def save_optimized_copy_from_snapshot(
     )
     working_doc = _open_optimize_snapshot(snapshot)
     image_usage = collect_image_usage(working_doc) if resolved_options.optimize_images else {}
-    temp_plain = model.private_temp_file("optimized")
+    # F8: an encrypted source's working doc is decrypted, so its optimized intermediate
+    # stays in memory and only the re-encrypted copy is ever written; a plaintext
+    # source keeps staging it in the model's private temp dir.
+    temp_plain: Path | io.BytesIO = (
+        io.BytesIO() if enc.should_encrypt else model.private_temp_file("optimized")
+    )
     staged_out: Path | None = None
     try:
         model._apply_optimize_options(
@@ -1146,9 +1251,15 @@ def save_optimized_copy_from_snapshot(
             image_usage=image_usage,
         )
         if snapshot.secure_save_required:
+            # Local import: ``model.pdf_model`` imports this module at load time.
+            from model.pdf_model import SECURE_SAVE_GARBAGE_LEVEL
+
             save_kwargs = model._fast_save_kwargs(resolved_options)
-            save_kwargs["garbage"] = 4
-            working_doc.save(str(temp_plain), **save_kwargs)
+            # A latched snapshot honours the chosen level but never drops below
+            # the secure-save floor.  F8: an encrypted source's intermediate stays
+            # in memory (_save_target), never on disk.
+            save_kwargs["garbage"] = max(int(save_kwargs["garbage"]), SECURE_SAVE_GARBAGE_LEVEL)
+            working_doc.save(_save_target(temp_plain), **save_kwargs)
             if model._requires_post_save_packaging(resolved_options):
                 model._postprocess_optimized_pdf_with_pikepdf(temp_plain, resolved_options)
         else:
@@ -1196,8 +1307,11 @@ def save_optimized_copy_from_snapshot(
     finally:
         # R5-04: always clean every staging path — the plaintext intermediate and, on a
         # failed/partial encrypt, the staged sibling. (staged_out is None once consumed.)
+        # An in-memory intermediate (F8) is released instead.
         for staging in (temp_plain, staged_out):
-            if staging is not None and staging.exists():
+            if isinstance(staging, io.BytesIO):
+                staging.close()
+            elif staging is not None and staging.exists():
                 try:
                     staging.unlink()
                 except OSError:

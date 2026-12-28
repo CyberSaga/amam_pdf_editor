@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from view.message_boxes import plain_text
+
 from .base_driver import PrinterDevice, PrintJobOptions
 from .dispatcher import PrintDispatcher
 from .errors import PrintingError
@@ -37,6 +39,7 @@ from .layout import (
     resolve_paper_size_points,
 )
 from .pdf_renderer import PDFRenderer
+from .print_diagnostics import options_summary, record_print_diagnostics
 
 
 @dataclass
@@ -96,7 +99,7 @@ class UnifiedPrintDialog(QDialog):
     def result_data(self) -> UnifiedPrintDialogResult | None:
         return self._result
 
-    def eventFilter(self, watched, event):
+    def eventFilter(self, watched, event):  # noqa: N802 - QObject virtual override
         if watched is self.preview_label:
             if event.type() == QEvent.Resize:
                 self._safe_render_preview()
@@ -403,7 +406,7 @@ class UnifiedPrintDialog(QDialog):
             # values; reloading defaults here would revert the user's choices (#7).
             self._schedule_preview_refresh()
         except PrintingError as exc:
-            QMessageBox.warning(self, "Printer", str(exc))
+            QMessageBox.warning(self, "Printer", plain_text(str(exc)))
         finally:
             self._syncing_printer_preferences = False
 
@@ -603,6 +606,19 @@ class UnifiedPrintDialog(QDialog):
         if self._pending_devmode_buffer:
             options.extra_options["devmode_buffer"] = self._pending_devmode_buffer
             self._pending_devmode_buffer = None
+        record_print_diagnostics(
+            "dialog",
+            {
+                "options": options_summary(options),
+                "touched_fields": sorted(self._touched_hardware_fields),
+                "driver_preferences": {
+                    key: self._printer_preferences.get(key)
+                    for key in ("duplex", "color_mode", "dpi", "copies", "opaque_fields")
+                    if key in self._printer_preferences
+                },
+                "combo_values": self._current_hardware_values(),
+            },
+        )
         return options
 
     def _sync_printer_capabilities(self, printer_name: str) -> None:
@@ -726,7 +742,7 @@ class UnifiedPrintDialog(QDialog):
         self.page_list.blockSignals(False)
         self.page_info_label.setText("預覽不可用")
         self.preview_label.setPixmap(QPixmap())
-        self.preview_message_label.setText(message)
+        self.preview_message_label.setText(plain_text(message))
 
     def _safe_render_preview(self) -> None:
         try:
@@ -843,7 +859,7 @@ class UnifiedPrintDialog(QDialog):
                 self.total_pages, effective
             )
         except (ValueError, PrintingError) as exc:
-            QMessageBox.warning(self, "列印設定錯誤", str(exc))
+            QMessageBox.warning(self, "列印設定錯誤", plain_text(str(exc)))
             return
 
         # The job is valid: now consume the pending DEVMODE exactly once.

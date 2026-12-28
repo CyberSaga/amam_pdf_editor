@@ -68,6 +68,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import test_text_commit_real_corpus_acceptance as acc  # noqa: E402
+from qt_teardown import destroy_closed_view  # noqa: E402
 
 from model.edit_commands import EditTextResult  # noqa: E402
 from model.text_commit.dto import (  # noqa: E402
@@ -77,6 +78,7 @@ from model.text_commit.dto import (  # noqa: E402
     TextCommitSettings,
 )
 from model.text_commit.engine import TieredCommitEngine  # noqa: E402
+from test_scripts.form_oracles import pdftoppm as _pdftoppm  # noqa: E402
 
 pytestmark = pytest.mark.needs_fixtures
 
@@ -178,13 +180,6 @@ def _code_revision() -> dict:
         "dirty": bool(status.strip()) if status is not None else None,
         "dirty_diff_id": hasher.hexdigest() if diff is not None else "unknown",
     }
-
-
-def _pdftoppm() -> str | None:
-    configured = os.environ.get("PDF_EDITOR_PDFTOPPM")
-    if configured:
-        return configured if Path(configured).is_file() else None
-    return shutil.which("pdftoppm")
 
 
 def _tool_versions(pdftoppm: str | None) -> dict:
@@ -330,6 +325,7 @@ class _App:
         self.model = None
         monkeypatch.setattr(TieredCommitEngine, "commit", _commit_spy)
 
+        self._closed = False
         startup = main.run(argv=[str(pdf_path)], start_event_loop=False)
         self.app = startup["app"]
         self.view = view = startup["view"]
@@ -523,6 +519,9 @@ class _App:
 
     def close(self) -> None:
         """End preview work BEFORE destroying widgets (a running QThread aborts)."""
+        if self._closed:  # a test may close early; the fixture's teardown closes again (the view is gone)
+            return
+        self._closed = True
         try:
             try:
                 # Kept editor first (its armed debounce would restart a session).
@@ -532,13 +531,35 @@ class _App:
                 if coordinator is not None:
                     coordinator.wait_for_done(int(PREVIEW_TIMEOUT_S * 1000))
             finally:
+                # handle_app_close is bypassed below, so do its render teardown here:
+                # release the render owner (as _accept_app_close does), drop pending
+                # thumbnail resumes so a late visible-render completion cannot start a
+                # thumbnail worker, and join the page and thumbnail workers.
+                wait_ms = int(PREVIEW_TIMEOUT_S * 1000)
+                self.controller.release_render_owner()
+                self.controller._thumbnail_resume_pending_by_session.clear()
+                pages = getattr(self.controller, "_page_render_coordinator", None)
+                if pages is not None:
+                    pages.cancel()
+                    pages.wait_for_done(wait_ms)
+                thumbs = self.controller._thumbnail_coordinator
+                thumbs.cancel()
+                thumbs.wait_for_done(wait_ms)
                 self.controller.handle_app_close = lambda event: event.accept()
                 self.view.close()
                 self.pump(100)
+                # A request queued before the close can still start a worker while the
+                # close events drain: join again with no pump after it.
+                self.controller._thumbnail_resume_pending_by_session.clear()
+                thumbs.cancel()
+                thumbs.wait_for_done(wait_ms)
         finally:
             self.model.close()
             self.app.setStyleSheet("")
             self.pump(50)
+            # close() only hid the window: destroy it, or it (timers, children) stays alive and every
+            # later test of this process services it (12-09 suite audit: per-test time grew along the file).
+            destroy_closed_view(self.view)
 
 
 # ------------------------------------------------------------------ phase matrix
@@ -890,8 +911,19 @@ def _check_saved_file(
         for case in cases:
             matrix.block_rest(_case_id(spec, case), "redo", "no committed case to save")
         return extra
-    source_objects = acc._object_snapshot(source)
+    from test_scripts.true_text_acceptance_helpers import _assert_saved_state_preserved
+
+    changed_streams = {states[case].prepared.stream_xref for case in committed}
+    global_errors: list[str] = []
     with app.snapshot() as final_live:
+        # First prove the edit contract, before allowing storage-only rewrite changes.
+        try:
+            _assert_saved_state_preserved(
+                source, final_live, changed_streams=frozenset(changed_streams)
+            )
+        except AssertionError as exc:
+            global_errors.append(f"live edit contract: {exc}")
+        saved_baseline = final_live.tobytes(encryption=fitz.PDF_ENCRYPT_KEEP)
         live_pixels = {
             page: acc._pixmap_array(final_live[page])
             for page in {case.page_index for case in committed}
@@ -901,8 +933,6 @@ def _check_saved_file(
     app.trigger("_action_save")
     save_modals = app.rec.modals[modals_before:]
     extra["save"] = {"paths": app.rec.saves[saves_before:], "modals": save_modals}
-    changed_streams = {states[case].prepared.stream_xref for case in committed}
-    global_errors: list[str] = []
     page_errors: dict[int, list[str]] = {}
     case_errors: dict[acc.CorpusCase, list[str]] = {}
 
@@ -914,22 +944,10 @@ def _check_saved_file(
         global_errors.append(f"save modals {save_modals}")
     with fitz.open(str(work_path)) as reopened:
         try:
-            acc._assert_only_target_streams_changed(
-                source_objects, reopened, changed_streams, semantic=True
-            )
-        except Exception as exc:  # noqa: BLE001 - each check group is its own cell input
+            with fitz.open("pdf", saved_baseline) as baseline:
+                _assert_saved_state_preserved(baseline, reopened)
+        except Exception as exc:  # noqa: BLE001
             _record(global_errors, exc)
-            global_errors.append(
-                "all non-target mismatches: "
-                f"{_non_target_mismatches(source_objects, reopened, changed_streams)}"
-            )
-        appended = [
-            xref
-            for xref in range(len(source_objects) + 1, reopened.xref_length())
-            if reopened.xref_get_key(xref, "Type") != ("name", "/XRef")
-        ]
-        if appended:
-            global_errors.append(f"save appended non-XRef objects {appended}")
         masks: dict[int, list[fitz.Rect]] = {}
         for case in committed:
             errors = case_errors.setdefault(case, [])
@@ -1440,8 +1458,14 @@ def test_ui_twin_buffer_tank_shows_are_targeted_separately(tmp_path: Path, monke
         app.close()
 
 
-def _wheel_until_page(app: _App, target_page: int, direction: int, max_notches: int = 400) -> int:
+def _wheel_until_page(
+    app: _App, target_page: int, direction: int, max_notches: int = 400, settle_ms: int = 1500
+) -> float:
     """Real wheel events over the viewport until ``current_page`` is ``target_page``.
+
+    Returns the time of the page flip (before the ``settle_ms`` pump): the
+    post-flip generation and its preview request exist from that moment, so a
+    delivery during the settle is a legitimate delivery for the new page.
 
     The wheel is the only page switch in continuous mode that keeps focus on
     the canvas, so the inline editor stays open (the page box and the
@@ -1469,8 +1493,9 @@ def _wheel_until_page(app: _App, target_page: int, direction: int, max_notches: 
         QApplication.sendEvent(viewport, event)
         app.pump(15)
         notches += 1
-    app.pump(1500)
-    return notches
+    flipped_at = time.monotonic()
+    app.pump(settle_ms)
+    return flipped_at
 
 
 def test_ui_stale_token_after_a_page_switch_is_never_committed(tmp_path: Path, monkeypatch) -> None:
@@ -1478,9 +1503,18 @@ def test_ui_stale_token_after_a_page_switch_is_never_committed(tmp_path: Path, m
 
     Plan section 3: a page switch invalidates the token.  A live commit is
     stale unless it carries a token delivered for the current generation AFTER
-    the return.  Apply is pressed at once, with no fresh preview, so any commit
-    during the switch or on that Apply fails.  Tokens are content-derived, so
-    the check uses delivery order, not token strings.
+    the return.  Tokens are content-derived (the same string before, during
+    and after the switch), so the check uses the delivery's generation and
+    time, never the token string.  "After the return" starts at the page flip
+    itself: the post-return generation and its preview request exist from
+    that moment, so a delivery during the settle pump is legitimate (an
+    earlier version stamped the return after a 1.5 s settle and was green
+    only while thumbnail load kept the preview slower than that, probed
+    2026-11-04).
+
+    Two Applies: one right at the flip (before any post-return preview can
+    land: must refuse and keep the editor), one after the preview settles
+    (must commit a token delivered for the post-return generation).
 
     The switch is a real wheel scroll, which keeps the editor open.  Switching
     through the page box does not reach this case: a user's click on the box
@@ -1498,6 +1532,7 @@ def test_ui_stale_token_after_a_page_switch_is_never_committed(tmp_path: Path, m
         app.type_replacing_all(editor, case.replacement)
         token, reason = app.wait_preview(editor)
         assert token is not None, f"precondition: no preview token ({reason})"
+        gen_before = editor._plan_generation
         switched_at = time.monotonic()
         away = case.page_index - 1
         _wheel_until_page(app, away, direction=1)
@@ -1505,42 +1540,78 @@ def test_ui_stale_token_after_a_page_switch_is_never_committed(tmp_path: Path, m
             f"precondition: the wheel did not reach page {away} (at {app.view.current_page})"
         )
         away_editor = app.editor() is not None
+        gen_away = editor._plan_generation if away_editor else None
         finalize = getattr(app.view, "_last_text_edit_finalize_result", None)
-        _wheel_until_page(app, case.page_index, direction=-1)
+        # No settle: Apply must land before any post-return preview.
+        returned_at = _wheel_until_page(app, case.page_index, direction=-1, settle_ms=0)
         assert app.view.current_page == case.page_index, (
             f"precondition: the wheel did not return to page {case.page_index}"
         )
-        returned_at = time.monotonic()
         current = app.editor()
         if current is None and not app.live_commits():
             problems.append(
                 "the page switch discarded the editor and the typed input "
                 f"(finalize {getattr(finalize, 'reason', None)} -> {getattr(finalize, 'outcome', None)})"
             )
+        finalize_text = f"{getattr(finalize, 'reason', None)} -> {getattr(finalize, 'outcome', None)}"
         if current is not None:
-            app.click_apply()
-        fresh = [
-            d
-            for d in app.rec.deliveries
-            if d["t"] >= returned_at and d["plan_token"] is not None
-        ]
-        for _, prepared, outcome, t in app.live_commits():
-            if t < switched_at:
-                continue
-            if not any(d["t"] <= t and d["plan_token"] == prepared.token for d in fresh):
-                when = "during the page switch" if t < returned_at else "on Apply after returning"
+            gen_return = current._plan_generation
+            if gen_away is not None and not gen_before < gen_away < gen_return:
                 problems.append(
-                    f"stale token committed {when} (status={outcome.status.value}, "
-                    f"editor open while away={away_editor}, finalize="
-                    f"{getattr(finalize, 'reason', None)} -> {getattr(finalize, 'outcome', None)})"
+                    "a page switch did not invalidate the token "
+                    f"(generation before={gen_before}, away={gen_away}, returned={gen_return})"
                 )
+            if current.current_plan_token() is not None:
+                problems.append("a token survived the return flip (no invalidation on the way back)")
+            # Apply 1: at the flip, before any post-return preview.
+            app.click_apply()
+            early_commits = [c for c in app.live_commits() if c[3] >= switched_at]
+            if early_commits:
+                problems.append(
+                    f"Apply right after the return committed without a fresh preview "
+                    f"(status={early_commits[0][2].status.value}, finalize={finalize_text})"
+                )
+            kept = app.editor()
+            if kept is None or kept.toPlainText() != case.replacement:
+                problems.append("a refused Apply did not keep the editor and the typed text")
+            else:
+                # Apply 2: once the post-return preview has settled.
+                token, reason = app.wait_preview(kept)
+                assert token is not None, f"precondition: no post-return preview token ({reason})"
+                app.click_apply()
         if not app.live_commits():
             with app.snapshot() as live:
                 if _page_streams(live, case.page_index) != source_streams:
                     problems.append("the page changed without an engine commit (legacy path?)")
-            kept = app.editor()
-            if kept is None or kept.toPlainText() != case.replacement:
-                problems.append("a refused Apply did not keep the editor and the typed text")
+            if current is not None:
+                problems.append("Apply after the post-return preview did not commit")
+        for _, prepared, outcome, t in app.live_commits():
+            if t < switched_at:
+                continue
+            legitimate = [
+                d
+                for d in app.rec.deliveries
+                if d["image"]
+                and d["plan_token"] == prepared.token
+                and d["t"] >= returned_at
+                and d["t"] <= t
+                and (gen_away is None or d["generation"] > gen_away)
+                and current is not None
+                and d["generation"] == current._plan_generation
+            ]
+            if not legitimate:
+                when = "during the page switch" if t < returned_at else "on Apply after returning"
+                nearby = [
+                    (d["generation"], round(d["t"] - returned_at, 3))
+                    for d in app.rec.deliveries
+                    if d["plan_token"] == prepared.token
+                ]
+                problems.append(
+                    f"stale token committed {when} (status={outcome.status.value}, "
+                    f"editor open while away={away_editor}, generation before/away/at commit="
+                    f"{gen_before}/{gen_away}/{getattr(current, '_plan_generation', None)}, deliveries of this token "
+                    f"(generation, t-returned)={nearby}, finalize={finalize_text})"
+                )
         assert app.rec.modals == [], app.rec.modals
     finally:
         app.close()

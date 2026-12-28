@@ -112,20 +112,14 @@ def _tj_array_stream(target: str) -> bytes:
     """Array-``TJ`` page: structurally ineligible for Tier 0, so a non-strict
     tiered edit falls back to the legacy engine (degraded commit).
 
-    The ineligible shape is a MULTI-item array (T16-4X S1 admitted the
-    single-item one, which this helper used to emit -- every test here then
-    committed at Tier 0 and never reached the degrade path it exists to
-    test). The target's bytes, the page and the geometry are unchanged: the
-    items concatenate to exactly ``target``.
+    The ineligible shape is a kern BEFORE the text
+    (``tj_leading_kern_unproven``).  T16-4X S1 admitted the single-item array
+    and S4 the multi-item one, which this helper used to emit in turn -- every
+    test here then committed at Tier 0 and never reached the degrade path it
+    exists to test.  The kern is ``0``: the glyphs, the page and the geometry
+    are unchanged.
     """
-    head, tail = target[: len(target) // 2], target[len(target) // 2 :]
-    return (
-        b"BT /F1 12 Tf 72 700 Td [("
-        + head.encode()
-        + b") ("
-        + tail.encode()
-        + b")] TJ ET"
-    )
+    return b"BT /F1 12 Tf 72 700 Td [0 (" + target.encode() + b")] TJ ET"
 
 
 def _oversized_stream() -> bytes:

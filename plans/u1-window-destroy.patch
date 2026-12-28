@@ -1,0 +1,156 @@
+diff --git a/main.py b/main.py
+--- a/main.py
++++ b/main.py
+@@ -117,6 +117,8 @@
+ _REJECTED_CLI_FILES_SHOWN = 10
+ #: Retry interval of the one window-registry drain while a draft defers a transition (D30).
+ REGISTRY_RETRY_MS = 100
++# How long a closed secondary window stays before it is destroyed: queued callbacks bound to it run first.
++VIEW_DESTROY_DELAY_MS = 1000
+ #: Consecutive RAISED drain attempts before the drain stops re-arming and logs an error (a draft that
+ #: merely defers a transition is not a failure and is retried for as long as it lasts).
+ REGISTRY_MAX_FAILURES = 50
+@@ -403,7 +405,31 @@
+         _release_window(controller, model)
+         if kind == "secondary":
+             _remove_secondary(payload)  # membership leaves with the release, exactly once
++            _destroy_released_view(payload["view"])
+         return True
++
++    def _destroy_released_view(released: Any) -> None:
++        """Destroy the closed window of a released secondary context.
++
++        ``close()`` only hides a ``PDFView``; its signal connections then keep the view, its controller and its model
++        alive until the application quits (measured: about 200 Qt objects per closed window, U1).  Not at once: a
++        zero-delay callback bound to the view, and a thread that is a child of it, may still run
++        (``~QThread`` on a running thread aborts the process), so it is looked at again until neither can be."""
++        from PySide6.QtCore import QThread, QTimer
++
++        def destroy() -> None:
++            import shiboken6
++
++            if _registry_closing() or not shiboken6.isValid(released):
++                return  # the quit takes every window down; or it is gone already
++            if released is startup_ctx["view"] or released.isVisible():
++                return  # in use again
++            if any(shiboken6.isValid(child) and child.isRunning() for child in released.findChildren(QThread)):
++                QTimer.singleShot(VIEW_DESTROY_DELAY_MS, destroy)
++                return
++            released.deleteLater()
++
++        QTimer.singleShot(VIEW_DESTROY_DELAY_MS, destroy)
+ 
+     def _request_release(entry: tuple[str, Any]) -> None:
+         """A close/destroyed arrived for one window: release now when nothing holds it, else queue
+diff --git a/test_scripts/test_window_registry_drafts.py b/test_scripts/test_window_registry_drafts.py
+--- a/test_scripts/test_window_registry_drafts.py
++++ b/test_scripts/test_window_registry_drafts.py
+@@ -14,6 +14,7 @@
+ 
+ import fitz
+ import pytest
++import shiboken6
+ from PySide6.QtCore import QPoint
+ from PySide6.QtGui import QCloseEvent
+ from PySide6.QtWidgets import QApplication
+@@ -113,8 +114,9 @@
+             startup["view"].close()
+             _pump(200)
+         for view in state.get("views", ()):
+-            view.close()  # a window a test left outside the registry (or a no-op retry kept open)
+-            view.hide()
++            if shiboken6.isValid(view):  # a released secondary window is destroyed, not only hidden
++                view.close()  # a window a test left outside the registry (or a no-op retry kept open)
++                view.hide()
+         _pump(100)
+         qapp.setStyleSheet("")
+         _reopen_admission()
+diff --git a/test_scripts/test_closed_window_is_destroyed.py b/test_scripts/test_closed_window_is_destroyed.py
+new file mode 100644
+--- /dev/null
++++ b/test_scripts/test_closed_window_is_destroyed.py
+@@ -0,0 +1,84 @@
++"""A detached window the user closes leaves nothing behind: view, controller and model go (U1, M3).
++
++``close()`` only hides a ``PDFView``.  The session was released before this change; the window was not.
++"""
++from __future__ import annotations
++
++import gc
++import time
++import weakref
++from pathlib import Path
++
++import shiboken6
++from PySide6.QtCore import QObject, QPoint, QThread
++
++import main as main_module
++from test_scripts.qt_teardown import flush_deferred_deletes
++from test_scripts.test_tab_drag_back import _close_startup, _make_pdf, _pump
++
++
++def _qobjects() -> int:
++    gc.collect()
++    return sum(isinstance(item, QObject) for item in gc.get_objects())
++
++
++def _detach_and_close(startup: dict, path: Path, *, busy: bool = False) -> tuple[dict[str, weakref.ref], QThread | None]:
++    startup["controller"].open_pdf(str(path))
++    _pump(200)
++    startup["controller"].detach_document_session(startup["model"].get_active_session_id(), QPoint(1500, 60))
++    _pump(300)
++    context = startup["secondary_windows"][0]
++    refs = {name: weakref.ref(context[name]) for name in ("view", "controller", "model")}
++    thread = None
++    if busy:
++        thread = QThread(context["view"])
++        thread.start()  # an event loop of its own: runs until quit()
++    context["view"].close()
++    return refs, thread
++
++
++def _alive(refs: dict[str, weakref.ref]) -> list[str]:
++    flush_deferred_deletes()
++    return [name for name, ref in refs.items() if ref() is not None]
++
++
++def _wait_until_gone(refs: dict[str, weakref.ref], seconds: float = 6.0) -> list[str]:
++    deadline = time.monotonic() + seconds
++    while _alive(refs) and time.monotonic() < deadline:
++        _pump(100)
++    return _alive(refs)
++
++
++def test_closing_detached_windows_releases_them(qapp, tmp_path, monkeypatch) -> None:
++    monkeypatch.setattr("controller.pdf_controller.show_error", lambda *a, **k: None)
++    startup = main_module.run(argv=[str(_make_pdf(tmp_path / "a.pdf", "A"))], start_event_loop=False)
++    try:
++        _pump(300)
++        counts = []
++        for number in range(3):
++            refs, _thread = _detach_and_close(startup, _make_pdf(tmp_path / f"b{number}.pdf", "B"))
++            assert startup["secondary_windows"] == []
++            assert _wait_until_gone(refs) == []
++            counts.append(_qobjects())
++        assert counts[2] <= counts[0] + 5, counts  # 200 more per window before
++        assert startup["view"].isVisible() and startup["model"].session_ids
++    finally:
++        _close_startup(startup)
++
++
++def test_a_window_with_a_running_thread_waits_for_it(qapp, tmp_path, monkeypatch) -> None:
++    monkeypatch.setattr("controller.pdf_controller.show_error", lambda *a, **k: None)
++    monkeypatch.setattr(main_module, "VIEW_DESTROY_DELAY_MS", 50)
++    startup = main_module.run(argv=[str(_make_pdf(tmp_path / "a.pdf", "A"))], start_event_loop=False)
++    try:
++        _pump(300)
++        refs, thread = _detach_and_close(startup, _make_pdf(tmp_path / "b.pdf", "B"), busy=True)
++        _pump(500)
++        flush_deferred_deletes()
++        assert shiboken6.isValid(refs["view"]()), "destroyed under a running thread"
++        thread.quit()
++        assert thread.wait(3000)
++        del thread
++        assert _wait_until_gone(refs) == []
++    finally:
++        _close_startup(startup)

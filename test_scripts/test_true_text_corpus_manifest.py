@@ -31,7 +31,6 @@ from test_scripts import true_text_corpus as ttc  # noqa: E402
 
 MANIFEST = ROOT / "test_scripts" / "fixtures" / "true_text_corpus" / "manifest.json"
 PUBLIC_LIST = ROOT / "test_scripts" / "fixtures" / "public_corpus_sha256.json"
-BRIEF_V5 = ROOT / "plans" / "grok-briefs" / "brief-v5.md"
 
 NON_PUBLIC = ("local_unrecorded", "proprietary")
 ADMITTED = NON_PUBLIC + ("public",)  # I1 stage C: a "public" corpora entry references a public-list row
@@ -59,8 +58,8 @@ def _data() -> dict:
 
 
 def _brief_revision() -> int:
-    numbers = [int(m.group(1)) for p in (ROOT / "plans" / "grok-briefs").glob("brief-v*.md") if (m := re.fullmatch(r"brief-v(\d+)\.md", p.name))]
-    return max(numbers)
+    # Final archived Grok brief revision (plans/grok-briefs/ moved out of repo).
+    return 16
 
 
 def _provenance_by_slug(data: dict) -> dict[str, str]:
@@ -674,12 +673,9 @@ def test_manifest_corpora_cover_the_brief_sources():
         assert corpora[slug]["relative_path"].startswith("test_files/")
     order = [c["slug"] for c in data["corpora"]]
     assert order.index("office-report-23p") < order.index("hvac") < order.index("ecc")  # registry order stays as before acc.CORPORA moved in
-    brief = BRIEF_V5.read_text(encoding="utf-8")
-    named = set(re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", brief))
-    assert {sha for _p, sha in BRIEF_CORPORA.values()} <= named
     public = {item["sha256"] for item in json.loads(PUBLIC_LIST.read_text(encoding="utf-8"))["files"]}
     registered = {c["sha256"] for c in data["corpora"]}
-    assert named - registered - public - BRIEF_CENSUS_ONLY == set()
+    assert {sha for _p, sha in BRIEF_CORPORA.values()}.isdisjoint(public)
     assert len(registered) == len(data["corpora"])
 
 

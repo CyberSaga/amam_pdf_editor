@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from model.pdf_model import PDFModel  # noqa: E402
+from utils.pdf_object_source import MuPdfObjectError  # noqa: E402
 
 TEXT = "Snapshot body text"
 
@@ -162,8 +163,8 @@ def test_a_new_id_is_still_generated_when_asked_for(tmp_path) -> None:
     doc.new_page().insert_text((72, 100), TEXT)
     try:
         for data in (
-            serialize_doc(doc, scratch_dir=tmp_path, encryption=fitz.PDF_ENCRYPT_KEEP),
-            serialize_in_memory(doc, encryption=fitz.PDF_ENCRYPT_KEEP),
+            serialize_doc(doc, scratch_dir=tmp_path, no_new_id=0, encryption=fitz.PDF_ENCRYPT_KEEP),
+            serialize_in_memory(doc, no_new_id=0, encryption=fitz.PDF_ENCRYPT_KEEP),
         ):
             reopened = fitz.open("pdf", data)
             try:
@@ -641,3 +642,32 @@ def test_edits_are_still_recorded_after_the_model_temp_dir_is_removed(tmp_path) 
         assert not list(model.doc[0].annots() or [])
     finally:
         model.close()
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (MemoryError(), True),
+        # probe P-1 (B7 drafts 6b, 12-09): what PyMuPDF 1.27.1 raised under a job-object memory cap
+        (fitz.mupdf.FzErrorSystem("realloc (43046721 bytes) failed"), True),
+        (fitz.mupdf.FzErrorSystem("malloc (99797986 bytes) failed"), True),
+        (fitz.mupdf.FzErrorSystem("calloc (3 x 4 bytes) failed"), True),
+        (fitz.mupdf.FzErrorGeneric("Director error: <class 'MemoryError'>: "), True),
+        # 6a Carbon slice review 1: library exhaustion in words (strings in mupdfcpp64.dll, 1.27.1)
+        (fitz.mupdf.FzErrorLibrary("zlib error: out of memory"), True),
+        (fitz.mupdf.FzErrorLibrary("zlib error: insufficient memory"), True),
+        (fitz.mupdf.FzErrorSystem("hash table resize failed; out of memory (5 entries)"), True),
+        (RuntimeError("out of memory"), False),  # not MuPDF's
+        (fitz.mupdf.FzErrorSystem("cannot open file 'x.pdf': No such file or directory"), False),  # I/O, same class
+        (fitz.mupdf.FzErrorFormat("no objects found"), False),
+        (RuntimeError("realloc (5 bytes) failed"), False),  # not MuPDF's
+        # 6b Carbon design review B-1: MuPDF's error as xref_object_exact re-raises it (message only, LS-3)
+        (MuPdfObjectError("code=2: realloc (43046721 bytes) failed"), True),
+        (MuPdfObjectError("code=2: cannot find object in xref (5 0 R)"), False),
+        (ValueError("x"), False),
+    ],
+)
+def test_is_out_of_memory_knows_mupdfs_native_allocation_failure(exc, expected) -> None:
+    from model.doc_bytes import is_out_of_memory
+
+    assert is_out_of_memory(exc) is expected

@@ -13,17 +13,25 @@ generation token, empty-query and worker-snapshot paths — is byte-identical.
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import fitz
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from controller.worker_registry import get_registry
+from utils.qt_workers import retire_worker_with
 from view.message_boxes import show_error
 
 if TYPE_CHECKING:
     from controller.pdf_controller import PDFController
 
 logger = logging.getLogger(__name__)
+
+#: The worker's pause after each page.  PyMuPDF holds the GIL through every call, so without a pause the
+#: GUI thread waits out a whole call each time it needs the GIL, many times per event-loop turn (402-page
+#: file: freezes of 0.5 to 1.6 s without it, about 0.1 s with it).
+PAGE_YIELD_SECONDS = 0.002
 
 
 class _SearchWorker(QObject):
@@ -73,6 +81,7 @@ class _SearchWorker(QObject):
                         hits = self._tool.search_page(page_num, self._query)
                     if hits:
                         self.hits_found.emit(self._gen, page_num, list(hits))
+                    time.sleep(PAGE_YIELD_SECONDS)
             finally:
                 if doc is not None:
                     doc.close()
@@ -122,6 +131,8 @@ class SearchCoordinator:
         self._search_query = ""
         self._search_session_id: str | None = None
         self._search_finished = True
+        # the published revision the current search reads (D17); its results are hits of that revision
+        self.search_revision: tuple | None = None
 
     def connect_bridge(self) -> None:
         """Lazy-init the GUI-thread bridge and wire it to the handlers (from activate())."""
@@ -151,13 +162,15 @@ class SearchCoordinator:
             return
 
         gen = self._search_gen  # already bumped by cancel()
+        published = self._c.capture_worker_snapshot()  # D17: bytes and stamp from one published-revision read
+        self.search_revision = published.revision
         thread = QThread()
         worker = _SearchWorker(
             self._c.model.tools.search,
             query,
             len(self._c.model.doc),
             gen,
-            self._c.capture_worker_snapshot_bytes(),
+            published.data,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -166,8 +179,9 @@ class SearchCoordinator:
             worker.failed.connect(self._search_worker_bridge.forward_failed)
             worker.finished.connect(self._search_worker_bridge.forward_finished)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        retirement = retire_worker_with(thread, worker)
+        # No ``finished -> deleteLater``: the registry deletes the thread on the GUI thread once it
+        # has exited (``dispose=True``); a queued delete inside a held handler blocks the GUI thread.
         # Drop controller refs only once the THREAD has finished (not the worker):
         # releasing the Python QThread wrapper while the thread still runs lets GC
         # destroy the C++ object and hard-crash the process.
@@ -175,7 +189,15 @@ class SearchCoordinator:
 
         self._search_thread = thread
         self._search_worker = worker
-        thread.start()
+        # Application quit asks the registry, not this coordinator, whether the thread still runs
+        # (cancel() above drops our references before the thread has finished), and once quit began
+        # the registry refuses the start.
+        if not get_registry().start_owned(thread, worker.request_cancel, dispose=True):
+            retirement.release()
+            self._search_thread = None
+            self._search_worker = None
+            self._search_finished = True
+            self._c.view.display_search_results([])
 
     def _release_search_thread(self, thread) -> None:
         if self._search_thread is thread:

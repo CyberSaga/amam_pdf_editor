@@ -44,6 +44,22 @@ TARGET = "Price 2024"
 REPLACEMENT = "Price 2025"  # advance-neutral in Helvetica
 DOWNSTREAM = "Downstream line stays"
 
+@pytest.fixture(autouse=True)
+def _secure_save_renumbers_the_live_doc(monkeypatch):
+    """Force the secure level to 4 so a latched save renumbers the live doc.
+
+    Production no longer renumbers the live doc anywhere: the latched save is
+    level 1 (numbering kept), optimize saves a clone, export saves a new
+    document and print prunes a clone.  The renumbering safeguards under test
+    are therefore dormant in production; forcing garbage>=2 here is coverage of
+    those dormant safeguards in case the level is raised.  The whole file runs
+    at 4 (autouse) because the renumbering tests are not separable cheaply.
+    """
+    import model.pdf_model as pdf_model_module
+
+    monkeypatch.setattr(pdf_model_module, "SECURE_SAVE_GARBAGE_LEVEL", 4)
+
+
 
 def _add_tier0_page(doc: fitz.Document) -> fitz.Page:
     """Append a raw literal-Tj page (the Tier 0 eligible fixture) to ``doc``."""
@@ -99,12 +115,12 @@ def _edit(model: PDFModel, probe: str, new_text: str, page_num: int = 1, **kwarg
 # ---------------------------------------------------------------- unencrypted
 
 
-def test_tier0_commit_survives_incremental_save_and_reopen(tmp_path):
-    """CHARACTERIZATION (passes today): a Tier 0 patch is a plain
-    ``doc.update_stream`` on an existing object, so ``can_save_incrementally``
-    stays true; ``save_as`` back to the original path takes the incremental
-    branch (save_as, pdf_model.py:3688-3704) and the original bytes remain a
-    verbatim prefix of the saved file."""
+def test_tier0_commit_survives_save_back_and_reopen(tmp_path):
+    """A Tier 0 patch is a plain ``doc.update_stream`` on an existing object,
+    so ``can_save_incrementally`` stays true.  Since CF17 the save back to the
+    original path does NOT append: the replaced text would stay readable in
+    the earlier revision, so an unsigned document takes the numbering-
+    preserving ``garbage=1`` full save (one revision, same xref numbers)."""
     pdf_path = tmp_path / "tier0.pdf"
     _write_tier0_pdf(pdf_path)
     original_bytes = pdf_path.read_bytes()
@@ -123,8 +139,8 @@ def test_tier0_commit_survives_incremental_save_and_reopen(tmp_path):
         model.close()
 
     saved_bytes = pdf_path.read_bytes()
-    assert len(saved_bytes) > len(original_bytes)
-    assert saved_bytes[: len(original_bytes)] == original_bytes  # incremental prefix
+    assert not saved_bytes.startswith(original_bytes), "the replaced revision was kept"
+    assert saved_bytes.count(b"%%EOF") == 1
 
     reopened = fitz.open(str(pdf_path))
     try:
@@ -137,7 +153,7 @@ def test_tier0_commit_survives_incremental_save_and_reopen(tmp_path):
 
     # A fresh session's fingerprint of the reopened page matches the
     # in-session post-commit fingerprint: xref numbers and decoded stream
-    # bytes both survived the incremental round-trip untouched.
+    # bytes both survived the garbage=1 round-trip untouched.
     model2 = _open(pdf_path, TextCommitSettings(engine="tiered"))
     try:
         assert page_fingerprint(model2.doc, model2.doc[0]) == fingerprint_after_commit
@@ -819,8 +835,9 @@ def _mutate_add_annot(model: PDFModel) -> None:
 
 
 def _mutate_ocr_stream(model: PDFModel) -> None:
-    span = SimpleNamespace(bbox=(72, 100, 200, 120), text="ocr", confidence=0.9)
-    assert model.apply_ocr_spans(1, [span]) == 1
+    """Invisible text WITHOUT the app's marker, as another program writes it: page content like any other.  The app's
+    own managed layer is no change of the page (A4, the test after this group)."""
+    model.doc[0].insert_text((72, 118), "ocr", fontsize=18, render_mode=3)
 
 
 def _mutate_rotate(model: PDFModel) -> None:
@@ -925,6 +942,28 @@ def test_undo_refuses_when_anything_but_a_renumbering_changed_the_page(
         assert _content_stream_bytes(model) == page_bytes
         assert command._tier0_active
         assert _patchsets(command) == patchsets
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("renumber", [False, True], ids=["plain", "after_renumber"])
+def test_undo_and_redo_go_through_when_only_the_managed_ocr_layer_changed(tmp_path, renumber):
+    """A4: the fingerprint is taken without the app's OCR layer, before and after a renumbering save."""
+    pdf_path = tmp_path / "managed_ocr.pdf"
+    _write_renumberable_pdf(pdf_path)
+    model = _open(pdf_path, TextCommitSettings(engine="tiered"))
+    try:
+        original = model.doc[0].get_text()
+        command = _edit_cmd(model, TARGET, REPLACEMENT)
+        assert command._tier0_active
+        edited = model.doc[0].get_text()
+        span = SimpleNamespace(bbox=(72, 100, 200, 120), text="ocr", confidence=0.9)
+        assert model.apply_ocr_spans(1, [span]) == 1
+        if renumber:
+            _renumbering_full_save(model, pdf_path)
+        for step, text in (("undo", original), ("redo", edited), ("undo", original)):
+            assert getattr(model.command_manager, step)() is True, command.result
+            assert model.doc[0].get_text() == "ocr\n" + text
     finally:
         model.close()
 

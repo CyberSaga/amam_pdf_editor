@@ -52,7 +52,6 @@ development environment.
 - Traditional Chinese README: `docs/README.zh-TW.md`
 - Security policy: `SECURITY.md`
 - Contribution guide: `CONTRIBUTING.md`
-- Test script index: `test_scripts/TEST_SCRIPTS.md`
 
 ## Requirements
 
@@ -93,13 +92,17 @@ python main.py
 ## Test
 
 ```text
-.venv\Scripts\python -m pytest test_scripts/
+.venv\Scripts\python.exe scripts/run_suite.py
 ```
+
+The default run deselects the `needs_fixtures` tests (fixture PDFs in `test_files/`) unless a file they import
+changed or the last whole run with them is a day old; `--full` always includes them, and only a run that
+includes them records the suite stamp a push to `main` needs.
 
 For coverage:
 
 ```text
-.venv\Scripts\python -m pytest test_scripts/ --cov --cov-report=term-missing
+.venv\Scripts\python.exe scripts/run_suite.py --cov
 ```
 
 ## License

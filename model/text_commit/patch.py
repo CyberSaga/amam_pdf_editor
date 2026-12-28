@@ -39,6 +39,7 @@ from model.text_commit.pdf_lexer import (
     splice_stream,
 )
 from model.text_commit.replay import ShowOp
+from model.text_commit.tj_run import TjRunPlan
 from model.text_commit.verify import prove_source_resource_reuse
 
 logger = logging.getLogger(__name__)
@@ -138,7 +139,10 @@ def apply_patchset(
     fingerprint no longer matches, and :class:`SpliceError` when a stream's
     digest or expected bytes drifted.  All new stream contents are computed
     before the first ``update_stream`` call, so validation failures leave
-    the document byte-identical.
+    the document byte-identical.  A write that raises is taken back here
+    (every stream written so far, the one in flight included) before the
+    error leaves: the caller never holds a half-applied patch without a
+    handle to revert it.
 
     ``compress`` (Task 13 P3-C): forwarded verbatim to every
     ``doc.update_stream`` call.  FlateDecode compression costs are
@@ -175,8 +179,17 @@ def apply_patchset(
         prior_storage.append(capture_stream_storage(doc, stream_xref))
         updated.append((stream_xref, new_bytes))
 
-    for stream_xref, new_bytes in updated:
-        doc.update_stream(stream_xref, new_bytes, compress=compress)
+    written = 0
+    try:
+        for stream_xref, new_bytes in updated:
+            written += 1
+            doc.update_stream(stream_xref, new_bytes, compress=compress)
+    except BaseException:
+        # No handle exists yet for the caller to revert with: put back every
+        # stream this call wrote or was writing, then let the error out.
+        for storage in prior_storage[:written]:
+            restore_stream_storage(doc, storage)
+        raise
     logger.debug(
         "apply_patchset: page=%s streams=%s replacements=%s",
         patchset.page_xref,
@@ -394,6 +407,45 @@ def build_kern_compensated_transplant(
     return build_transplant_replacement(stream_bytes, show, new_op)
 
 
+def build_tj_run_replacement(
+    stream_bytes: bytes,
+    show: ShowOp,
+    run: TjRunPlan,
+    *,
+    kern: float,
+    string_kind: str,
+) -> StreamReplacement:
+    """``STRING <kept items, verbatim> NUMBER`` in place of the rewritten items
+    (several strings with their old separators when the length is kept).
+
+    The range runs from the first rewritten item to the end of the array's
+    LAST string, because ``kern`` belongs after it (:mod:`.tj_run`).  Brackets,
+    leading items and the kerns after the last string are outside the range.
+    ``kern`` stays a number of its own next to a bordering kern: merging the
+    two drifts by one float32 ulp when ``Tz != 100`` (plan task16-4 X5,
+    condition a).
+    """
+    _require_spliceable_show(show)
+    start, end = run.item_start, run.last_end
+    if not (show.string_start < start < run.item_end <= end < show.string_end):
+        raise ValueError("a TJ item range must lie inside the array's brackets")
+    if not math.isfinite(kern):
+        raise ValueError("cannot serialize a non-finite kern adjustment")
+    encode = encode_hex_string if string_kind == "hex" else encode_literal_string
+    payload = encode(run.pieces[0])
+    for (gap_start, gap_end), piece in zip(run.gaps, run.pieces[1:], strict=True):
+        payload += stream_bytes[gap_start:gap_end] + encode(piece)
+    kept = stream_bytes[run.item_end : end]
+    return StreamReplacement(
+        stream_xref=show.stream_xref,
+        start=start,
+        end=end,
+        expected_bytes=stream_bytes[start:end],
+        replacement_bytes=payload + kept + f" {kern:.6f}".encode("ascii"),
+        expected_stream_digest=hashlib.sha256(stream_bytes).hexdigest(),
+    )
+
+
 def build_tier1_font_outcome(
     doc: fitz.Document,
     page: fitz.Page,
@@ -453,6 +505,7 @@ __all__ = [
     "build_kern_compensated_transplant",
     "build_reversal_patchset",
     "build_tier1_font_outcome",
+    "build_tj_run_replacement",
     "build_transplant_replacement",
     "kern_for_displacement",
 ]

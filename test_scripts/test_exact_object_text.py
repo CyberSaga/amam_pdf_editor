@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import gc
 import hashlib
+import inspect
 import logging
 import os
 import sys
@@ -1609,13 +1610,15 @@ def test_retitling_a_bookmark_keeps_the_backslash_u_name_its_action_jumps_to(nam
 # object, and the signed append save's comparison (rename-only differences come
 # only from this bug; its replay reads ``xref_object_exact``).
 _XREF_OBJECT_READS = {
-    "model/xref_compaction.py:read_every_object": "loads every object once at open; the text is unused",
+    "model/xref_compaction.py:_load_slot_public": "compatibility fallback for eager load/null census; text unused",
     "model/xref_compaction.py:open_compaction_verdict": "counts null slots",
     "model/save_compaction.py:_object_text": "reachability: the references only",
+    "model/tools/annotation_tool.py:_null_unsaved_note_objects": "a deleted note's references only",
     "model/pdf_optimizer.py:xref_size_bytes": "size estimate for the audit report",
     "model/pdf_validator.py:check_pdf_conformance": "every slot must resolve; the text is unused",
+    "model/text_index_jobs.py:_xobject_refs": "routing estimate on the GUI thread: the Form references only, the exact reader costs ~3x per object",
     "model/signed_append_save.py:_source": "comparison only; the replay reads xref_object_exact",
-    "utils/pdf_object_source.py:xref_object_exact": "the fallback without the private printer",
+    "utils/pdf_object_source.py:_fallback_object": "xref_object_exact's fallback without the private printer",
 }
 
 
@@ -1703,7 +1706,7 @@ _SET_KEY_METHODS = {name for name in _PYMUPDF_SET_KEY_CALLERS.values() if name}
 def test_the_guarded_methods_are_every_pymupdf_caller_of_xref_set_key() -> None:
     """Pins the list above to the installed PyMuPDF: a version that adds or
     moves a caller fails here until the list (and the model) is reviewed."""
-    tree = ast.parse(Path(fitz.Document.xref_set_key.__code__.co_filename).read_text(encoding="utf-8"))
+    tree = ast.parse(Path(inspect.unwrap(fitz.Document.xref_set_key).__code__.co_filename).read_text(encoding="utf-8"))
 
     def callers_of(names: set[str]) -> set[str]:
         found: set[str] = set()

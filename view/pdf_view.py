@@ -4,6 +4,7 @@ import importlib
 import logging
 import math
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import fitz
@@ -21,6 +22,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QIcon,
     QKeySequence,
+    QPainter,
     QPen,
     QPixmap,
     QShortcut,
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QProgressBar,
     QLineEdit,
     QListView,
     QListWidget,
@@ -56,6 +59,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QStackedWidget,
@@ -79,13 +83,18 @@ if not hasattr(QGraphicsProxyWidget, "graphicsProxyWidget"):
     QGraphicsProxyWidget.graphicsProxyWidget = _graphics_proxy_widget
 
 from model.object_requests import (
+    OBJECT_LOOKUP_PENDING,
+    TEXT_LOOKUP_PENDING,
     BatchMoveObjectsRequest,
     InsertImageObjectRequest,
     MoveObjectRequest,
     ResizeObjectRequest,
 )
 from view.detachable_tab_bar import DetachableTabBar
+from view.interaction_epoch import InteractionEpochFilter
 from view.text_selection import TextSelectionManager  # noqa: E402
+from utils.feature_flags import vector_edit_enabled
+from view.vector_selection import VectorSelectionManager
 from view.object_selection import (  # noqa: E402
     ObjectSelectionManager,
     absolute_rotation_from_drag,  # noqa: F401  (re-export for pdf_view.absolute_rotation_from_drag)
@@ -93,8 +102,10 @@ from view.object_selection import (  # noqa: E402
 from utils.helpers import parse_pages
 from utils.preferences import UserPreferences
 from utils.qt_deferred import call_later
+from view.glyph_icons import curved_arrow_icon, set_glyph_theme
 from view.icons import load_icon
-from view.message_boxes import show_error
+from view.message_boxes import plain_text, show_error
+from view.line_spacing_row import LineSpacingRow
 from view.text_edit_reasons import rejection_reason_text
 from view.text_inline_action_bar import TextInlineActionBar, compute_inline_action_bar_pos
 from view.text_live_strip import commit_ime_composition
@@ -112,7 +123,6 @@ from view.text_editing import (
     _parse_font_size_str,
     _validated_font_size_input,
     EditTextRequest,  # noqa: F401 — re-exported for controller
-    EditTextResult,
     InlineTextEditor,  # noqa: F401 — re-exported for tests and legacy imports
     MoveTextRequest,  # noqa: F401 — re-exported for controller
     TextEditDragState,
@@ -131,6 +141,12 @@ logger = logging.getLogger(__name__)
 # Zoom limits shared by all three zoom entry points (wheel, pinch, combo).
 _MAX_VIEW_ZOOM = 4.0   # 400%
 _MIN_VIEW_ZOOM = 0.1   # 10%
+
+# Thumbnail rows whose icons decide the list's icon aspect ratio (and so its
+# layout); an icon arriving below them never re-lays the list.
+_THUMBNAIL_ASPECT_PROBE_ROWS = 8
+#: Horizontal room inside a thumbnail cell around the page image (selection frame).
+_THUMBNAIL_CELL_PADDING_PX = 12
 
 # Bookmark tree: column-0 data role holding the model's opaque outline-item key.
 _TOC_KEY_ROLE = Qt.UserRole + 1
@@ -305,6 +321,11 @@ class _ReorderableThumbnailList(QListWidget):
     page_reordered = Signal(int, int)
 
     _DRAG_SCROLL_MARGIN = 48
+    _DRAG_SCROLL_INTERVAL_MS = 30
+    # Per tick, as a share of the viewport height: at the band's inner edge and
+    # added at full depth (0.02 + 0.13 at the list edge, ~3,200 px/s on 640 px).
+    _DRAG_SCROLL_MIN_SHARE = 0.02
+    _DRAG_SCROLL_DEPTH_SHARE = 0.13
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -325,6 +346,18 @@ class _ReorderableThumbnailList(QListWidget):
         # does not restore it. Qt delivers real drag events to the viewport,
         # so without this no OS-level drop ever reaches dropEvent.
         self.viewport().setAcceptDrops(True)
+        # Insert slot g (0..count) the pending internal drop would land in, or
+        # None inside the no-op band. Drives both the painted line and dropEvent.
+        self._drop_indicator_slot: int | None = None
+        # Row captured when the drag starts; dropEvent must not trust the
+        # current row at release time (selection sync can move it mid-drag).
+        self._drag_source_row: int | None = None
+        # Edge auto-scroll keeps running while the cursor RESTS in the band
+        # (Qt sends drag-move events only when the mouse moves).
+        self._drag_scroll_pos: QPoint | None = None
+        self._drag_scroll_timer = QTimer(self)
+        self._drag_scroll_timer.setInterval(self._DRAG_SCROLL_INTERVAL_MS)
+        self._drag_scroll_timer.timeout.connect(self._on_drag_scroll_tick)
 
     def dragEnterEvent(self, event) -> None:
         # Static movement makes QListView refuse internal moves away from the
@@ -337,28 +370,124 @@ class _ReorderableThumbnailList(QListWidget):
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event) -> None:
+        pos = event.position().toPoint()
         if event.source() is self:
             event.setDropAction(Qt.MoveAction)
             event.accept()
+            # Scroll first: the slot must be computed on the post-scroll geometry.
+            self._auto_scroll_during_drag(pos)
+            self._set_drop_indicator_slot(self._pending_slot(pos))
+            return
+        super().dragMoveEvent(event)
+        self._auto_scroll_during_drag(pos)
+
+    def dragLeaveEvent(self, event) -> None:
+        self._stop_drag_scroll()
+        self._set_drop_indicator_slot(None)
+        super().dragLeaveEvent(event)
+
+    def _source_row_for_drop(self) -> int:
+        return self._drag_source_row if self._drag_source_row is not None else self.currentRow()
+
+    def _insert_slot_at(self, pos: QPoint) -> int:
+        """Insert slot g in [0, count]: the first row whose centre lies below ``pos``.
+
+        Row centres (not indexAt) keep spacing gaps and the area past the last
+        row well-defined. A position exactly on a centre counts as the lower half.
+        """
+        for row in range(self.count()):
+            if pos.y() < self.visualItemRect(self.item(row)).center().y():
+                return row
+        return self.count()
+
+    @staticmethod
+    def _final_row_for_slot(slot: int, source_row: int) -> int | None:
+        """Final row of the moved item for insert slot ``slot``; None when nothing moves."""
+        if source_row < 0 or slot in (source_row, source_row + 1):
+            return None
+        return slot - 1 if slot > source_row else slot
+
+    def _pending_slot(self, pos: QPoint) -> int | None:
+        slot = self._insert_slot_at(pos)
+        if self._final_row_for_slot(slot, self._source_row_for_drop()) is None:
+            return None
+        return slot
+
+    def _set_drop_indicator_slot(self, slot: int | None) -> None:
+        if slot != self._drop_indicator_slot:
+            self._drop_indicator_slot = slot
+        self.viewport().update()
+
+    def _drop_indicator_line_y(self) -> int | None:
+        slot = self._drop_indicator_slot
+        count = self.count()
+        if slot is None or count == 0:
+            return None
+        if slot < count:
+            y = self.visualItemRect(self.item(slot)).top()
         else:
-            super().dragMoveEvent(event)
-        self._auto_scroll_during_drag(event.position().toPoint())
+            y = self.visualItemRect(self.item(count - 1)).bottom()
+        return max(0, min(y, self.viewport().height() - 1))
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        y = self._drop_indicator_line_y()
+        if y is None:
+            return
+        painter = QPainter(self.viewport())
+        try:
+            painter.fillRect(0, max(0, y - 1), self.viewport().width(), 2, self.palette().highlight())
+        finally:
+            painter.end()
+
+    def _drag_scroll_step(self, pos: QPoint) -> int:
+        """Signed px per tick for a drag at ``pos``: 0 outside the edge bands,
+        growing with the depth into the band (rows are tall, so a fixed
+        single step either crawls or jumps)."""
+        height = self.viewport().height()
+        margin = self._DRAG_SCROLL_MARGIN
+        if pos.y() < margin:
+            distance, sign = max(0, pos.y()), -1
+        elif pos.y() > height - margin:
+            distance, sign = max(0, height - 1 - pos.y()), 1
+        else:
+            return 0
+        depth = min(1.0, max(0.0, (margin - distance) / margin))
+        share = self._DRAG_SCROLL_MIN_SHARE + self._DRAG_SCROLL_DEPTH_SHARE * depth
+        return sign * max(1, round(height * share))
 
     def _auto_scroll_during_drag(self, pos: QPoint) -> None:
-        """Nudge the scroll position while a drag hovers near the top/bottom edge.
-
-        Qt's built-in drag auto-scroll only reacts within a small margin and
-        stalls when the cursor rests still; this keeps rows beyond the visible
-        viewport reachable during a thumbnail drag.
-        """
+        """Scroll once now and keep scrolling on a timer while the drag rests
+        in the top/bottom edge band (Qt's own auto-scroll never runs: internal
+        drags do not reach the base drag handlers)."""
         bar = self.verticalScrollBar()
-        if bar is None or bar.maximum() <= 0:
+        step = self._drag_scroll_step(pos)
+        if bar is None or bar.maximum() <= 0 or step == 0:
+            self._stop_drag_scroll()
             return
-        step = max(1, bar.singleStep())
-        if pos.y() < self._DRAG_SCROLL_MARGIN:
-            bar.setValue(bar.value() - step)
-        elif pos.y() > self.viewport().height() - self._DRAG_SCROLL_MARGIN:
-            bar.setValue(bar.value() + step)
+        bar.setValue(bar.value() + step)
+        self._drag_scroll_pos = QPoint(pos)
+        if not self._drag_scroll_timer.isActive():
+            self._drag_scroll_timer.start()
+
+    def _on_drag_scroll_tick(self) -> None:
+        pos = self._drag_scroll_pos
+        bar = self.verticalScrollBar()
+        if pos is None or bar is None:
+            self._stop_drag_scroll()
+            return
+        step = self._drag_scroll_step(pos)
+        before = bar.value()
+        bar.setValue(before + step)
+        if step == 0 or bar.value() == before:
+            self._stop_drag_scroll()
+            return
+        # Same source of truth as the drop: the slot under the resting cursor.
+        self._set_drop_indicator_slot(self._pending_slot(pos))
+
+    def _stop_drag_scroll(self) -> None:
+        self._drag_scroll_timer.stop()
+        self._drag_scroll_pos = None
 
     def startDrag(self, supported_actions) -> None:  # noqa: N802 - Qt override
         """Run the internal drag without QAbstractItemView's post-exec cleanup.
@@ -376,6 +505,7 @@ class _ReorderableThumbnailList(QListWidget):
         mime = self.mimeData([item])
         if mime is None:
             return
+        self._drag_source_row = self.currentRow()
         drag = QDrag(self)
         drag.setMimeData(mime)
         rect = self.visualItemRect(item)
@@ -384,40 +514,30 @@ class _ReorderableThumbnailList(QListWidget):
             hotspot = self.viewport().mapFromGlobal(QCursor.pos()) - rect.topLeft()
             if 0 <= hotspot.x() <= rect.width() and 0 <= hotspot.y() <= rect.height():
                 drag.setHotSpot(hotspot)
-        drag.exec(Qt.MoveAction, Qt.MoveAction)
+        try:
+            drag.exec(Qt.MoveAction, Qt.MoveAction)
+        finally:
+            self._drag_source_row = None
+            self._stop_drag_scroll()
+            self._set_drop_indicator_slot(None)
 
     def dropEvent(self, event) -> None:
         if event.source() is not self:
             super().dropEvent(event)
             return
-        source_row = self.currentRow()
-        destination_row = self._drop_destination_row(event.position().toPoint(), source_row)
+        source_row = self._source_row_for_drop()
+        slot = self._insert_slot_at(event.position().toPoint())
+        destination_row = self._final_row_for_slot(slot, source_row)
         event.accept()
         self.setState(QAbstractItemView.NoState)
-        self.viewport().update()
-        if source_row < 0 or destination_row < 0 or destination_row == source_row:
+        self._stop_drag_scroll()
+        self._set_drop_indicator_slot(None)
+        if destination_row is None or source_row >= self.count():
             return
         item = self.takeItem(source_row)
         self.insertItem(destination_row, item)
         self.setCurrentItem(item)
         self.page_reordered.emit(source_row, destination_row)
-
-    def _drop_destination_row(self, pos: QPoint, source_row: int) -> int:
-        """Map a drop position to the moved item's final row.
-
-        Scanning row centers (rather than indexAt) keeps drops in the spacing
-        gaps between thumbnails and past the last row well-defined.
-        """
-        if source_row < 0:
-            return -1
-        insert_slot = self.count()
-        for row in range(self.count()):
-            if pos.y() < self.visualItemRect(self.item(row)).center().y():
-                insert_slot = row
-                break
-        if insert_slot > source_row:
-            insert_slot -= 1
-        return insert_slot
 
 
 # Dialog classes are loaded lazily (PEP 562 module __getattr__) so PIL/pikepdf/lxml
@@ -430,6 +550,10 @@ _DIALOG_EXPORTS: dict[str, str] = {
 
 
 def __getattr__(name: str) -> object:
+    if name == "EditTextResult":  # lazy re-export, see view.text_editing.__getattr__
+        obj = importlib.import_module("view.text_editing").EditTextResult
+        globals()[name] = obj
+        return obj
     if name in _DIALOG_EXPORTS:
         try:
             mod = importlib.import_module(_DIALOG_EXPORTS[name])
@@ -448,7 +572,23 @@ def __getattr__(name: str) -> object:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+@dataclass(frozen=True)
+class PendingTextClick:
+    """A text-edit or browse press whose page text index is still being built (A6, D-A6-9): data, not
+    a replay of the event.  ``x``/``y`` are the press in visual page coordinates; ``generation`` is
+    the view's ``_text_click_generation`` at the press.  The drag that follows a browse press is held
+    by ``TextSelectionManager``."""
+
+    page_num: int
+    x: float
+    y: float
+    mode: str
+    generation: int
+
+
 class PDFView(QMainWindow):
+    _text_click_generation = 0
+    _pending_text_click: PendingTextClick | None = None
     _VALID_MODES = {"browse", "edit_text", "text_edit", "objects", "add_text", "rect", "highlight", "markup_line", "add_annotation"}
     _COMPACT_SHELL_WIDTH = 900
     _PAGE_SCOPE_CURRENT = "目前頁"
@@ -497,6 +637,7 @@ class PDFView(QMainWindow):
     sig_add_strikeout = Signal(int, object, object)
     sig_add_rect = Signal(int, object, object, object, float)
     sig_edit_text = Signal(object)  # EditTextRequest
+    sig_set_line_spacing = Signal(int, str, float, bool, object)  # page, run id, multiple, connected, session
     sig_text_edit_plan_preview = Signal(object)  # plan-preview payload dict
     sig_move_text_across_pages = Signal(object)  # MoveTextRequest
     # page_num, visual_rect, text, font, size, color, document session id
@@ -507,9 +648,18 @@ class PDFView(QMainWindow):
     sig_delete_object = Signal(object)  # DeleteObjectRequest
     sig_rotate_object = Signal(object)  # RotateObjectRequest
     sig_resize_object = Signal(object)  # ResizeObjectRequest
+    # vector delete (card B7): page_num, x, y (visual page coordinates), tolerance, combine ("replace" | "toggle"),
+    # and the token DRAWN in the current scene when the click was made (0 = none; B7 drafts 5, D32)
+    sig_vector_select = Signal(int, float, float, float, str, int)
+    sig_vector_delete = Signal(int)  # the token of the selection that was displayed when the intent was made
+    sig_vector_overlap = Signal(int, bool)  # the displayed token; True = the nearby parallel lines too (Shift+O)
+    sig_vector_move = Signal(int, float, float)  # the dragged selection's token, the delta in page points (visual)
+    sig_vector_clear = Signal(int)  # the displayed token the Clear was made on; 0 = unconditional (mode switch)
     sig_jump_to_result = Signal(int, object)
     sig_search = Signal(str)
     sig_start_ocr = Signal(object)  # OcrRequest
+    sig_clear_page_ocr = Signal(int)  # 1-based page
+    sig_rewrite_ocr_text = Signal(object, str)  # the OcrTextHit the user pointed at, the new text
     sig_undo = Signal()
     sig_redo = Signal()
     sig_mode_changed = Signal(str)
@@ -543,6 +693,8 @@ class PDFView(QMainWindow):
     sig_merge_pdfs_requested = Signal()
     sig_optimize_pdf_copy_requested = Signal()
     sig_backend_bootstrap_requested = Signal()
+    #: emitted from closeEvent only when the close ended ACCEPTED (not for an ignored one)
+    closed = Signal()
 
     # --- 浮水印 Signals ---
     sig_add_watermark = Signal(list, str, float, float, int, tuple, str, float, float, float)  # pages, text, angle, opacity, font_size, color, font, offset_x, offset_y, line_spacing
@@ -561,7 +713,7 @@ class PDFView(QMainWindow):
         self._prefs = UserPreferences()
         self._initial_theme = self._prefs.get_theme()
         self.setWindowTitle("視覺化 PDF 編輯器")
-        self.setMinimumSize(720, 520)
+        self.setMinimumSize(480, 360)
         self.setGeometry(100, 100, 1280, 800)
         self.setAcceptDrops(True)
         self.total_pages = 0
@@ -600,6 +752,14 @@ class PDFView(QMainWindow):
         main_layout.setSpacing(0)
         self.setMouseTracking(True)
         self.installEventFilter(self)
+        # ONE chokepoint for the interaction epoch (A6.5): any user input of this window ends the
+        # moment a held text-edit press waited for.  The filter sees every event of the whole
+        # application, so it is armed only while this window can take input: from showEvent until an
+        # accepted close (a re-shown window arms it again; destroying the view drops it).  A window
+        # that was never shown, or a closed one that stays alive (views are not WA_DeleteOnClose),
+        # costs nothing per event.
+        self._interaction_epoch_filter = InteractionEpochFilter(self)
+        self._interaction_epoch_filter_armed = False
 
         # --- Top Toolbar (ToolbarTabs): 48px height ---
         self._build_toolbar_tabs()
@@ -633,7 +793,8 @@ class PDFView(QMainWindow):
         self.main_splitter.addWidget(self.left_sidebar_widget)
 
         # Center: QGraphicsView (canvas)
-        self.graphics_view = QGraphicsView(self)
+        from view.canvas_view import CanvasView
+        self.graphics_view = CanvasView(self)
         self.graphics_view.setAcceptDrops(True)
         self.scene = QGraphicsScene(self)
         self.graphics_view.setScene(self.scene)
@@ -800,6 +961,7 @@ class PDFView(QMainWindow):
         self.graphics_view.viewport().setAcceptDrops(True)
         self.graphics_view.viewport().setFocusPolicy(Qt.StrongFocus)
         self.graphics_view.viewport().installEventFilter(self)
+        self.graphics_view.installEventFilter(self)
         self._configure_drop_targets(central_container)
 
         self.graphics_view.wheelEvent = self._wheel_event
@@ -1113,6 +1275,7 @@ class PDFView(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._arm_interaction_epoch_filter(True)
         self._update_compact_shell_state()
         if self._shell_ready_emitted:
             return
@@ -1132,6 +1295,7 @@ class PDFView(QMainWindow):
         compact = self.width() < self._COMPACT_SHELL_WIDTH
         if compact == getattr(self, "_compact_shell_active", False):
             return
+        self._apply_compact_ribbon_right(compact)
         if compact:
             sizes = self.main_splitter.sizes()
             # A splitter handle dragged to 0 width never calls hide(), so isHidden()
@@ -1158,6 +1322,25 @@ class PDFView(QMainWindow):
             self.right_sidebar.show()
             right_width = self._resolve_sidebar_width(self._right_sidebar_last_width, 280)
         self._apply_sidebar_sizes(left_width=left_width, right_width=right_width)
+
+    def _apply_compact_ribbon_right(self, compact: bool) -> None:
+        """Shrink the ribbon's right-hand group with the compact shell.
+
+        Its text buttons and the duplicate undo/redo pair held the window at
+        ~720 px; compact shows the two buttons icon-only (tooltip keeps the
+        label) and hides the duplicates (常用 and Ctrl+Z/Y keep undo/redo).
+        """
+        for button, label in (
+            (getattr(self, "fit_view_btn", None), "適應畫面"),
+            (getattr(self, "fullscreen_quick_btn", None), "全螢幕"),
+        ):
+            if button is None:
+                continue
+            button.setText("" if compact else label)
+            button.setToolTip(label)
+        toolbar_right = getattr(self, "toolbar_right", None)
+        if toolbar_right is not None:
+            toolbar_right.setVisible(not compact)
 
     def _build_document_tabs_bar(self):
         """Document-level tab bar for multiple open PDFs."""
@@ -1233,6 +1416,7 @@ class PDFView(QMainWindow):
         return True
 
     def set_document_tabs(self, tabs: list[dict], active_index: int) -> None:
+        previous_count = self.document_tab_bar.count()
         self._doc_tab_signal_block = True
         self.document_tab_bar.blockSignals(True)
         try:
@@ -1255,7 +1439,7 @@ class PDFView(QMainWindow):
                 tooltip = meta.get("path") or title
                 if lost:
                     tooltip = f"{tooltip}\n此分頁已中斷，尚未儲存的編輯保留於暫存副本：{meta.get('recovery_path') or ''}"
-                self.document_tab_bar.setTabToolTip(idx, tooltip)
+                self.document_tab_bar.setTabToolTip(idx, plain_text(tooltip))
                 self.document_tab_bar.setTabButton(
                     idx,
                     QTabBar.ButtonPosition.RightSide,
@@ -1270,6 +1454,12 @@ class PDFView(QMainWindow):
         finally:
             self.document_tab_bar.blockSignals(False)
             self._doc_tab_signal_block = False
+        if not tabs or previous_count == 0:
+            label = "常用" if tabs else "檔案"
+            for index in range(self.toolbar_tabs.count()):
+                if self.toolbar_tabs.tabText(index) == label:
+                    self.toolbar_tabs.setCurrentIndex(index)
+                    break
         self._dismiss_floating_note_if_orphaned()
         # The tab's "*" and the status bar's modified mark are two readings of
         # one fact; refresh both together or a save leaves them disagreeing.
@@ -1343,10 +1533,12 @@ class PDFView(QMainWindow):
         for entry in entries:
             path = str(entry.get("path") or "")
             label = str(entry.get("display_name") or path or "未命名")
-            available = bool(entry.get("available", False))
-            text = label if available else f"{label}（不存在）"
+            status = entry.get("available", False)
+            available = status is True
+            text = (f"{label}（未確認）" if status is None else
+                    label if available else f"{label}（不存在）")
             action = self._recent_files_menu.addAction(text)
-            action.setToolTip(path)
+            action.setToolTip(plain_text(path))
             action.setEnabled(available)
             if available:
                 action.triggered.connect(
@@ -1363,6 +1555,8 @@ class PDFView(QMainWindow):
         self.set_document_tabs([], -1)
 
     def _on_document_tab_changed(self, index: int) -> None:
+        self.bump_interaction_epoch()  # a pending text-edit press belongs to the old tab
+        self.cancel_text_prewarm()  # queued prewarm slots belong to the old tab too
         self._sync_document_tab_close_buttons()
         if self._doc_tab_signal_block:
             return
@@ -1396,9 +1590,13 @@ class PDFView(QMainWindow):
             return
         if persist:
             self._prefs.set_theme(theme_id)
+        set_glyph_theme(theme_id)
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(build_qss(theme_id))
+        toolbar_right = getattr(self, "toolbar_right", None)
+        if toolbar_right is not None:
+            toolbar_right.update()
         self._theme_switcher.set_active_theme(theme_id)
         self._apply_chrome_shadow(theme_id)
         self._recompute_ribbon_text_min_width()
@@ -1545,6 +1743,9 @@ class PDFView(QMainWindow):
         tb_common.addAction(self._action_browse)
         self._action_objects = self._make_mode_action("操作物件", "objects")
         tb_common.addAction(self._action_objects)
+        if vector_edit_enabled():  # on by default; PDF_EDITOR_VECTOR_EDIT=0 turns it off
+            self._action_vector = self._make_mode_action("編輯向量物件", "vector")
+            tb_common.addAction(self._action_vector)
         self._action_undo = tb_common.addAction("復原", self.sig_undo.emit)
         self._action_undo.setShortcut(QKeySequence("Ctrl+Z"))
         self._action_redo = tb_common.addAction("重做", self.sig_redo.emit)
@@ -1625,9 +1826,8 @@ class PDFView(QMainWindow):
 
         bar_layout.addWidget(self.toolbar_tabs, 1)  # 讓分頁區優先取得水平空間
         # Fixed right section: 頁 X / Y, Zoom, 適應畫面, 復原, 重做
-        # 根因 1 排除：放寬上限，避免整區過窄導致 QToolBar 溢出（»）
+        # No width cap: any fixed number is too small for some font or theme and pushes 重做 into the overflow (»).
         right_widget = QWidget()
-        right_widget.setMaximumWidth(520)
         right_layout = QHBoxLayout(right_widget)
         right_layout.setContentsMargins(0, 0, 0, 0)
         self.page_counter_label = QLabel("頁 1 / 1")
@@ -1650,9 +1850,11 @@ class PDFView(QMainWindow):
         self.fullscreen_quick_btn = QPushButton("全螢幕")
         self.fullscreen_quick_btn.setIcon(load_icon("全螢幕", size=24))
         self.fullscreen_quick_btn.clicked.connect(self.sig_toggle_fullscreen.emit)
-        self._action_undo_right = QAction("↺ 復原", self)
+        # Drawn icons, not "↺"/"↻" text: the UI font lacks those glyphs and the first
+        # layout would make Qt search every system font (~0.6 s freeze at startup).
+        self._action_undo_right = QAction(curved_arrow_icon(clockwise=False), "復原", self)
         self._action_undo_right.triggered.connect(self.sig_undo.emit)
-        self._action_redo_right = QAction("↻ 重做", self)
+        self._action_redo_right = QAction(curved_arrow_icon(clockwise=True), "重做", self)
         self._action_redo_right.triggered.connect(self.sig_redo.emit)
         right_layout.addWidget(self.page_counter_label)
         right_layout.addWidget(self.page_number_input)
@@ -1667,10 +1869,12 @@ class PDFView(QMainWindow):
         # 根因 2 排除：移除 stretch，避免佔滿剩餘空間、把 QToolBar 擠成只顯示溢出
         # right_layout.addWidget(QWidget(), 1) 已移除
         self.toolbar_right = QToolBar()
+        self.toolbar_right.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toolbar_right.setIconSize(QSize(12, 12))
         self.toolbar_right.addAction(self._action_undo_right)
         self.toolbar_right.addAction(self._action_redo_right)
-        # 根因 3 排除：確保「復原」「重做」兩顆按鈕都有空間，不進溢出選單
-        self.toolbar_right.setMinimumWidth(100)
+        # Fixed = always the size hint, so both buttons fit whatever the font and theme; the ribbon gives way instead.
+        self.toolbar_right.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         right_layout.addWidget(self.toolbar_right)
         bar_layout.addWidget(right_widget)
         bar_layout.addSpacing(12)
@@ -1947,6 +2151,10 @@ class PDFView(QMainWindow):
         # 縮圖 (default)
         self.thumbnail_list = _ReorderableThumbnailList(self)
         self.thumbnail_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        # Cells always fit the viewport width; a horizontal bar only ever
+        # showed a few pixels of overflow.
+        self.thumbnail_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.thumbnail_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.thumbnail_list.viewport().installEventFilter(self)
         self.thumbnail_list.itemClicked.connect(self._on_thumbnail_clicked)
         self.thumbnail_list.page_reordered.connect(self._on_thumbnail_reordered)
@@ -1963,6 +2171,9 @@ class PDFView(QMainWindow):
         self.search_input.returnPressed.connect(self._trigger_search)
         self.search_status_label = QLabel("找到 0 個結果")
         self.search_results_list = QListWidget()
+        # One measured row for all: otherwise each page of hits lays every earlier row out again, and a
+        # search with thousands of hits stops the window for seconds.  A cut-off row has its tooltip.
+        self.search_results_list.setUniformItemSizes(True)
         self.search_results_list.itemClicked.connect(self._on_search_result_clicked)
         nav_layout = QHBoxLayout()
         self.prev_btn = QPushButton("上一個")
@@ -2203,6 +2414,9 @@ class PDFView(QMainWindow):
         self.text_target_mode_combo.currentIndexChanged.connect(self._on_text_target_mode_changed)
         text_layout.addWidget(QLabel("文字選取粒度"))
         text_layout.addWidget(self.text_target_mode_combo)
+        self.line_spacing_row = LineSpacingRow(self.text_card)
+        self.line_spacing_row.apply_requested.connect(self._on_line_spacing_requested)
+        text_layout.addWidget(self.line_spacing_row)
         # R4-2: Apply / Cancel, the refusal reason and the rebuild consent live
         # in the inline bar beside the editor (_build_text_action_bar), not here.
         text_layout.addStretch()
@@ -2307,9 +2521,11 @@ class PDFView(QMainWindow):
         self.text_cancel_btn = bar.cancel_btn
         self.text_plan_status_label = bar.status_label
         self.text_rebuild_btn = bar.rebuild_btn
+        self.text_shift_btn = bar.shift_btn
         bar.apply_btn.clicked.connect(self._on_text_apply_clicked)
         bar.cancel_btn.clicked.connect(self._on_text_cancel_clicked)
         bar.rebuild_btn.clicked.connect(self._on_text_rebuild_clicked)
+        bar.shift_btn.clicked.connect(self._on_text_shift_clicked)
         bar.move_grip.drag_started.connect(self._on_move_grip_started)
         bar.move_grip.drag_moved.connect(self._on_move_grip_moved)
         bar.move_grip.drag_finished.connect(self._on_move_grip_finished)
@@ -2336,7 +2552,7 @@ class PDFView(QMainWindow):
         last = getattr(self, "text_target_mode_combo", None)
         if bar is None or last is None:
             return
-        buttons = (bar.rebuild_btn, bar.apply_btn, bar.cancel_btn)
+        buttons = (bar.rebuild_btn, bar.shift_btn, bar.apply_btn, bar.cancel_btn)
         chain = (last, *buttons)
         if all(a.nextInFocusChain() is b for a, b in zip(chain, chain[1:])):
             return
@@ -2504,11 +2720,56 @@ class PDFView(QMainWindow):
                 # Hand focus back to the editor so typing simply continues.
                 self.text_editor.widget().setFocus(Qt.OtherFocusReason)
 
+    def _sync_line_spacing_row(self) -> None:
+        """行距 belongs to the paragraph in the live editor; asked once per editor."""
+        row = getattr(self, "line_spacing_row", None)
+        if row is None:
+            return
+        proxy = getattr(self, "text_editor", None)
+        editor = proxy.widget() if proxy else None
+        if editor is not getattr(self, "_line_spacing_editor", None):
+            self._line_spacing_editor = editor
+            ask = getattr(getattr(self, "controller", None), "line_spacing_at", None)
+            run_id = getattr(self, "editing_target_span_id", None)
+            spacing = None
+            if (
+                editor is not None
+                and callable(ask)
+                and run_id
+                and getattr(self, "editing_target_mode", None) == "paragraph"
+                and getattr(self, "editing_intent", "edit_existing") == "edit_existing"
+            ):
+                spacing = ask(self._editing_page_idx + 1, run_id)
+            row.show_spacing(spacing)
+        if editor is not None and not row.isHidden():
+            row.set_may_apply(not self._ensure_text_edit_manager().has_changes())
+
+    def _on_line_spacing_requested(self, multiple: float, connected: bool) -> None:
+        manager = self._ensure_text_edit_manager()
+        if not (self.text_editor and self.text_editor.widget()) or manager.has_changes():
+            return
+        request = (
+            self._editing_page_idx + 1, self.editing_target_span_id, multiple, connected,
+            getattr(self, "editing_session_id", None),
+        )
+        manager.finalize_text_edit(TextEditFinalizeReason.APPLY)  # nothing typed: it only closes
+        if not self.text_editor:
+            self.sig_set_line_spacing.emit(*request)
+
+    def _on_text_shift_clicked(self) -> None:
+        """"推開下方段落": apply the edit and move the paragraphs below it."""
+        if self.text_editor and self.text_editor.widget():
+            self._ensure_text_edit_manager().request_shift()
+            self._sync_text_apply_enabled()
+            if self.text_editor and self.text_editor.widget():
+                self.text_editor.widget().setFocus(Qt.OtherFocusReason)
+
     def _sync_text_apply_enabled(self) -> None:
         """Gate the inline Apply on a current-generation plan token, and show
         the current refusal (UI step 10)."""
         try:
             self._sync_text_refusal_state()
+            self._sync_line_spacing_row()
             button = getattr(self, "text_apply_btn", None)
             if button is None or not hasattr(button, "setEnabled"):
                 return
@@ -2538,6 +2799,11 @@ class PDFView(QMainWindow):
         offered = manager is not None and manager.rebuild_offered()
         button.setHidden(not offered)
         button.setEnabled(bool(offered))
+        shift = getattr(self, "text_shift_btn", None)
+        if shift is not None:
+            room = manager is not None and manager.shift_offered()
+            shift.setHidden(not room)
+            shift.setEnabled(bool(room))
         if editor is not None and hasattr(editor, "setToolTip"):
             editor.setToolTip(text)
 
@@ -2645,7 +2911,7 @@ class PDFView(QMainWindow):
             stacked.setCurrentWidget(page_info_card)
 
     def _update_status_bar(self):
-        """更新狀態列：已修改、模式、快捷鍵、頁/縮放；搜尋模式時顯示找到 X 個結果 • 按 Esc 關閉搜尋."""
+        """更新狀態列：已修改、模式、頁/縮放；搜尋模式時顯示找到 X 個結果 • 按 Esc 關閉搜尋."""
         if getattr(self, "_status_bar_override_message", None):
             self.status_bar.showMessage(self._status_bar_override_message)
             return
@@ -2664,7 +2930,6 @@ class PDFView(QMainWindow):
         if total > 0:
             parts.append(f"頁面 {cur + 1}/{total}")
         parts.append(f"縮放 {int(scale * 100)}%")
-        parts.append("Ctrl+K 快速指令")
         if getattr(self, "status_bar", None):
             self.status_bar.showMessage(" • ".join(parts))
 
@@ -2672,9 +2937,41 @@ class PDFView(QMainWindow):
         self._status_bar_override_message = message or None
         self._update_status_bar()
 
+    def vector_delete_progress(self, stage: int = 0, done: int = 0, total: int = 0) -> None:
+        """Paint immediately, including before synchronous planning. No nested event loop."""
+        bar = getattr(self, "_vector_progress", None)
+        if not stage:
+            if bar is not None:
+                bar.hide()
+            return
+        viewport = self.graphics_view.viewport()
+        if bar is None:
+            bar = self._vector_progress = QProgressBar(viewport)
+            bar.setAttribute(Qt.WA_TransparentForMouseEvents)
+            bar.setAlignment(Qt.AlignCenter)
+            bar.setStyleSheet(
+                "QProgressBar { background: #eef2fa; color: #14254a; border: 1px solid #7794ca; border-radius: 5px; }"
+                "QProgressBar::chunk { background: #a9caff; }"
+            )
+        width = min(360, viewport.width())
+        bar.setGeometry((viewport.width() - width) // 2, viewport.height() - 98, width, 32)
+        label = ("準備刪除向量物件", "寫入並驗證文件", "更新頁面")[stage - 1]
+        bar.setFormat(f"{stage}/3  {label}…" + (f"  {done}/{total}" if total > 0 else ""))
+        bar.setRange(0, 3)
+        bar.setValue(stage)
+        bar.show()
+        bar.raise_()
+        bar.repaint()
+
     def _show_toast(self, message: str, duration_ms: int = 1500, tone: str = "success") -> None:
         """Show a brief overlay toast message at the bottom-center of the viewport."""
-        toast = QLabel(message, self.graphics_view.viewport())
+        toast = QLabel(plain_text(message), self.graphics_view.viewport())
+        toast.setAttribute(Qt.WA_TransparentForMouseEvents)
+        if self.current_mode == "vector":
+            previous = getattr(self, "_vector_toast_label", None)
+            if previous is not None and shiboken6.isValid(previous):
+                previous.hide()
+            self._vector_toast_label = toast
         toast.setAlignment(Qt.AlignCenter)
         if tone == "error":
             background = "rgba(180,40,40,220)"
@@ -2688,6 +2985,11 @@ class PDFView(QMainWindow):
         )
         toast.adjustSize()
         vp = self.graphics_view.viewport()
+        room = max(1, vp.width() - 16)
+        if self.current_mode == "vector" and toast.width() > room:  # wrapped only then: a wrapping label sizes itself narrow
+            toast.setWordWrap(True)
+            toast.setFixedWidth(room)
+            toast.adjustSize()
         x = (vp.width() - toast.width()) // 2
         y = vp.height() - toast.height() - 24
         toast.move(x, y)
@@ -2704,7 +3006,9 @@ class PDFView(QMainWindow):
         self._show_toast(message, duration_ms=5000, tone="warning")
 
     def set_mode(self, mode: str):
-        mode = mode if mode in self._VALID_MODES else "browse"
+        self._ensure_object_selection_manager().bump_object_click_generation()  # H4
+        self.bump_interaction_epoch()
+        mode = mode if mode in self._VALID_MODES or (mode == "vector" and vector_edit_enabled()) else "browse"
         if mode == "text_edit":
             mode = "edit_text"
         if mode != "browse" and not self._heavy_panels_initialized:
@@ -2733,6 +3037,8 @@ class PDFView(QMainWindow):
                 # -- "assume success" is never the safe default here.
                 controller = getattr(self, "controller", None)
                 edit_result = result.edit_result
+                from view.text_editing import EditTextResult
+
                 if edit_result is EditTextResult.SUCCESS:
                     # A degraded commit already showed its warning notice —
                     # the plain success toast would contradict it (P0-C
@@ -2747,6 +3053,9 @@ class PDFView(QMainWindow):
         if self.current_mode == 'browse' and mode != 'browse':
             self._reset_browse_hover_cursor()
             self._clear_text_selection()
+        if self.current_mode == "vector" and mode != "vector":
+            self._ensure_vector_selection_manager().clear()
+            self.sig_vector_clear.emit(0)
         if self.current_mode != mode:
             # Object selection (frame, rotate handle, resize handles) is
             # mode-specific; carrying it across a mode switch leaves orphan
@@ -2765,6 +3074,7 @@ class PDFView(QMainWindow):
         if mode != 'edit_text':
             self._clear_hover_highlight()
             self._clear_all_block_outlines()
+            self.cancel_text_prewarm()
             self._outline_redraw_timer.stop()
             if _prev_mode == 'edit_text':
                 try:
@@ -2991,6 +3301,9 @@ class PDFView(QMainWindow):
         self.graphics_view.viewport().setFocus(Qt.ShortcutFocusReason)
 
     def _handle_escape(self) -> bool:
+        vector_selection = getattr(self, "_vector_sel_mgr", None)
+        if vector_selection is not None and vector_selection.cancel_drag():
+            return True
         if self._fullscreen_active:
             self.sig_toggle_fullscreen.emit()
             return True
@@ -3036,6 +3349,9 @@ class PDFView(QMainWindow):
 
     def update_undo_redo_tooltips(self, undo_tip: str, redo_tip: str) -> None:
         """更新復原/重做按鈕的 tooltip，顯示下一步操作描述。"""
+        # The descriptions embed a preview of PDF text; never let it render as markup.
+        undo_tip = plain_text(undo_tip)
+        redo_tip = plain_text(redo_tip)
         for action in (getattr(self, '_action_undo', None), getattr(self, '_action_undo_right', None)):
             if action:
                 action.setToolTip(undo_tip)
@@ -3073,6 +3389,8 @@ class PDFView(QMainWindow):
             self._update_page_counter()
             return
         self.sig_page_changed.emit(page_num - 1)
+        # A finished jump hands the keyboard back: a focused QLineEdit claims Ctrl+Z for its own text.
+        self._focus_page_canvas()
 
     def _handle_canvas_navigation_key(self, event) -> bool:
         if self.current_mode != "browse" or self.text_editor or self._is_scene_focus_within_editor():
@@ -3106,6 +3424,12 @@ class PDFView(QMainWindow):
         return True
 
     def keyPressEvent(self, event):
+        if (
+            event.key() in (Qt.Key_Home, Qt.Key_End)
+            and self.toolbar_tabs.tabBar().hasFocus()
+            and self._handle_canvas_navigation_key(event)
+        ):
+            return
         direction = self._tab_shortcut_direction(event.key(), event.modifiers())
         if direction and self._cycle_document_tab(direction):
             event.accept()
@@ -3116,6 +3440,14 @@ class PDFView(QMainWindow):
                 return
         if self.current_mode == 'browse' and event.matches(QKeySequence.Copy):
             if self._copy_selected_text_to_clipboard():
+                event.accept()
+                return
+        if self.current_mode == "vector" and event.key() == Qt.Key_O and event.modifiers() in (Qt.NoModifier, Qt.ShiftModifier):
+            if self._ensure_vector_selection_manager().select_overlaps(event.modifiers() == Qt.ShiftModifier):
+                event.accept()
+                return
+        if self.current_mode == "vector" and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            if self._ensure_vector_selection_manager().delete_pressed():  # consumed even when refused: never the object delete
                 event.accept()
                 return
         if self.current_mode in ('browse', 'objects', 'edit_text', 'text_edit') and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -3150,6 +3482,14 @@ class PDFView(QMainWindow):
         ):
             return self._handle_drag_drop_event(event)
         graphics_view = getattr(self, "graphics_view", None)
+        if (
+            graphics_view is not None
+            and obj is graphics_view
+            and event.type() == QEvent.KeyPress
+            and event.key() in (Qt.Key_Home, Qt.Key_End)
+            and self._handle_canvas_navigation_key(event)
+        ):
+            return True
         if graphics_view is not None and obj is graphics_view.viewport():
             if event.type() == QEvent.Resize:
                 self._position_text_action_bar()
@@ -3201,31 +3541,31 @@ class PDFView(QMainWindow):
         viewport = self.thumbnail_list.viewport()
         if viewport is None:
             return
-        total_w = max(1, self.thumbnail_list.width())
-        if total_w <= 1:
+        # The cell fills the VIEWPORT (the list width includes the frame and the
+        # vertical scrollbar; sizing from it overflowed into a horizontal
+        # scrollbar) and the icon follows the sidebar width with the page's own
+        # aspect ratio -- no height cap and no width cap, so a portrait page is
+        # never a narrow strip in a wide cell (to_Update line 10).
+        # viewport().width() is stale on a hidden list (it updates on show).
+        # The vertical bar is always on and always reserved: cell height
+        # follows cell width, so a width that changed when the bar appeared
+        # would toggle the bar back and forth at the boundary height.
+        viewport_w = self.thumbnail_list.contentsRect().width()
+        vbar = self.thumbnail_list.verticalScrollBar()
+        if vbar is not None:
+            viewport_w -= vbar.sizeHint().width()
+        if viewport_w <= 1:
             return
-        # Root cause note:
-        # The visible "gap" between thumbnails was mostly oversized per-item cell height
-        # (icon box too tall), not QListWidget spacing itself.
         spacing = 1
-        max_item_w = 280
-        available_w = max(120, total_w - 12)
-        item_w = min(available_w, max_item_w)
-        horizontal_margin = max(0, (available_w - item_w) // 2)
-        icon_w = max(96, item_w - 18)
-        # Match icon box height to actual thumbnail aspect ratio while capping
-        # portrait rows only in narrow sidebars. Without the cap, a narrow
-        # sidebar can show only two oversized thumbnails, leaving no practical
-        # in-panel drag target. Wide sidebars preserve the established larger
-        # preview scale.
+        item_w = max(80, viewport_w - 2 * spacing)
+        icon_w = max(64, item_w - _THUMBNAIL_CELL_PADDING_PX)
         aspect = self._thumbnail_icon_aspect_ratio()
-        uncapped_icon_h = max(88, int(icon_w * aspect))
-        icon_h = min(120, uncapped_icon_h) if item_w <= 260 else uncapped_icon_h
+        icon_h = max(48, int(icon_w * aspect))
         # Reserve only minimal label/padding area below the thumbnail.
         item_h = icon_h + 28
         self._thumbnail_layout_updating = True
         try:
-            self.thumbnail_list.setViewportMargins(horizontal_margin, 0, horizontal_margin, 0)
+            self.thumbnail_list.setViewportMargins(0, 0, 0, 0)
             self.thumbnail_list.setSpacing(spacing)
             self.thumbnail_list.setIconSize(QSize(icon_w, icon_h))
             grid_size = QSize(item_w, item_h)
@@ -3248,7 +3588,7 @@ class PDFView(QMainWindow):
         """Return representative thumbnail icon height/width ratio."""
         default_ratio = 0.75
         count = self.thumbnail_list.count() if getattr(self, "thumbnail_list", None) else 0
-        for i in range(min(count, 8)):
+        for i in range(min(count, _THUMBNAIL_ASPECT_PROBE_ROWS)):
             item = self.thumbnail_list.item(i)
             if item is None:
                 continue
@@ -3290,6 +3630,7 @@ class PDFView(QMainWindow):
 
     def update_thumbnail_batch(self, start_index: int, pixmaps: list[QPixmap]):
         """從 start_index 起更新一批縮圖的圖示。"""
+        probe_row_changed = False
         for i, pix in enumerate(pixmaps):
             row = start_index + i
             if row >= self.thumbnail_list.count():
@@ -3297,7 +3638,12 @@ class PDFView(QMainWindow):
             item = self.thumbnail_list.item(row)
             if item and not pix.isNull():
                 item.setIcon(QIcon(pix))
-        self._update_thumbnail_layout_metrics()
+                probe_row_changed = probe_row_changed or row < _THUMBNAIL_ASPECT_PROBE_ROWS
+        # Only the probe rows feed the layout (icon aspect ratio); re-laying every
+        # row after each one-page batch made a thumbnail pass O(n^2) (PITFALLS
+        # "Thumbnail list re-laid every row for each one-page batch").
+        if probe_row_changed:
+            self._update_thumbnail_layout_metrics()
 
     def renumber_thumbnail_labels(self, start_index: int, end_index: int) -> None:
         """Restore visible page-number labels after an internal row move."""
@@ -3353,7 +3699,7 @@ class PDFView(QMainWindow):
         ``clear_lost_session`` is called.
         """
         self.reset_document_view()
-        label = QLabel(message)
+        label = QLabel(plain_text(message))
         label.setObjectName("lostSessionNotice")
         label.setWordWrap(True)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -3445,7 +3791,10 @@ class PDFView(QMainWindow):
         mode = (getattr(model, "text_target_mode", "run") or "run").lower()
 
         targets: list[tuple[tuple[int, int], fitz.Rect]] = []
-        for target_idx, item in enumerate(self.controller.iter_text_targets(page_idx, mode)):
+        found = self.controller.lookup_text_targets(page_idx, mode)
+        if found is TEXT_LOOKUP_PENDING:
+            return []  # status only: no outlines while the page's text is analysed
+        for target_idx, item in enumerate(found):
             rect = fitz.Rect(getattr(item, "bbox", fitz.Rect()))
             if not rect.is_empty:
                 targets.append(((page_idx, target_idx), rect))
@@ -3861,6 +4210,7 @@ class PDFView(QMainWindow):
             cy = y + h / 2
             self.graphics_view.centerOn(QPointF(cx, cy))
             if page_idx != self.current_page:
+                self.bump_interaction_epoch()  # a page change by navigation ends a held press
                 self.current_page = page_idx
                 self._on_current_page_switched()
             self._sync_thumbnail_selection()
@@ -3875,6 +4225,7 @@ class PDFView(QMainWindow):
         """更新連續場景中某一頁的 pixmap。"""
         if page_idx < 0 or page_idx >= len(self.page_items) or pix.isNull():
             return
+        self._drop_page_region(page_idx)
         self.page_items[page_idx].setPixmap(pix)
         self.page_items[page_idx].setTransform(QTransform())
         self._maybe_refresh_editor_mask_for_page(page_idx)
@@ -3883,18 +4234,59 @@ class PDFView(QMainWindow):
         """更新連續場景中某一頁的 pixmap，必要時以 item transform 放大低解析度預覽。"""
         if page_idx < 0 or page_idx >= len(self.page_items) or pix.isNull():
             return
+        self._drop_page_region(page_idx)
         self.page_items[page_idx].setPixmap(pix)
         scale_factor = max(0.1, float(target_scale)) / max(0.1, float(rendered_scale))
         self.page_items[page_idx].setTransform(QTransform.fromScale(scale_factor, scale_factor))
         self._maybe_refresh_editor_mask_for_page(page_idx)
+
+    def visible_page_box(self, page_idx: int) -> tuple[float, float, float, float] | None:
+        """The part of a page of the continuous scene that is on screen: x0, y0, x1, y1 from the page's corner."""
+        if not self.continuous_pages or not 0 <= page_idx < len(self.page_items):
+            return None
+        shown = self.graphics_view.mapToScene(self.graphics_view.viewport().rect()).boundingRect()
+        x, y = self._page_scene_x(page_idx), self._page_scene_y(page_idx)
+        return (shown.left() - x, shown.top() - y, shown.right() - x, shown.bottom() - y)
+
+    def show_page_region(self, page_idx: int, pix: QPixmap, left: float, top: float,
+                         page_size: tuple[float, float]) -> None:
+        """Lay sharp pixels over one part of a page until the full page arrives.
+
+        ``left``/``top`` count from the page's corner, ``page_size`` is the size the full page will have, in scene
+        units.  The item sits directly above its page item and below everything else of the scene; it goes with the
+        page's next pixmap or with the scene."""
+        if not self.continuous_pages or not 0 <= page_idx < len(self.page_items) or pix.isNull():
+            return
+        self._drop_page_region(page_idx)
+        page_item = self.page_items[page_idx]
+        # The preview's size is rounded before it is scaled up: beside the sharp part it could reach past the page.
+        preview = page_item.pixmap().deviceIndependentSize()
+        page_item.setTransform(QTransform.fromScale(page_size[0] / preview.width(), page_size[1] / preview.height()))
+        item = self.scene.addPixmap(pix)
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setPos(page_item.pos() + QPointF(left, top))
+        item.stackBefore(self.page_items[0])  # below every item of the scene, pages too ...
+        page_item.stackBefore(item)  # ... but above its own page (pages do not overlap)
+        # Entries of a rebuilt scene name deleted items: forget them here.
+        self._page_regions = {page: old for page, old in getattr(self, "_page_regions", {}).items()
+                              if shiboken6.isValid(old)} | {page_idx: item}
+
+    def _drop_page_region(self, page_idx: int) -> None:
+        item = getattr(self, "_page_regions", {}).pop(page_idx, None)
+        if item is not None and shiboken6.isValid(item) and item.scene() is self.scene:
+            self.scene.removeItem(item)
 
     def initialize_continuous_placeholders(
         self,
         page_sizes: list[tuple[float, float]],
         scale: float,
         initial_page_idx: int = 0,
+        keep_pending_object_click: bool = False,
     ) -> None:
-        """Create full-document scene geometry immediately using lightweight placeholders."""
+        """Create full-document scene geometry immediately using lightweight placeholders.
+
+        ``keep_pending_object_click`` is set by a zoom rebuild only: the selection overlay is
+        still dropped, but a click awaiting its page analysis survives (H4, D3)."""
         if self.text_editor:
             # UI step 9: scene.clear() below cannot keep an editor.
             self._finalize_text_edit(TextEditFinalizeReason.SCENE_REBUILD)
@@ -3902,7 +4294,7 @@ class PDFView(QMainWindow):
         self._reset_browse_hover_cursor()
         self._clear_text_selection()
         # F15-1: a scene rebuild drops the object selection (see reset_document_view).
-        self._clear_object_selection()
+        self._clear_object_selection(keep_pending_click=keep_pending_object_click)
         self._cancel_active_drawing_interactions()
         self._disconnect_scroll_handler()
         self._detach_text_editor_before_scene_clear()
@@ -3958,6 +4350,57 @@ class PDFView(QMainWindow):
         end = min(len(self.page_y_positions) - 1, end)
         return (start, end)
 
+    def prepare_single_page_render(self, page_idx: int) -> None:
+        """Retain a same-page preview and editor; finalize only for navigation."""
+        item = self._current_single_page_item(page_idx)
+        if item is not None:
+            previous_scale = self._single_page_render_scale
+            item.setTransform(QTransform.fromScale(self.scale / previous_scale,
+                                                   self.scale / previous_scale))
+            self.graphics_view.setSceneRect(item.sceneBoundingRect())
+            self._render_scale = self.scale
+            self._update_page_counter()
+            self._update_status_bar()
+            return
+        if self.current_page == page_idx and not self.page_items:
+            # Already prepared, even if the first image has not arrived yet.
+            # Reissuing/save/DPR changes must not finalize newly typed input.
+            self._render_scale = self.scale
+            self._update_page_counter()
+            self._update_status_bar()
+            return
+        self.display_page(page_idx, QPixmap())
+        self.current_page = page_idx
+        self._render_scale = self.scale
+        self._update_page_counter()
+        self._update_status_bar()
+
+    def _current_single_page_item(self, page_idx: int):
+        item = getattr(self, '_single_page_item', None)
+        if (self.current_page == page_idx and item is not None
+                and shiboken6.isValid(item) and item.scene() is self.scene):
+            return item
+        return None
+
+    def present_single_page_render(self, page_idx: int, pix: QPixmap, highlight_rect=None) -> None:
+        """Replace pixels without destroying a same-page editor or selection."""
+        item = self._current_single_page_item(page_idx)
+        if item is None:
+            # Preparation already owns navigation/finalization. A user may have
+            # started an editor while IPC was pending; delivery must not clear it.
+            if self.current_page != page_idx:
+                return
+            item = self.scene.addPixmap(pix)
+            item.setTransformationMode(Qt.SmoothTransformation)
+            self._single_page_item = item
+        item.setPixmap(pix)
+        item.setTransform(QTransform())
+        self._single_page_render_scale = self.scale
+        self._render_scale = self.scale
+        self.graphics_view.setSceneRect(item.sceneBoundingRect())
+        if highlight_rect:
+            self.show_search_highlight(page_idx, highlight_rect)
+
     def display_page(self, page_num: int, pix: QPixmap, highlight_rect: fitz.Rect = None):
         keeps_scene = bool(not pix.isNull() and self.continuous_pages and self.page_items)
         if self.text_editor and not keeps_scene:
@@ -3969,31 +4412,21 @@ class PDFView(QMainWindow):
             # pixmap -- the editor survives it, so it is NOT finalized there
             # (a search jump no longer discards or commits the input).
             self._finalize_text_edit(TextEditFinalizeReason.SCENE_REBUILD)
+        if not keeps_scene:
+            self.bump_interaction_epoch()  # the displayed page is replaced: a held press is stale
         self._clear_text_selection()
         if keeps_scene:
             # 連續模式：update_page_in_scene 不清場景，hover item 仍有效，不需重置
             self.update_page_in_scene(page_num, pix)
             self.scroll_to_page(page_num)
             if highlight_rect:
-                if isinstance(highlight_rect, fitz.Quad):
-                    bounding_rect = highlight_rect.rect
-                else:
-                    bounding_rect = highlight_rect
-                scene_rect = self._doc_rect_to_scene_rect(page_num, bounding_rect)
-                temp_rect_item = self.scene.addRect(
-                    scene_rect,
-                    QPen(QColor("red"), 2),
-                )
-                temp_rect_item.setZValue(_SEARCH_HIGHLIGHT_Z)
-                cx = scene_rect.center().x()
-                cy = scene_rect.center().y()
-                self.graphics_view.centerOn(QPointF(cx, cy))
-                call_later(self, 1500, lambda: self.scene.removeItem(temp_rect_item) if temp_rect_item.scene() else None)
+                self.show_search_highlight(page_num, highlight_rect)
             return
         # 單頁模式重建場景：同樣需要先清除 hover item 引用，避免懸空指標
         self._clear_hover_highlight()
         self._reset_browse_hover_cursor()
         self._detach_text_editor_before_scene_clear()
+        self._single_page_item = None
         self.scene.clear()
         self.page_items.clear()
         self.page_x_positions.clear()
@@ -4002,6 +4435,9 @@ class PDFView(QMainWindow):
         if pix.isNull():
             return
         single_item = self.scene.addPixmap(pix)
+        self._single_page_item = single_item
+        self._single_page_render_scale = self.scale
+        self._render_scale = self.scale
         single_item.setTransformationMode(Qt.SmoothTransformation)
         self.current_page = page_num
         self.graphics_view.setSceneRect(self.scene.itemsBoundingRect())
@@ -4009,13 +4445,41 @@ class PDFView(QMainWindow):
             if isinstance(highlight_rect, fitz.Quad):
                 bounding_rect = highlight_rect.rect
             else:
-                bounding_rect = highlight_rect
+                bounding_rect = fitz.Rect(highlight_rect)
+            # highlight_rect is in PDF points; the single-page pixmap was
+            # rendered at self.scale.
+            bounding_rect = bounding_rect * fitz.Matrix(self.scale, self.scale)
             temp_rect_item = self.scene.addRect(bounding_rect.x0, bounding_rect.y0, bounding_rect.width, bounding_rect.height, QPen(QColor("red"), 2))
             temp_rect_item.setZValue(_SEARCH_HIGHLIGHT_Z)
             center_x = (bounding_rect.x0 + bounding_rect.x1) / 2
             center_y = (bounding_rect.y0 + bounding_rect.y1) / 2
             self.graphics_view.centerOn(QPointF(center_x, center_y))
-            call_later(self, 1500, lambda: self.scene.removeItem(temp_rect_item) if temp_rect_item.scene() else None)
+            self._expire_search_highlight(temp_rect_item)
+
+    def _expire_search_highlight(self, item) -> None:
+        # The scene may have been cleared while this owner-scoped timer waits.
+        call_later(self, 1500, lambda: self.scene.removeItem(item)
+                   if shiboken6.isValid(item) and item.scene() is self.scene else None)
+
+    def show_search_highlight(self, page_idx: int, highlight_rect) -> None:
+        """Highlight a hit without replacing pixels or finalizing the editor."""
+        if not highlight_rect:
+            return
+        if self.continuous_pages and not 0 <= page_idx < len(self.page_items):
+            return
+        if not self.continuous_pages and self._current_single_page_item(page_idx) is None:
+            return
+        self._clear_text_selection()
+        bounding_rect = highlight_rect.rect if isinstance(highlight_rect, fitz.Quad) else fitz.Rect(highlight_rect)
+        if self.continuous_pages:
+            scene_rect = self._doc_rect_to_scene_rect(page_idx, bounding_rect)
+        else:
+            scene_rect = QRectF(bounding_rect.x0 * self.scale, bounding_rect.y0 * self.scale,
+                                bounding_rect.width * self.scale, bounding_rect.height * self.scale)
+        item = self.scene.addRect(scene_rect, QPen(QColor("red"), 2))
+        item.setZValue(_SEARCH_HIGHLIGHT_Z)
+        self.graphics_view.centerOn(scene_rect.center())
+        self._expire_search_highlight(item)
 
     def _on_thumbnail_clicked(self, item):
         row = self.thumbnail_list.row(item)
@@ -4271,6 +4735,9 @@ class PDFView(QMainWindow):
     def _mouse_press(self, event):
         self._settle_lost_grip_drag()  # SEQ-2: the grip owns its press, so a viewport press is a new gesture
         viewport_pos = self._event_viewport_pos(event)
+        # H4 / H23: ANY newer press (left, right, middle, an autopan-ending one) makes a pending
+        # object click stale; only scroll and zoom keep it (they are not presses).
+        self._ensure_object_selection_manager().bump_object_click_generation()
         if getattr(self, "_autopan_active", False):
             button = event.button()
             self._exit_autopan()
@@ -4284,6 +4751,8 @@ class PDFView(QMainWindow):
             event.accept()
             return
         scene_pos = self._event_scene_pos(event)
+        if self.current_mode == "vector" and self._ensure_vector_selection_manager().handle_press(event, scene_pos):
+            return
         if event.button() == Qt.LeftButton:
             if self.current_mode == "browse":
                 annotation = self._annotation_at_scene_pos(scene_pos)
@@ -4351,49 +4820,21 @@ class PDFView(QMainWindow):
                     event.accept()
                     return
                 page_idx, doc_point = self._scene_pos_to_page_and_doc_point(scene_pos)
+                object_mgr = self._ensure_object_selection_manager()
                 try:
-                    object_info = self.controller.get_object_info_at_point(page_idx + 1, doc_point)
+                    object_info = object_mgr._lookup_object(page_idx + 1, doc_point)
                 except Exception:
                     object_info = None
-                if object_info is not None:
-                    allowed_kinds = ("rect", "image", "native_image") if self.current_mode == "objects" else ("textbox",)
-                    if getattr(object_info, "object_kind", None) in allowed_kinds:
-                        if not hasattr(self, "_selected_object_infos") or self._selected_object_infos is None:
-                            self._selected_object_infos = {}
-                        if not hasattr(self, "_selected_object_page_idx"):
-                            self._selected_object_page_idx = None
-
-                        additive = bool(event.modifiers() & Qt.ShiftModifier)
-
-                        if self._selected_object_page_idx is not None and int(self._selected_object_page_idx) != int(page_idx):
-                            # Same-page only: selecting on a different page resets the set.
-                            self._selected_object_infos = {}
-                        self._selected_object_page_idx = int(page_idx)
-
-                        object_id = str(getattr(object_info, "object_id", ""))
-                        if additive and object_id:
-                            if object_id in self._selected_object_infos:
-                                self._selected_object_infos.pop(object_id, None)
-                            else:
-                                self._selected_object_infos[object_id] = object_info
-                        else:
-                            self._selected_object_infos = {object_id: object_info} if object_id else {}
-
-                        # Selection visuals and handles are single-select only in this tranche.
-                        if len(self._selected_object_infos) == 1:
-                            self._clear_text_selection()
-                            self._select_object(object_info)
-                        else:
-                            self._clear_text_selection()
-                            self._selected_object_info = None
-                        self._clear_text_selection()
-                        try:
-                            self._object_drag_start_doc_rects = {
-                                str(info.object_id): fitz.Rect(info.bbox) for info in self._selected_object_infos.values()
-                            }
-                        except Exception:
-                            self._object_drag_start_doc_rects = None
-                        self._object_drag_preview_rects = None
+                additive = bool(event.modifiers() & Qt.ShiftModifier)
+                if object_info is OBJECT_LOOKUP_PENDING and self.current_mode == "objects":
+                    # H4: keep the click as data; the controller answers it when the page's
+                    # table analysis ends.  Text-edit mode never selects a table, so there the
+                    # press falls through to the normal text-edit flow.
+                    object_mgr._store_pending_object_click(page_idx + 1, doc_point.x, doc_point.y, additive)
+                    event.accept()
+                    return
+                if object_info is not None and object_info is not OBJECT_LOOKUP_PENDING:
+                    if object_mgr._apply_object_hit(page_idx, object_info, additive):
                         can_free_rotate = self._supports_free_rotate(object_info)
                         hits_rotate_handle = can_free_rotate and self._point_hits_object_rotate_handle(scene_pos)
                         self._object_drag_pending = not hits_rotate_handle
@@ -4409,13 +4850,26 @@ class PDFView(QMainWindow):
             if self.current_mode == 'browse':
                 page_idx, doc_point = self._scene_pos_to_page_and_doc_point(scene_pos)
                 try:
-                    info = self.controller.get_text_info_at_point(
+                    info = self.controller.lookup_text_at_point(
                         page_idx + 1,
                         doc_point,
                         allow_fallback=False,
                     )
                 except Exception:
                     info = None
+                if info is TEXT_LOOKUP_PENDING:
+                    # Text or empty page is not known yet: hold the drag until the index is ready.
+                    self._clear_text_selection()
+                    self._pending_text_click = PendingTextClick(
+                        page_num=page_idx + 1,
+                        x=float(doc_point.x),
+                        y=float(doc_point.y),
+                        mode="browse",
+                        generation=self._text_click_generation,
+                    )
+                    self._ensure_text_selection_manager().hold_pending_drag(self._pending_text_click, event)
+                    event.accept()
+                    return
                 if info:
                     self._start_text_selection(scene_pos, page_idx)
                     event.accept()
@@ -4469,37 +4923,32 @@ class PDFView(QMainWindow):
                 self._clear_hover_highlight()
                 page_idx, doc_point = self._scene_pos_to_page_and_doc_point(scene_pos)
                 try:
-                    info = self.controller.get_text_info_at_point(
+                    info = self.controller.lookup_text_at_point(
                         page_idx + 1,
                         doc_point,
                         allow_fallback=True,
                     )
+                    if info is TEXT_LOOKUP_PENDING:
+                        # D-A6-9 / Q5: kept as data; the controller answers it when the page's
+                        # text index is ready, if nothing newer happened (generation).
+                        self._pending_text_click = PendingTextClick(
+                            page_num=page_idx + 1,
+                            x=float(doc_point.x),
+                            y=float(doc_point.y),
+                            mode=str(self.current_mode),
+                            generation=self._text_click_generation,
+                        )
+                        event.accept()
+                        return
                     if info:
                         # Open the editor on press, not on release: deferring to
                         # mouse-release relies on pending drag state surviving the
                         # gesture, which a prior cancel/apply cycle can clear,
                         # silently missing the reopen.
-                        self.editing_font_name = info.font
-                        self.editing_color = info.color
-                        self.editing_original_text = info.target_text
-                        self._editing_page_idx = page_idx
-                        self._pending_text_info = None
-                        self._drag_pending = False
-                        self._drag_active = False
-                        self._text_edit_drag_state = TextEditDragState.IDLE
-                        self._drag_start_scene_pos = None
-                        self._drag_editor_start_pos = None
-                        self._create_text_editor(
-                            info.target_bbox,
-                            info.target_text,
-                            info.font,
-                            info.size,
-                            info.color,
-                            info.rotation,
-                            info.target_span_id,
-                            getattr(info, "target_mode", "run"),
-                            source_ref=getattr(info, "source_ref", None),
-                        )
+                        self._open_editor_from_hit(page_idx, info)
+                        event.accept()
+                        return
+                    if self._offer_ocr_rewrite(page_idx, doc_point):
                         event.accept()
                         return
                 except Exception as e:
@@ -4531,6 +4980,8 @@ class PDFView(QMainWindow):
             event.accept()
             return
         scene_pos = self._event_scene_pos(event)
+        if self.current_mode == "vector" and self._ensure_vector_selection_manager().handle_move(event, scene_pos):
+            return
         if (
             getattr(self, "_note_marker_drag_state", None) is not None
             and event.buttons() & Qt.LeftButton
@@ -4662,6 +5113,11 @@ class PDFView(QMainWindow):
                 self._update_text_selection(scene_pos)
                 event.accept()
                 return
+            if self._pending_text_click is not None and self._ensure_text_selection_manager().follow_pending_drag(
+                event, scene_pos
+            ):
+                event.accept()
+                return
             if event.buttons() & Qt.LeftButton:
                 self._reset_browse_hover_cursor()
             else:
@@ -4755,12 +5211,13 @@ class PDFView(QMainWindow):
                 self._reset_browse_hover_cursor()
                 return
             page_idx, doc_point = self._scene_pos_to_page_and_doc_point(scene_pos)
-            info = self.controller.get_text_info_at_point(
+            info = self.controller.lookup_text_at_point(
                 page_idx + 1,
                 doc_point,
                 allow_fallback=False,
+                replay=False,  # a hover never takes over a press's replay ownership
             )
-            if info:
+            if info is not TEXT_LOOKUP_PENDING and info:
                 if not self._browse_text_cursor_active:
                     self.graphics_view.viewport().setCursor(Qt.IBeamCursor)
                     self._browse_text_cursor_active = True
@@ -5074,8 +5531,125 @@ class PDFView(QMainWindow):
     def _resolve_object_info_for_context_menu_pos(self, *args, **kwargs):
         return self._ensure_object_selection_manager()._resolve_object_info_for_context_menu_pos(*args, **kwargs)
 
+    def resolve_pending_object_click(self, page_num: int) -> None:
+        self._ensure_object_selection_manager().resolve_pending_object_click(page_num)
+
+    def drop_pending_object_click(self, page_num: int | None = None) -> None:
+        self._ensure_object_selection_manager().drop_pending_object_click(page_num)
+
     def _clear_object_selection(self, *args, **kwargs):
+        if not kwargs.get("keep_pending_click", args[0] if args else False):
+            self.bump_interaction_epoch()  # document/tab/structural change; a zoom rebuild keeps it
+            self.cancel_text_prewarm()
         return self._ensure_object_selection_manager()._clear_object_selection(*args, **kwargs)
+
+    def _arm_interaction_epoch_filter(self, armed: bool) -> None:
+        """Install or remove the application-level interaction-epoch filter (idempotent)."""
+        if armed == self._interaction_epoch_filter_armed:
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        if armed:
+            app.installEventFilter(self._interaction_epoch_filter)
+        else:
+            app.removeEventFilter(self._interaction_epoch_filter)
+        self._interaction_epoch_filter_armed = armed
+
+    def bump_interaction_epoch(self) -> None:
+        """Any newer press, mode change, tab/document change or finalize makes a pending
+        text-edit press stale (D-A6-9); scroll and zoom do not."""
+        self._text_click_generation += 1
+        self._pending_text_click = None
+
+    def resolve_pending_text_click(self, page_num: int) -> None:
+        """Controller -> View: the page's text index is ready; answer the stored press if it is
+        still current (same generation, mode and page) by looking up again."""
+        pending = self._pending_text_click
+        if pending is None or pending.page_num != int(page_num):
+            return
+        if pending.generation != self._text_click_generation or pending.mode != self.current_mode:
+            self._pending_text_click = None  # stale: never replayed
+            return
+        if pending.mode == "browse":
+            self._pending_text_click = None
+            self._ensure_text_selection_manager().resolve_pending_drag(pending)
+            return
+        if self.text_editor:
+            self._pending_text_click = None  # an editor is active: leave its target and input alone
+            return
+        try:
+            info = self.controller.lookup_text_at_point(
+                pending.page_num, fitz.Point(pending.x, pending.y), allow_fallback=True
+            )
+        except Exception as exc:
+            logger.error("pending text press lookup failed: %s", exc)
+            info = None
+        if info is TEXT_LOOKUP_PENDING:
+            return  # still waiting
+        self._pending_text_click = None
+        if info:
+            try:
+                self._open_editor_from_hit(pending.page_num - 1, info)
+            except Exception as exc:
+                logger.error(f"開啟編輯框失敗: {exc}")
+        else:
+            self._offer_ocr_rewrite(pending.page_num - 1, fitz.Point(pending.x, pending.y))
+
+    def _ocr_text_at(self, page_idx: int, doc_point: fitz.Point):
+        lookup = getattr(getattr(self, "controller", None), "ocr_text_at", None)
+        return lookup(page_idx + 1, doc_point) if callable(lookup) else None
+
+    def _offer_ocr_rewrite(self, page_idx: int, doc_point: fitz.Point) -> bool:
+        """An edit-mode press that hit no text of the page: OCR text there opens its dialog, after the press returned."""
+        hit = self._ocr_text_at(page_idx, doc_point)
+        if hit is None:
+            return False
+        call_later(self, 0, lambda: self._ask_ocr_rewrite(hit))
+        return True
+
+    def _ask_ocr_rewrite(self, hit) -> None:
+        """OCR text is invisible and belongs to the scan under it, so it is rewritten in a dialog and never dragged."""
+        text, ok = QInputDialog.getText(
+            self, "改寫 OCR 文字", "修正辨識結果（畫面不會改變，只影響搜尋與複製）。\n留空會移除這一行。此修改無法用 Ctrl+Z 復原。",
+            QLineEdit.Normal, hit.text,
+        )
+        if ok:
+            self.sig_rewrite_ocr_text.emit(hit, text)
+
+    def drop_pending_text_click(self, page_num: int | None = None) -> None:
+        """End the index wait, preserving a current browse gesture as a hand drag."""
+        pending = self._pending_text_click
+        if pending is None or (page_num is not None and pending.page_num != int(page_num)):
+            return
+        if pending.mode == self.current_mode == "browse" and pending.generation == self._text_click_generation:
+            self._ensure_text_selection_manager().pan_pending_drag(pending)
+            return
+        self._pending_text_click = None
+
+    def _open_editor_from_hit(self, page_idx: int, info) -> None:
+        """Open the text editor on a text-edit press's hit (press path and pending replay)."""
+        self.editing_font_name = info.font
+        self.editing_color = info.color
+        self.editing_original_text = info.target_text
+        self._editing_page_idx = page_idx
+        self._pending_text_info = None
+        self._drag_pending = False
+        self._drag_active = False
+        self._text_edit_drag_state = TextEditDragState.IDLE
+        self._drag_start_scene_pos = None
+        self._drag_editor_start_pos = None
+        self._create_text_editor(
+            info.target_bbox,
+            info.target_text,
+            info.font,
+            info.size,
+            info.color,
+            info.rotation,
+            info.target_span_id,
+            getattr(info, "target_mode", "run"),
+            source_ref=getattr(info, "source_ref", None),
+        )
 
     def _select_object(self, *args, **kwargs):
         return self._ensure_object_selection_manager()._select_object(*args, **kwargs)
@@ -5448,6 +6022,23 @@ class PDFView(QMainWindow):
     def _text_selection_extra_rect_items(self, value):
         self._ensure_text_selection_manager()._text_selection_extra_rect_items = value
 
+    def _ensure_vector_selection_manager(self) -> VectorSelectionManager:
+        mgr = getattr(self, "_vector_sel_mgr", None)
+        if mgr is None:
+            mgr = VectorSelectionManager(self)
+            self._vector_sel_mgr = mgr
+        return mgr
+
+    def show_vector_selection(
+        self, page_num: int, token: int, bbox, count: int, supports_delete: bool, movable=None,
+    ) -> None:
+        """The controller's answer to a vector click: what is selected now (visual page coordinates).  ``movable``
+        (a ``VectorGeometry``) is the part a drag moves; ``None`` = the selection cannot be dragged."""
+        self._ensure_vector_selection_manager().set_selection(page_num, token, bbox, count, supports_delete, movable)
+
+    def clear_vector_selection(self) -> None:
+        self._ensure_vector_selection_manager().clear()
+
     def _ensure_object_selection_manager(self) -> ObjectSelectionManager:
         mgr = getattr(self, "_obj_sel_mgr", None)
         if mgr is None:
@@ -5513,57 +6104,104 @@ class PDFView(QMainWindow):
         model = getattr(getattr(self, "controller", None), "model", None)
         if model is None or not getattr(model, "doc", None):
             return
-        mode = getattr(model, "text_target_mode", "run")
-        prewarm_only = (
-            getattr(self, "current_mode", "browse") == "edit_text" and mode != "paragraph"
-        )
-
+        self.cancel_text_prewarm()  # every pass (also a mode exit) ends the older chain
+        if getattr(self, "current_mode", "browse") != "edit_text":
+            return
         try:
             start_page, end_page = self.visible_page_range(prefetch=0)
         except Exception:
             return
         if start_page > end_page:
             return
-        if prewarm_only:
-            # Run mode draws no persistent outlines, but this pass (edit-mode
-            # entry / debounced viewport change) is still where the visible
-            # pages' text index gets built -- in ITS OWN event.  Skipping it
-            # left the build to the first hover, which then paid index build
-            # + source-run grouping in one GUI event (critique step 12: the
-            # shipped "run" default, HVAC p6 cold click 222/294 ms).
-            for page_idx in range(int(start_page), int(end_page) + 1):
-                try:
-                    self.controller.ensure_page_index_built(page_idx + 1)
-                except Exception:
-                    continue
+        # This pass (edit-mode entry / debounced viewport change) is where the visible pages' text
+        # index gets built -- in ITS OWN event, never the first hover's (critique step 12).
+        # A6.6: one page per event-loop slot for run AND paragraph mode, never a blocking ensure or
+        # a lookup of every visible page at once: a child-routed page only gets a background job
+        # (request_page_index), an inline one builds in its own slot, and paragraph outlines are
+        # drawn page by page as each page is ready.  A prewarm that ends without an index (the
+        # child failed, no headroom) has no click owner and is NOT retried: the page stays
+        # non-clean until a gesture requests it (failed keys make that gesture build inline).
+        self._prewarm_stamp = self._prewarm_stamp_now()
+        self._prewarm_step(
+            self._prewarm_generation, list(range(int(start_page), int(end_page) + 1)), first=True
+        )
+
+    def cancel_text_prewarm(self) -> None:
+        """End the queued prewarm chain and any queued ready-redraw (tab/document change, zoom or
+        scene rebuild, mode exit, a newer pass)."""
+        self._prewarm_generation = getattr(self, "_prewarm_generation", 0) + 1
+
+    def _prewarm_stamp_now(self) -> tuple:
+        model = getattr(getattr(self, "controller", None), "model", None)
+        return (id(getattr(model, "doc", None)), getattr(model, "handle_generation", None))
+
+    def _draw_page_outlines(self, page_idx: int, mode: str) -> None:
+        """Paragraph-mode outlines of ONE ready page (run mode draws none)."""
+        if mode != "paragraph":
             return
-
-        outline_pen = QPen(QColor(90, 130, 190, 90), 1)
-        if mode == "paragraph":
-            outline_pen = QPen(QColor(147, 197, 253, 170), 1)
-            outline_pen.setStyle(Qt.DashLine)
+        outline_pen = QPen(QColor(147, 197, 253, 170), 1)
+        outline_pen.setStyle(Qt.DashLine)
         outline_brush = QBrush(Qt.NoBrush)
-
-        for page_idx in range(int(start_page), int(end_page) + 1):
-            try:
-                self.controller.ensure_page_index_built(page_idx + 1)
-            except Exception:
+        try:
+            candidates = self.controller.lookup_text_targets(page_idx, mode, blocks_fallback=True)
+        except Exception:
+            return
+        if candidates is TEXT_LOOKUP_PENDING:
+            return  # status only: this page draws no outlines while its text is analysed
+        for idx, item in enumerate(candidates):
+            rect = getattr(item, "bbox", None) or getattr(item, "rect", None)
+            if rect is None:
                 continue
+            scene_rect = self._doc_rect_to_scene_rect(page_idx, fitz.Rect(rect))
+            outline_item = self.scene.addRect(scene_rect, outline_pen, outline_brush)
+            outline_item.setZValue(6)
+            self._block_outline_items[(int(page_idx), int(idx))] = outline_item
 
-            candidates = self.controller.iter_text_targets(page_idx, mode, blocks_fallback=True)
+    def _prewarm_step(self, generation: int, pages: list[int], first: bool = False) -> None:
+        """Ask for the next visible page's text index (paragraph mode: and draw it once ready),
+        then chain the rest in the next slot.  A newer pass, a mode change, another tab/document
+        handle or a page that left the viewport ends or skips the work."""
+        if (
+            generation != getattr(self, "_prewarm_generation", 0)
+            or getattr(self, "current_mode", "") != "edit_text"
+            or getattr(self, "_prewarm_stamp", None) != self._prewarm_stamp_now()
+        ):
+            return
+        if not first and pages:
+            page_idx = pages.pop(0)
+            try:
+                start_page, end_page = self.visible_page_range(prefetch=0)
+                if int(start_page) <= page_idx <= int(end_page):
+                    ready = self.controller.request_page_index(page_idx + 1)
+                    mode = getattr(self.controller.model, "text_target_mode", "run")
+                    if ready and mode == "paragraph" and not any(k[0] == page_idx for k in self._block_outline_items):
+                        self._draw_page_outlines(page_idx, mode)
+            except Exception:
+                logger.debug("prewarm of page %s failed", page_idx + 1)
+        if pages:
+            call_later(self, 0, lambda g=generation, p=pages: self._prewarm_step(g, p))
 
-            def _bbox(item):
-                return getattr(item, "bbox", None) or getattr(item, "rect", None)
+    def on_text_index_ready(self, page_num: int) -> None:
+        """Controller -> View: a page's text index was installed; a visible page's outlines are
+        redrawn from it, ONE redraw per event-loop slot however many pages become ready in it.
+        Only Edit Text draws edit outlines: a late ready in Browse changes nothing."""
+        if getattr(self, "current_mode", "browse") != "edit_text":
+            return
+        try:
+            start_page, end_page = self.visible_page_range(prefetch=0)
+        except Exception:
+            return
+        if not int(start_page) <= int(page_num) - 1 <= int(end_page):
+            return
+        if getattr(self, "_ready_redraw_queued", False):
+            return
+        self._ready_redraw_queued = True
+        call_later(self, 0, self._flush_ready_redraw)
 
-            for idx, item in enumerate(candidates):
-                rect = _bbox(item)
-                if rect is None:
-                    continue
-                scene_rect = self._doc_rect_to_scene_rect(page_idx, fitz.Rect(rect))
-                outline_item = self.scene.addRect(scene_rect, outline_pen, outline_brush)
-                outline_item.setZValue(6)
-                key = (int(page_idx), int(idx))
-                self._block_outline_items[key] = outline_item
+    def _flush_ready_redraw(self) -> None:
+        self._ready_redraw_queued = False
+        if getattr(self, "current_mode", "browse") == "edit_text":
+            self._draw_all_block_outlines()
 
     def _clear_all_block_outlines(self) -> None:
         """Remove all persistent block outline items from the scene."""
@@ -5576,7 +6214,9 @@ class PDFView(QMainWindow):
         self._hover_hidden_outline_key = None
 
     def _schedule_outline_redraw(self, *args) -> None:
-        """Debounce outline redraws driven by scroll/zoom signals (80 ms collapse window)."""
+        """Debounce outline redraws driven by scroll/zoom signals (80 ms collapse window).  The
+        queued prewarm slots of the old viewport end now, not at the redraw."""
+        self.cancel_text_prewarm()
         self._outline_redraw_timer.start(80)
 
     def _update_hover_highlight(self, scene_pos: QPointF) -> None:
@@ -5586,8 +6226,8 @@ class PDFView(QMainWindow):
                 self._clear_hover_highlight()
                 return
             page_idx, doc_point = self._scene_pos_to_page_and_doc_point(scene_pos)
-            info = self.controller.get_text_info_at_point(page_idx + 1, doc_point)
-            if info:
+            info = self.controller.lookup_text_at_point(page_idx + 1, doc_point, replay=False)
+            if info is not TEXT_LOOKUP_PENDING and info:
                 doc_rect: fitz.Rect = info.target_bbox
                 scene_rect = self._doc_rect_to_scene_rect(page_idx, doc_rect)
                 pen = QPen(QColor(30, 120, 255, 200), 2)
@@ -5702,6 +6342,8 @@ class PDFView(QMainWindow):
     def _mouse_release(self, event):
         if getattr(self, "_autopan_active", False):
             event.accept()
+            return
+        if self.current_mode == "vector" and self._ensure_vector_selection_manager().handle_release(event):
             return
         if event.button() == Qt.LeftButton and getattr(self, "_note_marker_drag_state", None) is not None:
             annotation, start_scene, start_doc = self._note_marker_drag_state
@@ -5849,6 +6491,14 @@ class PDFView(QMainWindow):
             self._finalize_text_selection(scene_pos)
             event.accept()
             return
+        if (
+            self.current_mode == 'browse'
+            and event.button() == Qt.LeftButton
+            and self._pending_text_click is not None
+            and self._ensure_text_selection_manager().follow_pending_drag(event, self._event_scene_pos(event))
+        ):
+            event.accept()
+            return
 
         if self.current_mode in ('edit_text', 'add_text') and event.button() == Qt.LeftButton:
             scene_pos = self._event_scene_pos(event)
@@ -5956,6 +6606,7 @@ class PDFView(QMainWindow):
         source_ref: object | None = None,
     ):
         """建立文字編輯框，設定寬度與換行以預覽渲染後的排版（與 PDF insert_htmlbox 一致）。"""
+        self.bump_interaction_epoch()  # an editor opening ends any held press
         self._ensure_text_edit_manager().create_text_editor(
             rect=rect,
             text=text,
@@ -6088,6 +6739,8 @@ class PDFView(QMainWindow):
         image,
         plan_token: str | None,
         reject_reason: str | None,
+        fit_box: bool = False,
+        shift_token: str | None = None,
     ) -> None:
         """Route a plan-backed preview raster to the live inline editor.
 
@@ -6101,7 +6754,9 @@ class PDFView(QMainWindow):
         if getattr(editor, "plan_preview_session_key", None) != session_key:
             return
         if image is not None and hasattr(editor, "apply_plan_preview"):
-            editor.apply_plan_preview(generation, image, plan_token)
+            accepted = editor.apply_plan_preview(generation, image, plan_token)
+            if accepted and fit_box:
+                self._ensure_text_edit_manager().fit_editor_to_raster(image.height())
         elif reject_reason is not None:
             logger.debug("plan preview unavailable: %s", reject_reason)
             # UI step 10: the refusal is shown (and may offer the rebuild)
@@ -6109,12 +6764,16 @@ class PDFView(QMainWindow):
             set_state = getattr(editor, "set_plan_preview_state", None)
             if callable(set_state):
                 set_state(generation, reject_reason)
+                offer = getattr(editor, "offer_shift", None)
+                if shift_token is not None and callable(offer):
+                    offer(generation, shift_token)
         self._sync_text_apply_enabled()
 
     def _finalize_text_edit(
         self,
         reason: TextEditFinalizeReason = TextEditFinalizeReason.CLICK_AWAY,
     ) -> TextEditFinalizeResult | None:
+        self.bump_interaction_epoch()
         return self._ensure_text_edit_manager().finalize_text_edit(reason)
 
     def _finalize_text_edit_impl(
@@ -6130,22 +6789,57 @@ class PDFView(QMainWindow):
         finally:
             self._autopan_manual_menu = False
 
+    def _resolve_menu_hits(self, pos):
+        """``(object_hit, text_hit)`` of a right-click, from the controller's one-input resolver
+        (D-A6-7); a controller without it (a test double) answers through the two per-hit
+        resolvers.  Shapes as :meth:`_resolve_object_info_for_context_menu_pos` and
+        :meth:`_resolve_text_info_for_context_menu_pos` (``"pending"``, ``(page_idx, info)``, None)."""
+        resolve = getattr(getattr(self, "controller", None), "resolve_menu_hits", None)
+        graphics_view = getattr(self, "graphics_view", None)
+        if not callable(resolve) or graphics_view is None:
+            return (
+                self._resolve_object_info_for_context_menu_pos(pos),
+                self._resolve_text_info_for_context_menu_pos(pos),
+            )
+        if self.current_mode not in ("browse", "objects", "edit_text", "text_edit"):
+            return None, None
+        try:
+            page_idx, doc_point = self._scene_pos_to_page_and_doc_point(graphics_view.mapToScene(pos))
+            object_info, text_info = resolve(page_idx + 1, doc_point, self.current_mode)
+        except Exception:
+            return None, None
+        return (
+            self._ensure_object_selection_manager()._menu_object_hit(page_idx, object_info),
+            self._ensure_text_selection_manager()._menu_text_hit(page_idx, text_info),
+        )
+
     def _show_context_menu(self, pos):
         if getattr(self, "_autopan_suppress_next_context_menu", False) and not getattr(self, "_autopan_manual_menu", False):
             self._autopan_suppress_next_context_menu = False
             return
+        if self.current_mode == "vector":
+            self._ensure_vector_selection_manager().show_menu(pos)
+            return
         menu = QMenu()
-        object_hit = self._resolve_object_info_for_context_menu_pos(pos)
-        text_hit = self._resolve_text_info_for_context_menu_pos(pos)
+        object_hit, text_hit = self._resolve_menu_hits(pos)
 
         selected_text_cached = getattr(self, "_selected_text_cached", "")
         selected_text_rect_doc = getattr(self, "_selected_text_rect_doc", None)
         if self.current_mode == 'browse' and (selected_text_cached or selected_text_rect_doc is not None):
             menu.addAction("Copy Selected Text", self._copy_selected_text_to_clipboard)
         if self.current_mode in ("browse", "objects", "edit_text", "text_edit"):
-            if object_hit is not None:
-                self._select_object(object_hit)
-            selected_object = getattr(self, "_selected_object_info", None)
+            if object_hit == "pending":
+                # H14: the page's table analysis is still running; no selection, no reopen.
+                # D6: a pending spot offers no object actions at all, not even for an older
+                # selection elsewhere (they would act on an object the user is not pointing
+                # at); that selection itself is left untouched.
+                menu.addAction("正在分析此頁物件…").setEnabled(False)
+                menu.addSeparator()
+                selected_object = None
+            else:
+                if object_hit is not None:
+                    self._select_object(object_hit)
+                selected_object = getattr(self, "_selected_object_info", None)
             if selected_object is not None:
                 if getattr(selected_object, "supports_delete", False):
                     menu.addAction("Delete Object", self._delete_selected_object)
@@ -6154,12 +6848,17 @@ class PDFView(QMainWindow):
                 menu.addSeparator()
         if self.current_mode == 'browse':
             menu.addAction("Select All", self._select_all_text_on_current_page)
-            if text_hit is not None:
+            if text_hit == "pending":
+                # A6: the page's text index is still being built; no Edit Text, not reopened.
+                menu.addAction("正在分析此頁文字…").setEnabled(False)
+            elif text_hit is not None:
                 page_idx, info = text_hit
                 menu.addAction(
                     "Edit Text",
                     lambda checked=False, idx=page_idx, hit=info: self._start_text_edit_from_hit(idx, hit),
                 )
+            else:
+                self._add_ocr_rewrite_action(menu, pos)
             menu.addSeparator()
             menu.addAction("Zoom In", lambda: self._zoom_relative(1.1))
             menu.addAction("Zoom Out", lambda: self._zoom_relative(1 / 1.1))
@@ -6176,6 +6875,9 @@ class PDFView(QMainWindow):
                 "在目前頁面後插入其他 PDF 頁面...",
                 lambda checked=False, p=current_page_num: self._insert_pages_from_file_at(p + 1),
             )
+            has_ocr = getattr(getattr(self, "controller", None), "page_has_ocr_text", None)
+            if callable(has_ocr) and has_ocr(current_page_num):
+                menu.addAction("清除此頁 OCR 文字", lambda checked=False, p=current_page_num: self._clear_page_ocr(p))
             menu.addSeparator()
         if self.current_mode == "objects":
             target = self._resolve_default_image_insert_target(pos)
@@ -6200,6 +6902,26 @@ class PDFView(QMainWindow):
         menu.addAction("旋轉頁面", self._rotate_pages)
         global_pos = self.graphics_view.mapToGlobal(pos) if getattr(self, "graphics_view", None) is not None else pos
         menu.exec_(global_pos)
+
+    def _add_ocr_rewrite_action(self, menu: QMenu, pos) -> None:
+        graphics_view = getattr(self, "graphics_view", None)
+        if graphics_view is None or getattr(self, "controller", None) is None:
+            return
+        hit = self._ocr_text_at(*self._scene_pos_to_page_and_doc_point(graphics_view.mapToScene(pos)))
+        if hit is not None:
+            menu.addAction("改寫 OCR 文字…", lambda checked=False: self._ask_ocr_rewrite(hit))
+
+    def _clear_page_ocr(self, page_num: int) -> None:
+        answer = QMessageBox.question(
+            self, "清除此頁 OCR 文字",
+            plain_text(
+                f"要清除第 {page_num} 頁的 OCR 文字嗎？\n畫面不會改變，但這一頁將無法再搜尋或複製辨識出的文字。"
+                "此動作無法用 Ctrl+Z 復原，需要時可重新辨識。"
+            ),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            self.sig_clear_page_ocr.emit(page_num)
 
     def _open_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "開啟PDF", "", "PDF (*.pdf)")
@@ -6279,26 +7001,79 @@ class PDFView(QMainWindow):
         if self.total_pages == 0:
             show_error(self, "沒有開啟的PDF文件")
             return
-        scope = self._prompt_delete_page_scope()
-        if scope is None:
+        selection = self._prompt_delete_page_scope()
+        if selection is None:
             return
-        self._delete_pages_for_scope(scope)
+        self._delete_pages_for_scope(*selection)
 
-    def _prompt_delete_page_scope(self) -> str | None:
+    def _add_page_scope_row(
+        self, dialog: QDialog, layout: QVBoxLayout, ok_button: QPushButton, default_scope: str
+    ) -> tuple[QComboBox, QLineEdit]:
+        scope_row = QHBoxLayout()
+        scope_row.addWidget(QLabel("範圍", dialog))
+        scope_combo = QComboBox(dialog)
+        for scope in self._PAGE_ROTATION_SCOPE_LABELS:
+            scope_combo.addItem(scope, scope)
+        scope_combo.setCurrentIndex(scope_combo.findData(default_scope))
+        scope_row.addWidget(scope_combo)
+        layout.addLayout(scope_row)
+
+        custom_input = QLineEdit(dialog)
+        custom_input.setPlaceholderText("輸入頁碼 (如 1,3-5)")
+        custom_input.setAccessibleName("自訂頁碼範圍")
+        layout.addWidget(custom_input)
+        error_label = QLabel("頁碼格式錯誤或超出範圍", dialog)
+        layout.addWidget(error_label)
+
+        def validate_scope() -> None:
+            custom = scope_combo.currentData() == self._PAGE_SCOPE_CUSTOM
+            custom_input.setVisible(custom)
+            valid = True
+            if custom:
+                try:
+                    _parse_custom_page_scope(custom_input.text(), self.total_pages)
+                except ValueError:
+                    valid = False
+            error_label.setVisible(custom and not valid)
+            ok_button.setEnabled(valid)
+
+        def scope_changed() -> None:
+            validate_scope()
+            if scope_combo.currentData() == self._PAGE_SCOPE_CUSTOM:
+                custom_input.setFocus()
+
+        scope_combo.currentIndexChanged.connect(scope_changed)
+        custom_input.textChanged.connect(validate_scope)
+        validate_scope()
+        return scope_combo, custom_input
+
+    def _prompt_delete_page_scope(self) -> tuple[str, str] | None:
         dialog = QDialog(self)
         dialog.setWindowTitle("刪除頁")
         layout = QVBoxLayout(dialog)
 
-        scope_row = QHBoxLayout()
-        scope_row.addWidget(QLabel("範圍"))
-        scope_combo = QComboBox(dialog)
-        for scope in self._PAGE_ROTATION_SCOPE_LABELS:
-            scope_combo.addItem(scope, scope)
-        scope_row.addWidget(scope_combo)
-        layout.addLayout(scope_row)
-
-        button_row = QHBoxLayout()
         ok_button = QPushButton("確定", dialog)
+        scope_combo, custom_input = self._add_page_scope_row(
+            dialog, layout, ok_button, self._PAGE_SCOPE_CURRENT
+        )
+        self._add_scope_dialog_buttons(dialog, layout, ok_button, custom_input)
+
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        return str(scope_combo.currentData()), custom_input.text()
+
+    @staticmethod
+    def _add_scope_dialog_buttons(
+        dialog: QDialog, layout: QVBoxLayout, ok_button: QPushButton, custom_input: QLineEdit
+    ) -> None:
+        """Append 確定/取消 and keep the keyboard path sane.
+
+        ``ok_button`` is created before the scope row (the row's validator
+        toggles it), so by creation order Tab from the range field would land
+        on 取消 and Enter would then discard the typed range. Put 確定 right
+        after the field in the focus chain and make it the default button.
+        """
+        button_row = QHBoxLayout()
         cancel_button = QPushButton("取消", dialog)
         ok_button.clicked.connect(dialog.accept)
         cancel_button.clicked.connect(dialog.reject)
@@ -6306,12 +7081,11 @@ class PDFView(QMainWindow):
         button_row.addWidget(ok_button)
         button_row.addWidget(cancel_button)
         layout.addLayout(button_row)
+        QWidget.setTabOrder(custom_input, ok_button)
+        QWidget.setTabOrder(ok_button, cancel_button)
+        ok_button.setDefault(True)
 
-        if dialog.exec() != QDialog.Accepted:
-            return None
-        return str(scope_combo.currentData())
-
-    def _pages_for_scope(self, scope: str) -> list[int] | None:
+    def _pages_for_scope(self, scope: str, custom_text: str = "") -> list[int] | None:
         total = int(getattr(self, "total_pages", 0) or 0)
         if total <= 0:
             show_error(self, "沒有開啟的PDF文件")
@@ -6325,21 +7099,15 @@ class PDFView(QMainWindow):
         if scope == self._PAGE_SCOPE_EVEN:
             return [page for page in range(1, total + 1) if page % 2 == 0]
         if scope == self._PAGE_SCOPE_CUSTOM:
-            pages, ok = QInputDialog.getText(self, "頁碼範圍", "輸入頁碼 (如 1,3-5):")
-            if not ok:
-                return None
-            if not str(pages).strip():
-                show_error(self, "頁碼格式錯誤或超出範圍")
-                return None
             try:
-                return _parse_custom_page_scope(pages, total)
+                return _parse_custom_page_scope(custom_text, total)
             except ValueError:
                 show_error(self, "頁碼格式錯誤或超出範圍")
                 return None
         return None
 
-    def _delete_pages_for_scope(self, scope: str) -> None:
-        pages = self._pages_for_scope(scope)
+    def _delete_pages_for_scope(self, scope: str, custom_text: str = "") -> None:
+        pages = self._pages_for_scope(scope, custom_text)
         if pages:
             self.sig_delete_pages.emit(sorted(set(int(page) for page in pages)))
 
@@ -6357,10 +7125,10 @@ class PDFView(QMainWindow):
         selection = self._prompt_page_rotation_options()
         if selection is None:
             return
-        degrees, scope = selection
-        self._rotate_pages_for_scope(scope, degrees)
+        degrees, scope, custom_text = selection
+        self._rotate_pages_for_scope(scope, degrees, custom_text)
 
-    def _prompt_page_rotation_options(self) -> tuple[int, str] | None:
+    def _prompt_page_rotation_options(self) -> tuple[int, str, str] | None:
         dialog = QDialog(self)
         dialog.setWindowTitle("旋轉頁")
         layout = QVBoxLayout(dialog)
@@ -6373,30 +7141,18 @@ class PDFView(QMainWindow):
         angle_row.addWidget(angle_combo)
         layout.addLayout(angle_row)
 
-        scope_row = QHBoxLayout()
-        scope_row.addWidget(QLabel("範圍"))
-        scope_combo = QComboBox(dialog)
-        for scope in self._PAGE_ROTATION_SCOPE_LABELS:
-            scope_combo.addItem(scope, scope)
-        scope_row.addWidget(scope_combo)
-        layout.addLayout(scope_row)
-
-        button_row = QHBoxLayout()
         ok_button = QPushButton("確定", dialog)
-        cancel_button = QPushButton("取消", dialog)
-        ok_button.clicked.connect(dialog.accept)
-        cancel_button.clicked.connect(dialog.reject)
-        button_row.addStretch(1)
-        button_row.addWidget(ok_button)
-        button_row.addWidget(cancel_button)
-        layout.addLayout(button_row)
+        scope_combo, custom_input = self._add_page_scope_row(
+            dialog, layout, ok_button, self._PAGE_SCOPE_ALL
+        )
+        self._add_scope_dialog_buttons(dialog, layout, ok_button, custom_input)
 
         if dialog.exec() != QDialog.Accepted:
             return None
-        return int(angle_combo.currentData()), str(scope_combo.currentData())
+        return int(angle_combo.currentData()), str(scope_combo.currentData()), custom_input.text()
 
-    def _rotate_pages_for_scope(self, scope: str, degrees: int) -> None:
-        pages = self._pages_for_scope(scope)
+    def _rotate_pages_for_scope(self, scope: str, degrees: int, custom_text: str = "") -> None:
+        pages = self._pages_for_scope(scope, custom_text)
         if pages:
             self.sig_rotate_pages.emit(sorted(set(int(page) for page in pages)), int(degrees))
 
@@ -6675,8 +7431,12 @@ class PDFView(QMainWindow):
         has_results = bool(results)
         self.prev_btn.setEnabled(has_results)
         self.next_btn.setEnabled(has_results)
+        self._add_search_result_rows(results)
+
+    def _add_search_result_rows(self, results: list[tuple[int, str, fitz.Rect]]) -> None:
         for page_num, context, rect in results:
-            item = QListWidgetItem(f"頁 {page_num}: {context[:80]}...")
+            item = QListWidgetItem(f"頁 {page_num}: {context}")
+            item.setToolTip(plain_text(context))
             item.setData(Qt.UserRole, (page_num, rect))
             self.search_results_list.addItem(item)
 
@@ -6685,10 +7445,7 @@ class PDFView(QMainWindow):
             self.current_search_results = list(self.current_search_results) + list(results)
             return
         self.current_search_results = list(self.current_search_results) + list(results)
-        for page_num, context, rect in results:
-            item = QListWidgetItem(f"頁 {page_num}: {context[:80]}...")
-            item.setData(Qt.UserRole, (page_num, rect))
-            self.search_results_list.addItem(item)
+        self._add_search_result_rows(results)
 
     def _annotation_at_scene_pos(self, scene_pos: QPointF) -> dict | None:
         try:
@@ -6732,6 +7489,25 @@ class PDFView(QMainWindow):
         # popup can be dismissed the moment that session stops being current (see
         # _dismiss_floating_note_if_orphaned), closing the cross-document corruption path.
         self._floating_note_sid = self._active_document_session_id()
+
+    def remap_floating_note_xref(self, mapping: dict[int, int]) -> None:
+        """Re-point the open note popup after the document was renumbered (CF5).
+
+        A popup keeps the xref it was opened with, and the model finds a note by
+        xref alone: after a renumbering save the old number can name ANOTHER
+        note.  ``mapping`` is old -> new xref; a popup whose note is not in it
+        is closed rather than left aimed at an unknown object.
+        """
+        note = self._floating_note
+        if note is None:
+            return
+        new_xref = mapping.get(note.xref)
+        if new_xref is not None:
+            note.rebind_xref(new_xref)
+            return
+        self._floating_note = None
+        self._floating_note_sid = None
+        note.close()
 
     def _active_document_session_id(self) -> object | None:
         bar = getattr(self, "document_tab_bar", None)
@@ -7254,5 +8030,8 @@ class PDFView(QMainWindow):
         """重寫closeEvent以檢查未儲存的變更"""
         if self.controller and hasattr(self.controller, "handle_app_close"):
             self.controller.handle_app_close(event)
-            return
-        event.accept()
+        else:
+            event.accept()
+        if event.isAccepted():
+            self._arm_interaction_epoch_filter(False)
+            self.closed.emit()

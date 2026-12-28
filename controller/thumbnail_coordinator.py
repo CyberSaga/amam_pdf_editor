@@ -3,16 +3,18 @@ from __future__ import annotations
 import os
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import fitz
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 
-from model.color_profile import safe_to_fitz_colorspace
-from utils.helpers import pixmap_to_qimage
-from utils.render_limits import thumbnail_render_scale
+from controller.worker_registry import get_registry
+from model.page_raster import rasterize_thumbnail
+from src.render_worker.process_client import DocSource, JobOutcome, RenderJob, count_fallback
+from utils.helpers import qimage_from_samples
+from utils.qt_deferred import call_later
 
 
 @dataclass(frozen=True)
@@ -62,15 +64,14 @@ class _ThumbnailWorker(QObject):
                 password = self._source.password
                 if password is None or doc.authenticate(password) == 0:
                     raise RuntimeError("thumbnail source authentication failed")
-            colorspace = safe_to_fitz_colorspace(self._request.color_profile)
             end = min(self._request.end, len(doc))
             for page_index in range(self._request.start, end):
                 if self._cancelled.is_set() or QThread.currentThread().isInterruptionRequested():
                     break
-                page = doc[page_index]
-                scale = thumbnail_render_scale(page)
-                pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=colorspace)
-                image = pixmap_to_qimage(pixmap)
+                raster = rasterize_thumbnail(doc, page_index, self._request.color_profile)
+                image = qimage_from_samples(
+                    raster.samples, raster.width, raster.height, raster.stride, raster.alpha,
+                )
                 if self._cancelled.is_set() or QThread.currentThread().isInterruptionRequested():
                     break
                 self.batch_ready.emit(
@@ -110,6 +111,11 @@ class ThumbnailCoordinator(QObject):
         batch_consumer: Callable[[int, list[QImage]], None],
         identity_matches: Callable[[str, int], bool],
         parent: QObject | None = None,
+        backend=None,
+        owner: str | None = None,
+        process_source_resolver: Callable[[ThumbnailRequest], DocSource | None] | None = None,
+        process_failure_consumer: Callable[[str, int, str], None] | None = None,
+        process_page_allowed: Callable[[str, int], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self._source_resolver = source_resolver
@@ -118,6 +124,25 @@ class ThumbnailCoordinator(QObject):
         self._identity_matches = identity_matches
         self._active: ThumbnailRequest | None = None
         self._threads: dict[str, tuple[QThread, _ThumbnailWorker]] = {}
+        self._backend = backend
+        self._owner = owner
+        self._process_source_resolver = process_source_resolver
+        self._process_failure_consumer = process_failure_consumer
+        self._process_page_allowed = process_page_allowed
+        # A live render reads the published document on the GUI thread, also inside a write transaction's pump:
+        # a draft stays private until its one swap (D17), and the swap makes the process source stale.
+        self._process_jobs: dict[str, tuple[ThumbnailRequest, int, DocSource]] = {}
+        self._process_images: dict[int, QImage] = {}
+        self._process_image_tokens: dict[int, str] = {}
+        self._process_credits: set[str] = set()
+        self._process_retries: list[int] = []
+        self._process_next = self._process_emit = 0
+        self._process_document: DocSource | None = None
+        if backend is not None:
+            backend.job_done.connect(self._process_done)
+            revoked = getattr(backend, 'image_revoked', None)
+            if revoked is not None:
+                revoked.connect(self._process_image_revoked)
 
     @property
     def has_active_job(self) -> bool:
@@ -142,6 +167,15 @@ class ThumbnailCoordinator(QObject):
             end=max(start, end),
             color_profile=color_profile,
         )
+        if (self._backend is not None and self._process_source_resolver is not None
+                and not getattr(self._backend, 'unavailable', False)):
+            document = self._process_source_resolver(request)
+            if document is not None:
+                self._active = request
+                self._process_document = document
+                self._process_next = self._process_emit = request.start
+                self._submit_process_page(request, request.start, document)
+                return request.token
         source = self._source_resolver(request)
         self._active = request
         if source is None:
@@ -155,9 +189,154 @@ class ThumbnailCoordinator(QObject):
         if session_id is not None and active is not None and active.session_id != session_id:
             return
         self._active = None
+        self._process_document = None
+        process_jobs, self._process_jobs = self._process_jobs, {}
+        self._process_images.clear()
+        for token in self._process_image_tokens.values():
+            self._result_consumed(token)
+        self._process_image_tokens.clear()
+        self._process_retries.clear()
+        for token in process_jobs:
+            self._backend.cancel(token)
         for thread, worker in list(self._threads.values()):
             worker.cancel()
             thread.requestInterruption()
+
+    def _submit_process_page(self, request, page, document):
+        if not self._is_current(request.token, request.session_id, request.generation):
+            return
+        if document is not self._process_document:  # queued before _source_went_stale swapped the source (D29)
+            return
+        if not document.is_current():
+            self._source_went_stale(request)
+            return
+        if self._process_emit >= request.end:
+            self._active = None
+            return
+        window_for = getattr(self._backend, 'window_for', None)
+        advertised = window_for(document) if window_for else getattr(self._backend, 'thumbnail_window', 1)
+        window = min(3, max(1, advertised))
+        # Completed images count towards the window too: an out-of-order tail
+        # cannot accumulate behind a slow first page.
+        while (self._is_current(request.token, request.session_id, request.generation)
+               and len(self._process_jobs) + len(self._process_images) < window
+               and (self._process_retries or self._process_next < request.end)):
+            if self._process_retries:
+                page = self._process_retries.pop(0)
+            else:
+                page = self._process_next
+                self._process_next += 1
+            token = uuid.uuid4().hex
+            self._process_jobs[token] = (request, page, document)
+            if self._process_page_allowed and not self._process_page_allowed(request.session_id, page):
+                self._process_done(token, JobOutcome('quarantined'))
+            else:
+                self._backend.submit(RenderJob(token, self._owner, 'thumb', document,
+                                               page, 1., request.color_profile, 'thumb'))
+
+    @Slot(str, object)
+    def _process_done(self, token, outcome):
+        pending = self._process_jobs.pop(token, None)
+        if pending is None:
+            return
+        request, page, document = pending
+        if outcome.status == 'image':
+            self._process_credits.add(token)
+        try:
+            self._complete_process_page(request, page, document, outcome, token)
+        finally:
+            if token not in self._process_image_tokens.values():
+                self._result_consumed(token)
+
+    def _result_consumed(self, token):
+        if token not in self._process_credits:
+            return
+        self._process_credits.discard(token)
+        consumed = getattr(self._backend, 'result_consumed', None)
+        if consumed:
+            consumed(token)
+
+    @Slot(str)
+    def _process_image_revoked(self, token):
+        request, document = self._active, self._process_document
+        for page, image_token in list(self._process_image_tokens.items()):
+            if image_token != token:
+                continue
+            self._process_image_tokens.pop(page)
+            self._process_images.pop(page, None)
+            self._result_consumed(token)
+            if (request is not None and document is not None
+                    and document.is_current()
+                    and self._is_current(request.token, request.session_id, request.generation)):
+                self._process_retries.append(page)
+                QTimer.singleShot(0, lambda: self._submit_process_page(request, page, document))
+            return
+
+    def _complete_process_page(self, request, page, document, outcome, token):
+        if not self._is_current(request.token, request.session_id, request.generation):
+            return
+        if not document.is_current() or outcome.status == 'stale':
+            self._source_went_stale(request)
+            return
+        if outcome.status == 'owner_released':
+            self.cancel()
+            return
+        if outcome.status in {'cancelled', 'capacity'}:
+            self._process_retries.append(page)
+            call_later(self, 100 if outcome.status == 'capacity' else 0,
+                       lambda: self._submit_process_page(request, page, document))
+            return
+        if outcome.status == 'image':
+            image = outcome.image
+        elif outcome.status in {'transport_lost', 'timeout', 'quarantined'}:
+            if outcome.status != 'quarantined' and self._process_failure_consumer:
+                self._process_failure_consumer(request.session_id, page, outcome.status)
+            image = QImage(16, 16, QImage.Format_RGB888)
+            image.fill(0xD3D3D3)
+        else:
+            count_fallback(self._backend.metrics, outcome)
+            image = self._live_renderer(page, request.color_profile)
+        if not document.is_current():
+            self._source_went_stale(request)
+            return
+        if not self._is_current(request.token, request.session_id, request.generation):
+            return
+        self._process_images[page] = image
+        self._process_image_tokens[page] = token
+        while (self._is_current(request.token, request.session_id, request.generation)
+               and document.is_current()
+               and self._process_emit in self._process_images):
+            start = self._process_emit
+            image = self._process_images.pop(start)
+            image_token = self._process_image_tokens.pop(start)
+            self._process_emit += 1
+            try:
+                self._accept_batch(request.token, request.session_id, request.generation, start, [image])
+            finally:
+                self._result_consumed(image_token)
+        if not document.is_current():
+            self._source_went_stale(request)
+            return
+        QTimer.singleShot(0, lambda: self._submit_process_page(request, page + 1, document))
+
+    def _source_went_stale(self, request: ThumbnailRequest) -> None:
+        """D29: the pass is still wanted but its document source names an older published revision (a write the
+        controller's thumbnail generation does not track: OCR text, a save).  Drop the old source's jobs and buffered
+        images, resolve a fresh source and resume at the first page not yet painted, under the same request.  When no
+        current source can be had the pass ends, as before; a repeat needs another publication, so this cannot spin."""
+        resume = self._process_emit
+        self.cancel()
+        resolver = self._process_source_resolver
+        if (resolver is None or resume >= request.end
+                or not self._identity_matches(request.session_id, request.generation)):
+            return
+        document = resolver(request)
+        if document is None or not document.is_current():
+            return
+        self._active = request
+        self._process_document = document
+        self._process_next = self._process_emit = resume
+        self._submit_process_page(request, resume, document)
 
     def wait_for_done(self, timeout_ms: int = 3000) -> bool:
         stopped = True
@@ -167,7 +346,7 @@ class ThumbnailCoordinator(QObject):
         return stopped
 
     def _start_worker(self, request: ThumbnailRequest, source: ThumbnailFileSource) -> None:
-        thread = QThread(self)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _ThumbnailWorker(request, source)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -176,7 +355,15 @@ class ThumbnailCoordinator(QObject):
         worker.finished.connect(thread.quit)
         worker.finished.connect(self._worker_finished)
         self._threads[request.token] = (thread, worker)
-        thread.start()
+
+        def cancel_thread() -> None:  # non-blocking, idempotent: the quit gate repeats it
+            worker.cancel()
+            thread.requestInterruption()
+
+        if not get_registry().start_owned(thread, cancel_thread, dispose=True):
+            # Shutdown began: nothing started, so no page is rendered live either.
+            self._threads.pop(request.token, None)
+            self._active = None
 
     def _is_current(self, token: str, session_id: str, generation: int) -> bool:
         active = self._active
@@ -240,7 +427,6 @@ class ThumbnailCoordinator(QObject):
         QTimer.singleShot(0, lambda tok=token: self._thread_finished(tok))
 
     def _thread_finished(self, token: str) -> None:
-        entry = self._threads.pop(token, None)
-        if entry is not None:
-            thread, _worker = entry
-            thread.wait(1000)
+        # No wait here: the thread is registry-owned (``dispose=True``), joined with ``wait(0)`` on the
+        # GUI thread and deleted afterwards; ``cancel_thread`` keeps the worker referenced until then.
+        self._threads.pop(token, None)

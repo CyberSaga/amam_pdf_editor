@@ -35,6 +35,12 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("鏡射文字只能改成寬度相同的內容", ("trm_reflected_advance_change",)),
     ("新文字比原文長，會蓋到旁邊的內容", ("growth_region_not_blank",)),
     ("新文字比原文長，會超出頁面範圍", ("growth_outside_page",)),
+    ("段落重排後放不下，會蓋到下方的內容", ("reflow_does_not_fit",)),
+    ("這個行距放不下，會蓋到其他內容或超出頁面", ("line_pitch_does_not_fit",)),
+    ("這個行距太小或太大，請換一個倍數", ("line_pitch_out_of_range",)),
+    ("選到的段落不是上下相連的同一欄，請只調整一段", ("not_one_column",)),
+    ("此頁有本程式加入的文字框，目前無法調整行距", ("textbox_on_page",)),
+    ("段落重排後的檢查未通過，已還原，文件未變更", ("tier2r_commit_failed",)),
     ("變更字型或字級需要重建文字", ("style_override_present",)),
     ("移動文字位置需要重建文字", ("geometry_override_present",)),
     ("把文字移到其他頁面需要重建文字", ("cross_page_move_requires_rebuild",)),
@@ -81,6 +87,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "這段文字所在的圖層結構不支援原位修改",
         (
             "mc_wrapper_not_pure_layer",
+            "mc_properties_unresolved",
             "mc_layer_not_default_visible",
             "mc_malformed_pairing",
             "mc_splice_crosses_wrapper_boundary",
@@ -108,6 +115,8 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tj_multi_item_array",
             "tj_leading_kern_unproven",
             "tj_kern_in_tier1_range",
+            "tj_run_alignment_unproven",
+            "tj_kern_sum_unproven",
             "stroke_bound_unproven",
             "stroke_bound_too_large",
         ),
@@ -154,6 +163,12 @@ _NOT_REBUILDABLE = frozenset(
         "stale_plan",
         "signed_or_widget_target",
         "annotations_not_indirect",
+        "reflow_does_not_fit",  # the rebuild would run into the same neighbours
+        "line_pitch_does_not_fit",  # these four: line spacing has no rebuild
+        "line_pitch_out_of_range",
+        "not_one_column",
+        "textbox_on_page",
+        "tier2r_commit_failed",
     }
 )
 

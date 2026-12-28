@@ -4,11 +4,14 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import fitz
 
+from model.doc_bytes import encrypted_rewrite_loss
 from model.text_normalization import strip_unrenderable_controls
 from utils.pdf_object_source import exact_set_key
 
@@ -110,6 +113,21 @@ def _remap_page_ids(
     return tuple(new_ids), next_id, copies
 
 
+@dataclass(frozen=True)
+class WatermarkListState:
+    """A session's watermark list at one moment, hidden entries included, and the page ids each entry covers.
+
+    What the undo history keeps of a watermark change (``model.watermark_history``).  Private copies: the live
+    entries are changed in place whenever the page list changes (``_materialize``)."""
+
+    entries: tuple[dict, ...]
+    covered: dict[str, frozenset[int]]
+
+
+def _copied(wm: dict) -> dict:
+    return {**wm, "pages": list(wm.get("pages", []))}
+
+
 class WatermarkTool(ToolExtension):
     WATERMARK_EMBED_NAME = "__pdf_editor_watermarks"
 
@@ -130,11 +148,29 @@ class WatermarkTool(ToolExtension):
 
     def on_session_open(self, session_id: str, doc: fitz.Document) -> None:
         watermarks = self._load_watermarks_from_doc(doc)
+        if watermarks and encrypted_rewrite_loss(doc) == "content":
+            watermarks = []  # view only: its ink cannot be taken back, so it stays a part of the page
         self._watermarks_by_session[session_id] = watermarks
         self._seed_page_identity(session_id, len(doc), watermarks)
         self._modified_sessions.discard(session_id)
         if watermarks:
+            self._model._settle_table_before_write()  # the one write of an open: the table must be settled first
             self._take_back_saved_copies(doc, watermarks)
+
+    def adopt_session_watermarks(self, session_id: str, watermarks: list[dict], *, modified: bool) -> None:
+        """Install the list a detached session carried (F17-COH-2 follow-up).
+
+        The transferred bytes are the unbaked live document, so the sender's list -- unsaved
+        adds and removals included -- is the only truth; what ``on_session_open`` loaded from
+        the file's attachment is replaced."""
+        count = self._page_count_of(session_id) or 0
+        adopted = [wm for wm in (_coerce_wm(dict(item)) for item in watermarks) if wm is not None]
+        self._watermarks_by_session[session_id] = adopted
+        self._seed_page_identity(session_id, count, adopted)
+        if modified:
+            self._mark_modified(session_id)
+        else:
+            self._modified_sessions.discard(session_id)
 
     @staticmethod
     def _take_back_saved_copies(doc: fitz.Document, watermarks: list[dict]) -> None:
@@ -189,7 +225,13 @@ class WatermarkTool(ToolExtension):
             # reload; otherwise leave the live doc untouched — embfile_add
             # would rewrite the Catalog (/Names) and append objects.
             if self._has_watermark_embed(doc):
+                held_watermarks = self._embed_holds_watermarks(doc)
                 self._write_watermarks_embed(doc, [])
+                if held_watermarks and doc is self._model.doc:
+                    # The removed watermarks (attachment JSON, and the ink the
+                    # open stripped from the page streams) would stay in the
+                    # earlier revision if this save appended (CF17).
+                    self._model.note_saved_content_replaced()
             return None
 
         # ``fitz.open(); insert_pdf(doc)`` creates an unencrypted container, so
@@ -387,6 +429,47 @@ class WatermarkTool(ToolExtension):
         )
         self._materialize(session_id)
 
+    # -- undo history (``model.watermark_history``) ------------------------------
+    def capture_list_state(self, session_id: str) -> WatermarkListState:
+        self._reconcile(session_id)
+        return WatermarkListState(
+            tuple(_copied(wm) for wm in self._watermarks_by_session.get(session_id, [])),
+            dict(self._covered_by_session.get(session_id, {})),
+        )
+
+    def restore_list_state(self, session_id: str, state: WatermarkListState) -> None:
+        """Make ``state`` the session's list again.  The page numbers follow the pages the document has NOW: the
+        state names pages by id.  Built first and assigned last, so a failure leaves the list as it was.  Does not
+        touch the modified flag: whoever restores knows who answers for it."""
+        ids = self._page_ids_by_session.get(session_id, ())
+        entries = []
+        for wm in map(_copied, state.entries):
+            covered = state.covered.get(str(wm.get("id")))
+            if covered is not None:
+                pages = [index + 1 for index, page_id in enumerate(ids) if page_id in covered]
+                if set(pages) != set(wm["pages"]):  # else keep the list as it was given, order included
+                    wm["pages"] = pages
+            entries.append(wm)
+        covered_ids = dict(state.covered)
+        self._watermarks_by_session[session_id] = entries
+        self._covered_by_session[session_id] = covered_ids
+
+    @contextmanager
+    def change_for_history(self, session_id: str) -> Iterator[WatermarkListState]:
+        """Around a change of the list AND its history record; yields the state before.  All or nothing: an exception
+        puts the list back.  Either way the modified flag is what it was: a recorded change is unsaved because the
+        history says so, or undoing it would leave the session unsaved with nothing to save."""
+        before = self.capture_list_state(session_id)
+        modified = session_id in self._modified_sessions
+        try:
+            yield before
+        except BaseException:
+            self.restore_list_state(session_id, before)
+            raise
+        finally:
+            if not modified:
+                self._modified_sessions.discard(session_id)
+
     def _active_session_id(self) -> str:
         sid = self._model.get_active_session_id()
         if not sid:
@@ -545,6 +628,15 @@ class WatermarkTool(ToolExtension):
             logger.debug("讀取附件清單失敗，視為存在浮水印附件: %s", exc)
             return True
         return bool(names) and self.WATERMARK_EMBED_NAME in names
+
+    def _embed_holds_watermarks(self, doc: fitz.Document) -> bool:
+        """Whether *doc*'s watermark attachment lists any watermark; unreadable counts as yes."""
+        try:
+            data = json.loads((doc.embfile_get(self.WATERMARK_EMBED_NAME) or b"[]").decode("utf-8"))
+        except Exception as exc:
+            logger.debug("讀取浮水印附件失敗，視為含有浮水印: %s", exc)
+            return True
+        return data != []
 
     def _write_watermarks_embed(self, doc: fitz.Document, watermarks: list[dict]) -> None:
         payload = json.dumps(watermarks, ensure_ascii=False).encode("utf-8")

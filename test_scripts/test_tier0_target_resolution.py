@@ -552,18 +552,19 @@ def test_reconstruction_failure_is_distinguishable_from_absent_target() -> None:
     """An extractor-synthesized target that cannot bind must not claim a
     plain NO_MATCH.
 
-    ``[(Price is) -500 (100)] TJ`` extracts (via ``page.get_text("dict")``)
-    as ``'Price is 100'`` -- MuPDF materialises the ``-500`` kern advance as
-    a real space character -- while the content stream decodes to
-    ``b'Price is100'`` (no space byte at all). ``bind_source_text``'s
-    byte-equality test therefore fails even against the recovered VERBATIM
-    dict-line quote (F7 in the Task 11 Slice 2 design). Before the fix that
-    surfaced as ``NO_MATCH`` — byte-identical to the refusal for text that
-    is genuinely not on the page, which is why this whole failure class was
-    invisible to every corpus number. The engine's own reconstruction (here,
-    the extractor's synthesized space) must be named as the suspect instead.
+    ``(Price is) Tj 45.4 0 Td (100) Tj`` extracts (via
+    ``page.get_text("dict")``) as ``'Price is 100'`` -- MuPDF materialises
+    the gap between the two shows as a real space character -- while no show
+    carries that text. (The same gap written as a kern inside ONE show binds
+    since T16-4X S4; see the next test.) ``bind_source_text`` therefore fails
+    even against the recovered VERBATIM dict-line quote (F7 in the Task 11
+    Slice 2 design). Before the fix that surfaced as ``NO_MATCH`` —
+    byte-identical to the refusal for text that is genuinely not on the page,
+    which is why this whole failure class was invisible to every corpus
+    number. The engine's own reconstruction (here, the extractor's
+    synthesized space) must be named as the suspect instead.
     """
-    doc = _ops_doc("BT /F1 12 Tf 72 700 Td [(Price is) -500 (100)] TJ ET")
+    doc = _ops_doc("BT /F1 12 Tf 72 700 Td (Price is) Tj 45.4 0 Td (100) Tj ET")
     try:
         model = _StubModel(doc)
         runs = _line_group(model, 0)
@@ -602,6 +603,29 @@ def test_reconstruction_failure_is_distinguishable_from_absent_target() -> None:
         stream_before = doc.xref_stream(doc[0].get_contents()[0])
         assert doc.xref_length() == before
         assert doc.xref_stream(doc[0].get_contents()[0]) == stream_before
+    finally:
+        doc.close()
+
+
+def test_a_line_whose_space_is_a_kern_gap_commits_through_the_same_path() -> None:
+    """T16-4X S4: one show, its word space drawn as a gap, is no longer refused."""
+    doc = _ops_doc("BT /F1 12 Tf 72 700 Td [(Price is) -500 (100)] TJ ET")
+    try:
+        model = _StubModel(doc)
+        runs = _line_group(model, 0)
+        assert len(runs) == 3
+        outcome, reason = _attempt_tiered_commit(
+            model,
+            doc[0],
+            0,
+            "Price is 200",
+            _resolve_result(model, {r.span_id for r in runs}),
+            None,
+            None,
+        )
+        assert outcome is not None, reason
+        assert outcome.status is CommitStatus.COMMITTED, outcome
+        assert b"[(Price is) -500 (200)] TJ" in doc.xref_stream(doc[0].get_contents()[0])
     finally:
         doc.close()
 
@@ -661,7 +685,7 @@ def test_reconstruction_relabel_applies_on_the_live_commit_path_too() -> None:
     by mutation).  A shared helper is not evidence that each of its callers
     uses it.
     """
-    doc = _ops_doc("BT /F1 12 Tf 72 700 Td [(Price is) -500 (100)] TJ ET")
+    doc = _ops_doc("BT /F1 12 Tf 72 700 Td (Price is) Tj 45.4 0 Td (100) Tj ET")
     try:
         model = _StubModel(doc)
         runs = _line_group(model, 0)

@@ -33,7 +33,7 @@
 
 ## 正常 UI 操作的證據
 
-有可用桌面工具時操作本專案程式；沒有桌面工具時，可用本地 PySide6 QTest 透過 widget 的滑鼠／鍵盤事件操作。可參考專案 `.claude/skills/verify/SKILL.md`（若存在），核心流程如下：
+有可用桌面工具時操作本專案程式；沒有桌面工具時，可用本地 PySide6 QTest 透過 widget 的滑鼠／鍵盤事件操作。核心流程如下：
 
 ```python
 import main

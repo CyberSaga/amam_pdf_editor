@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QTabBar, QToolBut
 
 from controller.pdf_controller import PDFController
 from model.pdf_model import PDFModel
+from test_scripts.qt_teardown import dispose_pdf_view
 from view.pdf_view import PDFView
 
 
@@ -37,7 +38,7 @@ def test_small_shell_collapses_sidebars_and_preserves_canvas(qapp) -> None:
         view.resize(720, 520)
         _pump_events()
 
-        assert view.minimumSize() == QSize(720, 520)
+        assert view.minimumSize() == QSize(480, 360)
         assert view.size().width() == 720
         assert view.size().height() == 520
         assert not view.left_sidebar_widget.isVisible()
@@ -45,6 +46,37 @@ def test_small_shell_collapses_sidebars_and_preserves_canvas(qapp) -> None:
         viewport = view.graphics_view.viewport().size()
         assert viewport.width() >= 360
         assert viewport.height() >= 300
+    finally:
+        view.close()
+        qapp.processEvents()
+
+
+def test_shell_shrinks_to_480_by_360_in_both_directions(qapp) -> None:
+    """to_Update line 9: the window shrinks further, both axes at once (a
+    corner drag), and the ribbon's right-hand group stays inside it."""
+    view = PDFView(defer_heavy_panels=True)
+    try:
+        view.show()
+        view.resize(1280, 800)
+        _pump_events()
+
+        view.resize(480, 360)
+        _pump_events()
+
+        assert view.size() == QSize(480, 360)
+        assert view.minimumSizeHint().width() <= 480
+        assert view.minimumSizeHint().height() <= 360
+        viewport = view.graphics_view.viewport().size()
+        assert viewport.width() >= 300
+        assert viewport.height() >= 150
+        for widget in (view.page_number_input, view.zoom_combo, view.fit_view_btn, view.fullscreen_quick_btn):
+            right_edge = widget.mapTo(view, widget.rect().topRight()).x()
+            assert widget.isVisible() and right_edge < view.width(), type(widget).__name__
+
+        view.resize(1280, 800)
+        _pump_events()
+        assert view.fit_view_btn.text() == "適應畫面"
+        assert view.toolbar_right.isVisible()
     finally:
         view.close()
         qapp.processEvents()
@@ -285,6 +317,127 @@ def test_page_navigation_keys_remain_owned_by_text_inputs(qapp) -> None:
         qapp.processEvents()
 
 
+def _view_with_undo(qapp) -> tuple[PDFView, list[str], list[int]]:
+    """An active window on page 3 of 5 with one document step to undo."""
+    view = PDFView(defer_heavy_panels=True)
+    undone: list[str] = []
+    jumps: list[int] = []
+    view.sig_undo.connect(lambda: undone.append("undo"))
+    view.sig_page_changed.connect(jumps.append)
+    view.show()
+    view.activateWindow()
+    view.total_pages = 5
+    view.current_page = 2
+    view._update_page_counter()
+    view.update_undo_redo_enabled(True, False)
+    view.page_number_input.setFocus()
+    _pump_events(60)
+    assert qapp.focusWidget() is view.page_number_input
+    return view, undone, jumps
+
+
+def test_page_jump_returns_the_keyboard_so_ctrl_z_undoes_the_document(qapp) -> None:
+    view, undone, jumps = _view_with_undo(qapp)
+    try:
+        box = view.page_number_input
+        box.selectAll()
+        QTest.keyClicks(box, "4")
+        QTest.keyClick(box, Qt.Key_Return)
+        assert jumps == [3]
+        assert qapp.focusWidget() in (view.graphics_view, view.graphics_view.viewport())
+
+        QTest.keyClick(qapp.focusWidget(), Qt.Key_Z, Qt.ControlModifier)
+        assert undone == ["undo"]
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_ctrl_z_while_typing_a_page_number_undoes_the_typing_only(qapp) -> None:
+    view, undone, jumps = _view_with_undo(qapp)
+    try:
+        box = view.page_number_input
+        box.end(False)
+        QTest.keyClicks(box, "9")
+        assert box.text() == "39"
+        QTest.keyClick(box, Qt.Key_Z, Qt.ControlModifier)
+        assert box.text() == "3"
+        assert undone == [] and jumps == []
+        assert qapp.focusWidget() is box
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_refused_page_number_keeps_the_focus_in_the_box(qapp) -> None:
+    view, _undone, jumps = _view_with_undo(qapp)
+    try:
+        box = view.page_number_input
+        box.selectAll()
+        QTest.keyClicks(box, "99")
+        QTest.keyClick(box, Qt.Key_Return)
+        assert jumps == []
+        assert box.text() == "3"
+        assert qapp.focusWidget() is box
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_right_toolbar_shows_undo_and_redo_at_every_full_width(qapp) -> None:
+    """重做 used to fall into the overflow: the group was capped below its own size hint."""
+    view = PDFView(defer_heavy_panels=True)
+
+    def check(width: int) -> None:
+        view.resize(width, 800)
+        _pump_events(60)
+        assert view.width() == width
+        shown = {
+            button.text(): button.isVisible()
+            for button in view.toolbar_right.findChildren(QToolButton)
+            if button.objectName() != "qt_toolbar_ext_button"
+        }
+        assert shown == {"復原": True, "重做": True}, width
+        overflow = view.toolbar_right.findChild(QToolButton, "qt_toolbar_ext_button")
+        assert overflow is None or not overflow.isVisible(), width
+        assert view.toolbar_right.mapTo(view, view.toolbar_right.rect().topRight()).x() < view.width()
+
+    try:
+        view.show()
+        for theme_id in ("alpine-snow", "ink-porcelain"):
+            view.apply_theme(theme_id, persist=False)
+            for width in (1920, 1280, 900):
+                check(width)
+            view.resize(480, 360)
+            _pump_events(60)
+            assert view.width() == 480 and not view.toolbar_right.isVisible()
+            check(1280)
+    finally:
+        view.apply_theme("alpine-snow", persist=False)
+        dispose_pdf_view(view)
+        qapp.setStyleSheet("")
+
+
+def test_every_ribbon_action_has_an_icon(qapp) -> None:
+    view = PDFView(defer_heavy_panels=True)
+    try:
+        actions = [action for toolbar in view._collect_toolbars() for action in toolbar.actions() if action.text()]
+        assert {"編輯向量物件", "標記線", "文件資訊"} <= {action.text() for action in actions}
+        assert [action.text() for action in actions if action.icon().isNull()] == []
+    finally:
+        dispose_pdf_view(view)
+
+
+def test_status_bar_offers_no_ctrl_k_command(qapp) -> None:
+    """The hint named a quick-command box that does not exist."""
+    view = PDFView(defer_heavy_panels=True)
+    try:
+        view.total_pages = 5
+        view._update_status_bar()
+        message = view.status_bar.currentMessage()
+        assert "頁面 1/5" in message and "縮放" in message
+        assert "Ctrl+K" not in message
+    finally:
+        dispose_pdf_view(view)
+
+
 def test_recent_files_menu_marks_missing_entries_and_opens_available_paths(qapp) -> None:
     view = PDFView(defer_heavy_panels=True)
     emitted: list[str] = []
@@ -440,6 +593,15 @@ def test_view_deleted_with_pending_toast_and_focus_timers_is_silent(qapp, monkey
     assert "RuntimeError" not in err and "Traceback" not in err, f"stderr: {err!r} stdout: {out!r}"
 
 
+def _wait_until(predicate, timeout_ms: int = 2000) -> bool:
+    """Poll the event loop until predicate() holds; a fixed wait races CPU contention from concurrent children."""
+    for _ in range(timeout_ms // 10):
+        if predicate():
+            return True
+        QTest.qWait(10)
+    return predicate()
+
+
 def test_toast_still_auto_dismisses_on_a_live_view(qapp) -> None:
     view = PDFView()
     try:
@@ -464,14 +626,13 @@ def test_call_later_runs_once_on_a_live_owner_and_never_on_a_deleted_one(qapp) -
     calls: list[str] = []
     owner = QObject()
     call_later(owner, 0, lambda: calls.append("live"))
-    QTest.qWait(30)
-    assert calls == ["live"]
+    assert _wait_until(lambda: calls == ["live"])
 
     doomed = QObject()
     call_later(doomed, 0, lambda: calls.append("doomed"))
     doomed.deleteLater()
     QCoreApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))
-    QTest.qWait(30)
+    QTest.qWait(30)  # not-yet check: the deleted owner's 0 ms timer must never fire
     assert calls == ["live"]
     # The one-shot timer cleans itself up: no accumulating children on a long-lived owner.
     QCoreApplication.sendPostedEvents(None, int(QEvent.Type.DeferredDelete))

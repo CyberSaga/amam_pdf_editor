@@ -47,6 +47,7 @@ walks that still use ``xref_object`` and fails on any other call.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -67,6 +68,15 @@ _INVALID_NAME_CHARS = frozenset(" \t\n\r\x0b\x0c()<>[]{}/%\x00")
 _ABSENT = object()
 
 _fallbacks_logged: set[str] = set()
+
+
+class MuPdfObjectError(RuntimeError):
+    """MuPDF's error from reading an object, re-raised carrying only its message (LS-3: no SWIG reference).
+
+    Still a ``RuntimeError`` (what ``xref_object`` raises), but its own type, so a caller can tell MuPDF's message
+    from this module's own checks: ``doc_bytes.is_out_of_memory`` reads an allocation failure in it as exhaustion
+    (B7 drafts 6b Carbon design review B-1), not as a load error of the slot.
+    """
 
 
 def _log_fallback_once(using: str, reason: str) -> None:
@@ -120,8 +130,8 @@ def xref_object_exact(doc: fitz.Document, xref: int, *, compressed: bool = False
     swapped from it keeps its ``except`` clauses: ``ValueError`` for a closed
     document, ``RuntimeError`` for a non-PDF document, an xref outside
     ``1 .. xref_length() - 1`` or a slot that holds no object (MuPDF's error
-    is re-raised as ``RuntimeError`` carrying only its message: an error kept
-    past ``close()`` must not keep the file open, LS-3).  Falls back to
+    is re-raised as :class:`MuPdfObjectError`, a ``RuntimeError`` carrying only
+    its message: an error kept past ``close()`` must not keep the file open, LS-3).  Falls back to
     ``xref_object`` (one WARNING per process) when this PyMuPDF lacks the
     private printer or the printed bytes are not ASCII.
     """
@@ -134,15 +144,133 @@ def xref_object_exact(doc: fitz.Document, xref: int, *, compressed: bool = False
     api = _private(_PRINTER_API)
     if api is None:
         _log_fallback_once("PyMuPDF's xref_object", "PyMuPDF lacks " + " / ".join(_PRINTER_API))
-        return doc.xref_object(xref, compressed=compressed)
+        return _fallback_object(doc, xref, compressed)
     data, failure = _print_object(doc, xref, compressed, *api)
     if data is None:
-        raise RuntimeError(failure)
+        raise MuPdfObjectError(failure)
     try:
         return data.decode("ascii")
     except UnicodeDecodeError:
         _log_fallback_once("PyMuPDF's xref_object", f"xref {xref} printed a byte outside ASCII")
+    return _fallback_object(doc, xref, compressed)
+
+
+def _fallback_object(doc: fitz.Document, xref: int, compressed: bool) -> str:
+    """``doc.xref_object`` with MuPDF's error re-raised like the exact printer's (``MuPdfObjectError``, message only,
+    raised outside the handler: no ``__context__``), so exhaustion there is read as exhaustion too (B-1)."""
+    try:
         return doc.xref_object(xref, compressed=compressed)
+    except (RuntimeError, fitz.mupdf.FzErrorBase) as exc:
+        failure = str(exc)
+    raise MuPdfObjectError(failure)
+
+
+# The low-level bindings :func:`printed_objects` uses (1.27.1).
+_BULK_API = ("ll_pdf_get_xref_entry_no_change", "ll_pdf_load_object", "ll_pdf_drop_obj", "ll_pdf_print_obj")
+_BULK_SLOTS = 512  # objects printed into one buffer
+
+
+def printed_objects(doc: fitz.Document, start: int = 1) -> Iterator[bytes]:
+    """The exact printed text of every object in use from slot ``start`` on, many objects per item.
+
+    For a pass over a whole table that only searches the text: the bytes :func:`xref_object_exact` returns, one
+    object after the other with nothing in between, at the cost of ``xref_object`` (2 us per object, a quarter of
+    :func:`xref_object_exact`).  Spaced, never ``compressed``: the compressed print glues an empty name to what follows.
+    Free slots cost no load; an object that does not load is skipped, except that running out of memory is raised.
+    """
+    mupdf = fitz.mupdf
+    stop = int(doc.xref_length())
+    as_pdf = getattr(fitz, "_as_pdf_document", None)
+    if as_pdf is None or not all(hasattr(mupdf, name) for name in _BULK_API):
+        _log_fallback_once("one object at a time", "PyMuPDF lacks " + " / ".join(_BULK_API))
+        for xref in range(start, stop):
+            try:
+                yield xref_object_exact(doc, xref).encode("ascii", "replace")
+            except (RuntimeError, ValueError) as exc:
+                if _ran_out_of_memory(exc):
+                    raise
+        return
+    entry_of, load, drop, print_object = (getattr(mupdf, name) for name in _BULK_API)
+    pdf = as_pdf(doc)  # stays referenced: the raw pointer lives as long as it does
+    raw = pdf.m_internal
+    for low in range(start, stop, _BULK_SLOTS):
+        buffer = mupdf.FzBuffer(1 << 16)
+        out = mupdf.FzOutput(buffer)
+        for xref in range(low, min(stop, low + _BULK_SLOTS)):
+            entry = entry_of(raw, xref)
+            if entry is None or entry.type not in ("n", "o"):
+                continue
+            try:
+                obj = load(raw, xref)
+                try:
+                    print_object(out.m_internal, obj, 0, 0)
+                finally:
+                    drop(obj)
+            except mupdf.FzErrorBase as exc:
+                if _ran_out_of_memory(exc):
+                    raise
+        out.fz_close_output()
+        yield bytes(mupdf.fz_buffer_extract_copy(buffer))
+
+
+def _ran_out_of_memory(exc: BaseException) -> bool:
+    return isinstance(exc, MemoryError) or re.search(r"alloc \([^)]*bytes\) failed|out of memory", str(exc)) is not None
+
+
+# An empty name (``/`` alone) followed by a number, a reference or a keyword, in spaced object text.  MuPDF's tight
+# writer glues the two (``model.doc_bytes.install_spaced_empty_names``).  The printer escapes every parenthesis and
+# backslash of a string, so a literal string ends at the first bare ``)``.
+_EMPTY_NAME = re.compile(rb"/\s+(?=[^/\[<(>\s\]])")
+_LITERAL_STRING = re.compile(rb"\((?:[^\\()]|\\.)*\)", re.DOTALL)
+_EMPTY_NAME_WRITTEN = "_pdf_editor_empty_name_written"
+
+
+def text_holds_empty_name(text: bytes) -> bool:
+    """Whether spaced object text holds an empty name before a number, a reference or a keyword, outside strings."""
+    if b"/ " not in text and b"/\n" not in text:
+        return False
+    return _EMPTY_NAME.search(_LITERAL_STRING.sub(b"()", text)) is not None
+
+
+def written_bytes_hold_empty_name(data: bytes) -> bool:
+    """The same question about a whole file MuPDF has just written spaced (``pretty``) and unencrypted, without object
+    streams: every object then stands in ``data`` as the printer wrote it.
+
+    For a table so large that loading each object again is what costs (334,093 slots: 0.6 s, this 0.05 s).  A slash
+    inside a stream is told apart by the object it falls into; only the part of an object before its stream is searched.
+    ``True`` may be wrong when stream bytes look like an object, ``False`` is not: no text MuPDF prints holds a bare
+    line end inside a string or a name, so the object head nearest before a name is its own.
+    """
+    for mark in (b"/ ", b"/\n"):
+        looked = 0  # the object of the last hit has been searched: only a head after it is a new object
+        hit = data.find(mark)
+        while hit >= 0:
+            head = data.rfind(b" obj\n", looked, hit)
+            if head >= 0:
+                end = data.find(b"\nendobj", head)
+                end = len(data) if end < 0 else end
+                stream = data.find(b"\nstream", head, end)
+                if text_holds_empty_name(data[head + 5 : end if stream < 0 else stream]):
+                    return True
+            looked = hit
+            hit = data.find(mark, hit + 1)
+    return False
+
+
+def note_written_text(doc: fitz.Document, text: str) -> None:
+    """Remember on ``doc`` that ``text``, about to be written into one of its objects, holds an empty name.
+
+    A search of the table that found none cannot be trusted after such a write, and the table does not grow: an undo
+    puts a page object back at its own number.  Every function that writes stored object text back calls this
+    (``test_empty_name_survives_save.py`` lists the reviewed ones that need not).
+    """
+    if text_holds_empty_name(text.encode("utf-8", "replace")):
+        setattr(doc, _EMPTY_NAME_WRITTEN, True)
+
+
+def empty_name_was_written(doc: fitz.Document) -> bool:
+    """Whether :func:`note_written_text` saw an empty name go into ``doc``."""
+    return bool(getattr(doc, _EMPTY_NAME_WRITTEN, False))
 
 
 def _object_at(doc: fitz.Document, xref: int, key: str, as_pdf: Callable[..., Any]) -> tuple[Any, Any]:
@@ -283,6 +411,7 @@ def xref_set_key_exact(doc: fitz.Document, xref: int, key: str, value: str) -> N
         or value[0] == "/" and _INVALID_NAME_CHARS.intersection(value[1:]) != set()
     ):
         raise ValueError("bad 'value'")
+    note_written_text(doc, value)
     api = _private(_SET_KEY_API)
     if api is None:
         _log_fallback_once("PyMuPDF's xref_set_key", "PyMuPDF lacks " + " / ".join(_SET_KEY_API))
@@ -355,4 +484,7 @@ def exact_set_key(doc: fitz.Document) -> Iterator[None]:
                 setattr(doc, "xref_set_key", had)
 
 
-__all__ = ["exact_set_key", "xref_key_holder", "xref_object_exact", "xref_set_key_exact"]
+__all__ = [
+    "empty_name_was_written", "exact_set_key", "note_written_text", "printed_objects", "text_holds_empty_name",
+    "written_bytes_hold_empty_name", "xref_key_holder", "xref_object_exact", "xref_set_key_exact",
+]

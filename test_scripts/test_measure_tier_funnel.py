@@ -75,10 +75,10 @@ def _simple_font_doc(body: bytes) -> fitz.Document:
     return doc
 
 
-def _marked_content_doc(show_op: bytes) -> fitz.Document:
+def _marked_content_doc(show_op: bytes, extra_key: bytes = b"") -> fitz.Document:
     """``show_op`` wrapped in a ``/P <</MCID 0>> BDC`` structure wrapper."""
     return _simple_font_doc(
-        b"BT /F1 12 Tf 72 700 Td /P <</MCID 0>> BDC " + show_op + b" EMC ET"
+        b"BT /F1 12 Tf 72 700 Td /P <</MCID 0" + extra_key + b">> BDC " + show_op + b" EMC ET"
     )
 
 
@@ -134,14 +134,13 @@ def _production_plan_reasons(doc: fitz.Document) -> list[str | None]:
 def test_plan_stage_reason_equals_production_classifier(show_op: bytes) -> None:
     """The funnel's plan-stage reason == ``prepare_tier0_plan``'s reason.
 
-    ``array_tj`` is the shape §1.1 measured (both sides say
-    ``not_single_literal_tj`` today -- the pin is the equality, not the
+    ``array_tj`` is the shape §1.1 measured (the pin is the equality, not the
     code).  ``literal_tj`` is where the stale mirror diverges: production
-    reaches ``admit_show_wrappers`` and refuses the ``/P`` structure
-    wrapper by name, while the mirror folds ``mc_depth != 0`` into
-    ``unsupported_text_state`` (§1.4).
+    reaches ``admit_show_wrappers`` and refuses the structure wrapper by name
+    (since T16-4X S2 only because it carries ``/Alt``), while the mirror
+    folds ``mc_depth != 0`` into ``unsupported_text_state`` (§1.4).
     """
-    doc = _marked_content_doc(show_op)
+    doc = _marked_content_doc(show_op, b"/Alt (x)")
     try:
         row = measure_tier_funnel.measure_document(doc, 30, 60)
         funnel = row["funnel"]
@@ -151,6 +150,22 @@ def test_plan_stage_reason_equals_production_classifier(show_op: bytes) -> None:
         assert expected[0] is not None and set(expected) == {expected[0]}
         assert funnel["plan_fail_reasons"] == {expected[0]: 2}
         assert funnel["plan_survivors"] == 0
+    finally:
+        doc.close()
+
+
+@pytest.mark.parametrize("show_op", [b"[(Hello)] TJ", b"[(He) 9 (llo)] TJ", b"(Hello) Tj"])
+def test_a_plainly_tagged_show_survives_the_plan_stage(show_op: bytes) -> None:
+    """The other half of the equality (T16-4X S2): what production admits, the funnel counts as a survivor."""
+    doc = _marked_content_doc(show_op)
+    try:
+        funnel = measure_tier_funnel.measure_document(doc, 30, 60)["funnel"]
+        assert funnel["samples_total"] == funnel["bind_survivors"] == 2, funnel
+        reasons = [r for r in _production_plan_reasons(doc) if r is not None]
+        assert sum(funnel["plan_fail_reasons"].values()) == len(reasons)
+        assert funnel["plan_survivors"] == 2 - len(reasons)
+        # Reversing a kerned pair rewrites both strings, which Tier 0 leaves to Tier 1.
+        assert set(reasons) == ({"advance_mismatch"} if b" 9 " in show_op else set())
     finally:
         doc.close()
 

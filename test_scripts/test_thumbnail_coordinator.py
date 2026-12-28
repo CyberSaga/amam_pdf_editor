@@ -116,7 +116,15 @@ def test_live_fallback_renders_at_most_one_page_before_yielding(qapp) -> None:
     assert turns[:2] == [1, 2]
 
 
-def test_file_worker_uses_captured_path_and_emits_qimages(qapp, tmp_path: Path) -> None:
+def test_file_worker_uses_captured_path_and_emits_qimages(qapp, tmp_path: Path, monkeypatch) -> None:
+    calls = []
+    original = thumbnail_module.rasterize_thumbnail
+
+    def tracked_raster(doc, page_index, profile):
+        calls.append((page_index, profile))
+        return original(doc, page_index, profile)
+
+    monkeypatch.setattr(thumbnail_module, "rasterize_thumbnail", tracked_raster)
     pdf = tmp_path / "clean.pdf"
     doc = fitz.open()
     doc.new_page()
@@ -144,6 +152,7 @@ def test_file_worker_uses_captured_path_and_emits_qimages(qapp, tmp_path: Path) 
     assert all(isinstance(images[0], QImage) for _start, images in painted)
     assert all(not isinstance(images[0], QPixmap) for _start, images in painted)
     assert all(images[0].width() >= 240 for _start, images in painted)
+    assert calls == [(0, "srgb"), (1, "srgb")]
     coordinator.cancel()
     coordinator.wait_for_done()
 
@@ -200,6 +209,7 @@ def test_controller_clean_source_resolution_never_captures_snapshot(tmp_path: Pa
     controller.model = MagicMock()
     controller.model.get_active_session_id.return_value = "sid"
     controller.model.session_has_unsaved_changes.return_value = False
+    controller.model.get_print_watermarks.return_value = []
     controller.model.get_session_meta.return_value = {"path": str(pdf), "saved_path": None}
     controller.model.password = "pw"
     controller.capture_worker_snapshot_bytes = MagicMock(side_effect=AssertionError("snapshot captured"))
@@ -253,12 +263,14 @@ def test_app_close_cancels_thumbnail_work_before_accepting(qapp) -> None:
     controller._thumbnail_coordinator = MagicMock()
     controller._has_active_print_submission = MagicMock(return_value=False)
     controller._has_active_optimize_submission = MagicMock(return_value=False)
+    controller._object_probe = MagicMock()
     controller.model = MagicMock()
     controller.model.get_dirty_session_ids.return_value = []
     event = MagicMock()
 
     controller.handle_app_close(event)
 
+    controller._object_probe.cancel_all.assert_called()
     controller._thumbnail_coordinator.cancel.assert_called_once_with()
     controller._thumbnail_coordinator.wait_for_done.assert_called_once_with(1000)
     event.accept.assert_called_once_with()
@@ -285,6 +297,12 @@ def _save_controller(model, coordinator) -> PDFController:
     controller.view = MagicMock()
     controller._thumbnail_coordinator = coordinator
     controller._thumb_gen_by_session = {}
+    controller._render_revision_by_session = {}
+    controller._page_render_quality_by_session = {}
+    controller._render_cache = {}
+    controller._render_cache_total_bytes = 0
+    controller._worker_snapshot_cache = None
+    controller._cancel_page_render_for_session = MagicMock()
     controller._invalidate_inline_editor_preview = MagicMock()
     controller._refresh_document_tabs = MagicMock()
     controller._update_undo_redo_tooltips = MagicMock()
@@ -295,14 +313,14 @@ def _save_controller(model, coordinator) -> PDFController:
 def _hold_worker_inside_a_render(monkeypatch, hold_s: float = 1.0):
     """Make the file worker sit inside a page render (target open) for ``hold_s``."""
     inside = threading.Event()
-    real_scale = thumbnail_module.thumbnail_render_scale
+    real_raster = thumbnail_module.rasterize_thumbnail
 
-    def slow_scale(page):
+    def slow_raster(doc, page_index, profile):
         inside.set()
         time.sleep(hold_s)
-        return real_scale(page)
+        return real_raster(doc, page_index, profile)
 
-    monkeypatch.setattr(thumbnail_module, "thumbnail_render_scale", slow_scale)
+    monkeypatch.setattr(thumbnail_module, "rasterize_thumbnail", slow_raster)
     return inside
 
 
@@ -475,3 +493,19 @@ def test_merge_export_joins_readers_before_writing_the_output(qapp) -> None:
 
     assert order == ["cancel", "join", "export", "open"]
     merged.close.assert_called_once_with()
+
+
+def test_live_thumbnail_renders_without_a_transaction_check(qapp) -> None:
+    """B7 drafts 4a (D17), inverted from the step-1 wait: a live render reads the published document, which a write
+    transaction leaves untouched until its one swap, so the coordinator renders at once (no ``live_allowed``)."""
+    rendered: list[int] = []
+    painted: list[int] = []
+    coordinator = ThumbnailCoordinator(
+        source_resolver=lambda _request: None,
+        live_renderer=lambda page, _profile: rendered.append(page) or _image(),
+        batch_consumer=lambda start, _images: painted.append(start),
+        identity_matches=lambda *_args: True,
+    )
+    coordinator.request("sid-a", 1, 0, 2, "srgb")
+    _pump_until(lambda: painted == [0, 1], 3000)
+    assert rendered == [0, 1] and painted == [0, 1]

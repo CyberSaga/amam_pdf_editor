@@ -33,6 +33,7 @@ from view.pdf_view import PDFView  # noqa: E402
 def _controller(error: Exception) -> PDFController:
     """A controller over a mock model whose every save raises ``error``."""
     controller = PDFController.__new__(PDFController)
+    controller._bump_render_revision = lambda *a, **k: None  # a save invalidates render state; not under test here
     controller.view = MagicMock()
     controller._background_file_readers_released = lambda **_k: nullcontext()  # type: ignore[method-assign]
     controller._invalidate_inline_editor_preview = MagicMock()
@@ -77,6 +78,54 @@ def test_a_lost_session_is_reported_as_written_not_as_a_plain_failure(monkeypatc
 @pytest.mark.parametrize(("prefix", "expected"), [("儲存失敗", "儲存失敗: boom"), ("另存失敗", "另存失敗: boom")])
 def test_an_ordinary_error_keeps_the_prefix(prefix, expected) -> None:
     assert PDFController._save_failure_text(prefix, PermissionError("boom")) == expected
+
+
+def _unknown_signature_state():
+    from model.text_commit.inspect import SignatureStateUnknown
+
+    return SignatureStateUnknown("signature state unknown: unparseable field tree")
+
+
+def _unknown_state_controller(monkeypatch, answer: bool):
+    """A controller whose first save reports an unknown signature state; the
+    consent dialog answers ``answer``.  Returns (controller, asked texts)."""
+    controller = _controller(PermissionError("unused"))
+    controller._refresh_annotations_if_renumbered = MagicMock()  # type: ignore[method-assign]
+    controller.model.save_as.side_effect = [_unknown_signature_state(), None]
+    asked: list[tuple[str, str]] = []
+
+    def _ask(_view, text, informative):
+        asked.append((text, informative))
+        return answer
+
+    monkeypatch.setattr(controller_module, "confirm_signature_loss", _ask)
+    return controller, asked
+
+
+def test_an_unknown_signature_state_asks_and_a_refusal_writes_nothing(monkeypatch) -> None:
+    shown = _error_spy(monkeypatch)
+    controller, asked = _unknown_state_controller(monkeypatch, answer=False)
+
+    controller.save_as("doc.pdf")
+
+    assert len(asked) == 1
+    assert "無法判定" in asked[0][0] and "簽章將失效" in asked[0][0]
+    assert controller.model.save_as.call_count == 1  # no retry without consent
+    assert shown == []  # a declined consent is not an error
+
+
+def test_an_unknown_signature_state_saves_by_full_rewrite_on_consent(monkeypatch) -> None:
+    shown = _error_spy(monkeypatch)
+    controller, asked = _unknown_state_controller(monkeypatch, answer=True)
+
+    controller.save_as("doc.pdf")
+
+    assert len(asked) == 1
+    calls = controller.model.save_as.call_args_list
+    assert len(calls) == 2
+    assert calls[0].kwargs == {}
+    assert calls[1].kwargs == {"allow_signature_loss": True}
+    assert shown == []
 
 
 def test_save_session_as_dialog_failure_also_reports_the_lost_session(monkeypatch) -> None:
@@ -158,6 +207,7 @@ def test_close_path_with_a_real_model_names_the_recovery_copy(tmp_path, monkeypa
         model.edit_count += 1
 
         controller = PDFController.__new__(PDFController)
+        controller._bump_render_revision = lambda *a, **k: None  # a save invalidates render state; not under test here
         controller.view = MagicMock()
         controller.model = model
         controller._background_file_readers_released = lambda **_k: nullcontext()  # type: ignore[method-assign]
@@ -448,6 +498,7 @@ def test_live_tab_signals_still_reach_their_slots_guard(monkeypatch, qapp, tmp_p
 
 def test_live_only_passes_only_the_arguments_the_slot_accepts_guard() -> None:
     controller = PDFController.__new__(PDFController)
+    controller._bump_render_revision = lambda *a, **k: None  # a save invalidates render state; not under test here
     controller.model = MagicMock()
     controller.model.session_lost = False
     seen: list[tuple] = []
@@ -476,6 +527,7 @@ def test_is_lost_reads_a_model_without_the_lost_session_api_as_live_guard() -> N
     lost; only a real ``True`` from the model marks a lost session.
     """
     controller = PDFController.__new__(PDFController)
+    controller._bump_render_revision = lambda *a, **k: None  # a save invalidates render state; not under test here
     controller.model = SimpleNamespace()
     assert controller._is_lost() is False
     assert controller._is_lost("sid") is False
@@ -509,6 +561,7 @@ def test_pdf_model_exposes_every_lost_session_name_the_controller_reads_guard() 
         assert model.is_session_lost("no-such-session") is False
         assert model.lost_session_error() is None
         controller = PDFController.__new__(PDFController)
+        controller._bump_render_revision = lambda *a, **k: None  # a save invalidates render state; not under test here
         controller.model = model
         assert controller._is_lost() is False
         assert controller._is_lost("no-such-session") is False

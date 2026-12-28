@@ -57,6 +57,22 @@ _JUNK_OBJECTS = 5
 
 # ---------------------------------------------------------------- fixtures
 
+@pytest.fixture(autouse=True)
+def _secure_save_renumbers_the_live_doc(monkeypatch):
+    """Force the secure level to 4 so a latched save renumbers the live doc.
+
+    Production no longer renumbers the live doc anywhere: the latched save is
+    level 1 (numbering kept), optimize saves a clone, export saves a new
+    document and print prunes a clone.  The renumbering safeguards under test
+    are therefore dormant in production; forcing garbage>=2 here is coverage of
+    those dormant safeguards in case the level is raised.  The whole file runs
+    at 4 (autouse) because the renumbering tests are not separable cheaply.
+    """
+    import model.pdf_model as pdf_model_module
+
+    monkeypatch.setattr(pdf_model_module, "SECURE_SAVE_GARBAGE_LEVEL", 4)
+
+
 
 def _layered_pdf(path: Path, *, junk: int = 0) -> Path:
     doc = fitz.open()
@@ -64,7 +80,8 @@ def _layered_pdf(path: Path, *, junk: int = 0) -> Path:
         xref = doc.get_new_xref()
         doc.update_object(xref, "<< /Junk 1 >>")
     ocg = doc.add_ocg("Layer A", on=True)
-    stream = b"/OC /oc1 BDC BT /F1 12 Tf 72 700 Td [(Price) ( 2024)] TJ ET EMC"
+    # The leading kern (0) keeps the true-text engine out, so an edit here goes through the legacy rebuild.
+    stream = b"/OC /oc1 BDC BT /F1 12 Tf 72 700 Td [0 (Price) ( 2024)] TJ ET EMC"
     page = nsl._add_raw_page(doc, stream)
     resources = doc.xref_get_key(page.xref, "Resources")[1].strip()
     doc.xref_set_key(
@@ -675,7 +692,7 @@ def test_print_in_secure_session_keeps_live_numbering_and_still_prunes(tmp_path,
         assert sorted(a.xref for a in model.doc[0].annots()) == annots
         printed = fitz.open("pdf", out)
         try:
-            assert printed.xref_length() < length, "the print copy must still take the garbage=4 prune"
+            assert printed.xref_length() < length, "the print copy must still take the secure-level prune"
             assert printed.page_count == model.doc.page_count
         finally:
             printed.close()

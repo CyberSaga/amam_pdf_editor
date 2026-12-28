@@ -116,15 +116,29 @@ def _open(path: Path, *, password: str | None = None, append: bool = False) -> P
 
 
 def _count_object_reads(monkeypatch) -> list[int]:
-    """Every xref ``Document.xref_object`` is asked for from now on (any handle)."""
+    """Every xref object read from now on, through the public ``Document.xref_object`` or the
+    native ``pdf_load_object`` the open-time walk uses (a read through the former is not
+    counted twice if it reaches the latter)."""
     probes: list[int] = []
     original = fitz.Document.xref_object
+    original_load = fitz.mupdf.pdf_load_object
+    in_public = [False]
 
     def _counting(self, xref, *args, **kwargs):
         probes.append(xref)
-        return original(self, xref, *args, **kwargs)
+        in_public[0] = True
+        try:
+            return original(self, xref, *args, **kwargs)
+        finally:
+            in_public[0] = False
+
+    def _counting_load(pdf, xref, *args, **kwargs):
+        if not in_public[0]:
+            probes.append(xref)
+        return original_load(pdf, xref, *args, **kwargs)
 
     monkeypatch.setattr(fitz.Document, "xref_object", _counting)
+    monkeypatch.setattr(fitz.mupdf, "pdf_load_object", _counting_load)
     return probes
 
 
@@ -286,7 +300,17 @@ def test_ctrl_s_after_a_compacting_open_writes_a_compact_file_with_identical_tex
         new_length, new_free, new_text, repaired = _file_stats(path)
         assert new_text == text
         assert new_free == 0
-        assert new_length <= length - free + 1
+        # The full save writes object streams: its containers (object streams
+        # + the xref stream) take the numbers past the compacted table.
+        with fitz.open(str(path)) as saved:
+            containers = sum(
+                1
+                for x in range(1, saved.xref_length())
+                if "/Type/ObjStm" in saved.xref_object(x, compressed=True)
+                or "/Type/XRef" in saved.xref_object(x, compressed=True)
+            )
+        assert containers >= 2
+        assert new_length <= length - free + 1 + containers
         assert not repaired
         assert path.read_bytes().count(b"%%EOF") == 1, "a full rewrite, not an append"
         # The fingerprint chokepoint recorded our own write: a second Ctrl+S is not refused.
@@ -347,14 +371,18 @@ def test_two_tabs_one_compacted_one_file_backed(tmp_path) -> None:
 # ---------------------------------------------------------------- bounds and fallbacks
 
 
-def test_a_file_above_the_size_cap_is_not_compacted_and_walked_only_once(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("vector_edit", ["1", "0"])
+def test_a_file_above_the_size_cap_is_not_compacted_and_walked_only_once(tmp_path, monkeypatch, vector_edit) -> None:
     """Above the compaction size cap nothing is compacted.  Since OD-FS1-READALL
     the open reads every object once anyway (lazy-damage repair at open, own
-    slot cap ``MAX_READ_ALL_SLOTS``); the compaction census adds no second walk."""
+    slot cap ``MAX_READ_ALL_SLOTS``); the compaction census adds no second walk.
+    While vector editing is on (the default) the open-time graphics-state capture
+    (B7 D42) reads each PAGE object once more, and nothing else."""
     from collections import Counter
 
     from model import xref_compaction
 
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", vector_edit)
     path = _make_pdf(tmp_path / "grown.pdf", free=2 * MIN_FREE_SLOTS)
     length = _file_stats(path)[0]
     monkeypatch.setattr(xref_compaction, "MAX_FILE_BYTES", path.stat().st_size - 1)
@@ -363,7 +391,9 @@ def test_a_file_above_the_size_cap_is_not_compacted_and_walked_only_once(tmp_pat
     try:
         assert PDFModel._backing_file(model.doc) == path.resolve()
         assert model.doc.xref_length() == length
-        assert Counter(probes) == Counter(range(1, length)), "one read-all walk, no census walk"
+        at_open = Counter(probes)
+        captured = [model.doc.page_xref(i) for i in range(len(model.doc))] if vector_edit == "1" else []
+        assert at_open == Counter(range(1, length)) + Counter(captured), "one read-all walk, no census walk"
     finally:
         model.close()
 
@@ -376,13 +406,27 @@ def test_a_compacting_open_walks_the_table_only_once(tmp_path, monkeypatch) -> N
     length = _file_stats(path)[0]
     probes: list[int] = []
     original = fitz.Document.xref_object
+    from model import xref_compaction
+
+    original_reader = xref_compaction._object_null_reader
 
     def _counting(self, xref, *args, **kwargs):
         if PDFModel._backing_file(self) is not None:
             probes.append(xref)  # only the file-backed handle, not the compacted copy
         return original(self, xref, *args, **kwargs)
 
+    def _counting_reader(doc):
+        # The open-time walk reads through the native loader, not xref_object.
+        read = original_reader(doc)
+
+        def counted(xref):
+            probes.append(xref)
+            return read(xref)
+
+        return counted
+
     monkeypatch.setattr(fitz.Document, "xref_object", _counting)
+    monkeypatch.setattr(xref_compaction, "_object_null_reader", _counting_reader)
     model = _open(path)
     try:
         assert PDFModel._backing_file(model.doc) is None, "compacted"
@@ -412,7 +456,11 @@ def test_a_failing_census_walk_skips_compaction_and_still_opens(tmp_path, monkey
     def _boom(self, xref, *args, **kwargs):
         raise RuntimeError("walk failed")
 
+    def _boom_native(pdf, xref, *args, **kwargs):
+        raise RuntimeError("walk failed")
+
     monkeypatch.setattr(fitz.Document, "xref_object", _boom)
+    monkeypatch.setattr(fitz.mupdf, "pdf_load_object", _boom_native)
     model = _open(path)
     try:
         assert PDFModel._backing_file(model.doc) == path.resolve()

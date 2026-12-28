@@ -327,7 +327,7 @@ def test_rederive_growth_checks_delegates_to_the_helper_core(oracle_runs, monkey
     assert len(calls) == 1
     args, kwargs = calls[0]
     assert args == (run.source, 0, run.before_show, run.frame, run.target_vis, run.verify_vis, run.adv_old)
-    assert kwargs == {"prepared": None, "x_pre": 0.0, "k_inner": 0.0}
+    assert kwargs == {"prepared": None, "x_pre": 0.0, "k_inner": 0.0, "after_doc": run.after}
     assert glyphs == 3
     assert got == rd._ascii(detail) and len(got) == 300
     monkeypatch.setattr(helpers, "growth_zone_checks", lambda *args, **kwargs: (0, None))

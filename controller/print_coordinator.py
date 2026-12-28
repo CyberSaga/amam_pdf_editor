@@ -17,7 +17,9 @@ stall/terminate transitions, and progress-dialog ownership — is byte-identical
 
 from __future__ import annotations
 
+import importlib
 import logging
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -28,7 +30,9 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import QDialog, QMessageBox, QProgressDialog
 
-from src.printing import PrintDispatcher, PrintHelperTerminatedError, PrintingError
+from controller.worker_registry import get_registry
+from model.doc_bytes import refuse_lossy_rewrite
+from src.printing import PrintHelperTerminatedError, PrintingError
 from src.printing.helper_protocol import PrintHelperJob
 from src.printing.messages import (
     PRINT_CLOSING_MESSAGE,
@@ -39,14 +43,36 @@ from src.printing.messages import (
     PRINT_TERMINATE_BUTTON_TEXT,
     PRINT_TERMINATING_MESSAGE,
 )
-from src.printing.print_dialog import UnifiedPrintDialog
-from src.printing.subprocess_runner import PrintSubprocessRunner
-from view.message_boxes import show_error
+from utils.qt_workers import retire_worker_with
+from view.message_boxes import plain_text, show_error
 
 if TYPE_CHECKING:
     from controller.pdf_controller import PDFController
+    from src.printing.dispatcher import PrintDispatcher
+    from src.printing.subprocess_runner import PrintSubprocessRunner
 
 logger = logging.getLogger(__name__)
+
+_LAZY_PRINT_SYMBOLS = {
+    'PrintDispatcher': 'src.printing.dispatcher',
+    'UnifiedPrintDialog': 'src.printing.print_dialog',
+    'PrintSubprocessRunner': 'src.printing.subprocess_runner',
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_PRINT_SYMBOLS.get(name)
+    if module_name is None:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    value = getattr(importlib.import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def _lazy_print_symbol(name: str):
+    # Bare global lookups bypass module __getattr__; preserve monkeypatched
+    # classes and lazily resolved real-class identity at this existing seam.
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 @dataclass(frozen=True)
@@ -135,6 +161,8 @@ class PrintCoordinator:
         self._print_thread: QThread | None = None
         self._print_worker: _PrintSubmissionWorker | None = None
         self._print_runner: PrintSubprocessRunner | None = None
+        # Ledger charge for the helper process, held from start to confirmed exit.
+        self._print_lease = None
         self._print_worker_bridge: _PrintWorkerBridge | None = None
         self._print_close_pending = False
         self._print_stalled = False
@@ -143,7 +171,7 @@ class PrintCoordinator:
         self._print_work_dir: str | None = None
 
     def connect_bridge(self) -> None:
-        """Lazy-init the GUI-thread bridge + dispatcher (from PDFController.activate())."""
+        """Idempotently initialize the GUI-thread bridge on first print use."""
         if self._print_worker_bridge is None:
             self._print_worker_bridge = _PrintWorkerBridge(self._c.view)
             self._print_worker_bridge.progress.connect(self._update_print_progress_dialog)
@@ -151,7 +179,7 @@ class PrintCoordinator:
             self._print_worker_bridge.failed.connect(self._on_print_submission_failed)
             self._print_worker_bridge.thread_finished.connect(self._on_print_thread_finished)
         if self.print_dispatcher is None:
-            self.print_dispatcher = PrintDispatcher()
+            self.print_dispatcher = _lazy_print_symbol('PrintDispatcher')()
 
     def has_active_job(self) -> bool:
         return self._print_thread is not None or self._print_runner is not None
@@ -230,6 +258,7 @@ class PrintCoordinator:
 
     def _start_print_submission(self, options) -> None:
         self._c.activate()
+        self.connect_bridge()
         bridge = self._print_worker_bridge
         if bridge is None:
             raise RuntimeError("Print worker bridge is not initialized")
@@ -257,7 +286,7 @@ class PrintCoordinator:
             job_id=str(uuid.uuid4()),
             work_dir=work_dir,
         )
-        thread = QThread(self._c.view)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _PrintSubmissionWorker(request)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -265,13 +294,26 @@ class PrintCoordinator:
         worker.prepared.connect(bridge.forward_prepared)
         worker.failed.connect(bridge.forward_failed)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
+        retirement = retire_worker_with(thread, worker)
         thread.finished.connect(bridge.notify_thread_finished)
-        thread.finished.connect(thread.deleteLater)
         self._print_thread = thread
         self._print_worker = worker
         self._print_stalled = False
-        thread.start()
+        # The submission worker only builds the helper job and ends at once: nothing to cancel.
+        if not get_registry().start_owned(thread, None, dispose=True):
+            retirement.release()
+            # Shutdown began: nothing started, so undo as a finished submission would.
+            self._print_thread = None
+            self._print_worker = None
+            self._discard_print_work_dir()
+            self._finalize_print_submission()
+            self._complete_active_print_submission_if_idle()
+
+    def _discard_print_work_dir(self) -> None:
+        """A refused start leaves the ``mkdtemp`` directory with no runner that would clean it."""
+        work_dir, self._print_work_dir = self._print_work_dir, None
+        if work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     def _create_print_runner(self, job: PrintHelperJob) -> PrintSubprocessRunner:
         work_dir = self._print_work_dir or str(Path(job.input_pdf_path or ".").parent)
@@ -279,7 +321,7 @@ class PrintCoordinator:
         # Hand the document to the runner (which streams it to stdin) and clear it from
         # the job so the decrypted payload has exactly one owner from here on.
         job.pdf_bytes = None
-        return PrintSubprocessRunner(
+        return _lazy_print_symbol('PrintSubprocessRunner')(
             job,
             work_dir=work_dir,
             parent=self._c.view,
@@ -295,18 +337,41 @@ class PrintCoordinator:
         runner.failed.connect(self._on_print_submission_failed)
         runner.finished.connect(self._on_print_runner_finished)
         self._print_runner = runner
-        runner.start()
+        self._reserve_print_helper()
+        # Admission is applied where the CHILD launches: a helper started after shutdown began would
+        # be outside the quit gate.  The entry stays alive until the runner's own finished handling
+        # cleared ``_print_runner`` (the process exited); a quit without a close veto (a direct
+        # ``app.quit()``, the session ending) terminates the helper rather than orphaning it.
+        try:
+            admitted = get_registry().start_owned_child(
+                runner.start,
+                alive=lambda: self._print_runner is runner,
+                cancel=runner.terminate,
+                label="print helper",
+            )
+        except BaseException:
+            # No finished signal will follow a start() that raised.
+            self._release_print_helper()
+            raise
+        if not admitted:
+            # Shutdown began: the helper was not launched, so no finished signal will follow.
+            self._release_print_helper()
+            self._print_runner = None
+            runner.deleteLater()
+            self._discard_print_work_dir()
+            self._finalize_print_submission()
+            self._complete_active_print_submission_if_idle()
 
     def _on_print_submission_succeeded(self, result) -> None:
         route = result.route if hasattr(result, "route") else ""
         message = result.message if hasattr(result, "message") else str(result)
         self._finalize_print_submission()
-        if self._print_close_pending:
+        if self._print_close_pending or get_registry().admission_closed:
             return
         QMessageBox.information(
             self._c.view,
             "列印送出",
-            f"{message}\n路徑: {route}",
+            plain_text(f"{message}\n路徑: {route}"),
         )
 
     def _on_print_submission_stalled(self) -> None:
@@ -332,13 +397,16 @@ class PrintCoordinator:
         if isinstance(exc, PrintHelperTerminatedError):
             logger.warning("列印背景工作已終止: %s", exc)
             return
+        # No modal dialog while the application shuts down: it would be opened inside the quit
+        # gate's drain and block the GUI thread (and the ceiling) until someone dismissed it.
+        quiet = self._print_close_pending or get_registry().admission_closed
         if isinstance(exc, PrintingError):
             logger.error(f"列印失敗: {exc}")
-            if not self._print_close_pending:
+            if not quiet:
                 show_error(self._c.view, f"列印失敗: {exc}")
             return
         logger.error(f"列印發生非預期錯誤: {exc}")
-        if not self._print_close_pending:
+        if not quiet:
             show_error(self._c.view, f"列印發生非預期錯誤: {exc}")
 
     def _finalize_print_submission(self) -> None:
@@ -349,8 +417,28 @@ class PrintCoordinator:
         self._print_worker = None
         self._complete_active_print_submission_if_idle()
 
+    def _reserve_print_helper(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        ledger = getattr(QApplication.instance(), '_pdf_resource_ledger', None)
+        if ledger is None:
+            return
+        from src.render_worker.admission import PRINT_HELPER_CHARGE
+
+        # A user-requested print is never refused: refusing would only drop the job.
+        # The charge keeps optional renderers from starting while it runs.
+        self._print_lease = ledger.try_reserve('print-helper', 'process', PRINT_HELPER_CHARGE, required=True)
+        self._print_ledger = ledger
+
+    def _release_print_helper(self) -> None:
+        lease, self._print_lease = self._print_lease, None
+        if lease is not None:
+            self._print_ledger.retire_process(lease)
+            self._print_ledger.process_exited(lease)
+
     def _on_print_runner_finished(self) -> None:
         self._print_runner = None
+        self._release_print_helper()
         self._complete_active_print_submission_if_idle()
 
     def _complete_active_print_submission_if_idle(self) -> None:
@@ -380,8 +468,10 @@ class PrintCoordinator:
             self._print_dialog.raise_()
             self._print_dialog.activateWindow()
             return
+        refuse_lossy_rewrite(self._c.model.doc)  # before the dialog: the controller shows the reason
 
         try:
+            self.connect_bridge()
             if self.print_dispatcher is None:
                 raise RuntimeError("Print dispatcher is not initialized")
             printers = self.print_dispatcher.list_printers()
@@ -389,7 +479,7 @@ class PrintCoordinator:
                 show_error(self._c.view, "找不到可用的印表機")
                 return
 
-            self._print_dialog = UnifiedPrintDialog(
+            self._print_dialog = _lazy_print_symbol('UnifiedPrintDialog')(
                 parent=self._c.view,
                 dispatcher=self.print_dispatcher,
                 printers=printers,

@@ -1,4 +1,20 @@
 {
+  "model": "opus",
+  "advisorModel": "opus",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "high"
+    },
+    "claude-sonnet-5-5": {
+      "effortLevel": "high"
+    },
+    "claude-fable-5-1": {
+      "effortLevel": "high"
+    }
+  },
+  "env": {
+    "CLAUDE_COLD_GATE_MODE": "off"
+  },
   "permissions": {
     "allow": [
       "Bash(.venv/Scripts/python.exe -m ruff check .)",
@@ -8,11 +24,12 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Edit|Write",
+        "matcher": "Edit|Write|Bash|PowerShell",
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/hooks/ruff_on_edit.py"
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/ruff_on_edit.py\"",
+            "timeout": 60
           }
         ]
       }
@@ -47,6 +64,51 @@
             "timeout": 20
           }
         ]
+      },
+      {
+        "matcher": "Agent|Workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/model_route_guard.py\"",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/retry_cap_footer.py\"",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/review_recurrence_guard.py\"",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/shell_edit_guard.py\"",
+            "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/ruff_on_edit.py\"",
+            "timeout": 20
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -77,12 +139,41 @@
             "type": "command",
             "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/pre_paste_gate.py\" --event stop",
             "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/owner_ask_guard.py\"",
+            "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/away_idle_guard.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/model_route_guard.py\" --event start",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PROJECT_DIR:-.}/scripts/hooks/model_route_guard.py\" --event release",
+            "timeout": 20
           }
         ]
       }
     ]
-  },
-  "enabledPlugins": {
-    "tokeneconomizer@tokeneconomizer": true
   }
 }

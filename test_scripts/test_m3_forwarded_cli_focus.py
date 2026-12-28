@@ -10,6 +10,8 @@ import fitz
 import pytest
 from PySide6.QtCore import Qt
 
+pytestmark = pytest.mark.qt_serial  # a fixed 600 ms pump after a modal must cover a 150 ms retry timer + open (3x)
+
 
 class TestForwardedCliFocus:
     """When a PDF is forwarded via CLI to an existing instance, the graphics_view

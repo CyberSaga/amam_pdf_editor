@@ -31,7 +31,7 @@ TESTS = Path(__file__).resolve().parent
 if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
-from model.pdf_model import PDFModel  # noqa: E402
+from model.pdf_model import SECURE_SAVE_GARBAGE_LEVEL, PDFModel  # noqa: E402
 
 ORPHAN_BYTES = 200_000
 SMALL_LIMIT = 20_000
@@ -320,9 +320,9 @@ def test_the_prepared_doc_branch_prunes_the_output(tmp_path, same_path) -> None:
     _assert_no_unreachable_in_file(out)
 
 
-def test_the_secure_path_never_uses_garbage_1(tmp_path, monkeypatch) -> None:
-    """Characterization: secure_save_required keeps the garbage=4 rewrite for
-    every serialization (the pruning change touches only the non-secure writes)."""
+def test_the_secure_path_uses_the_secure_garbage_level(tmp_path, monkeypatch) -> None:
+    """Characterization: secure_save_required serializes at SECURE_SAVE_GARBAGE_LEVEL
+    (level 1 since 2026-11-11; the leakage test is the evidence)."""
     path = _make_pdf(tmp_path / "doc.pdf")
     model = _open(path, incremental=True)
     try:
@@ -337,7 +337,7 @@ def test_the_secure_path_never_uses_garbage_1(tmp_path, monkeypatch) -> None:
 
         monkeypatch.setattr(model, "_save_doc", _spy)
         model.save_as(str(path))
-        assert calls and all(g == 4 for g in calls), calls
+        assert calls and all(g == SECURE_SAVE_GARBAGE_LEVEL for g in calls), calls
     finally:
         model.close()
 
@@ -1665,9 +1665,12 @@ def test_needs_pass_is_only_read_where_the_handle_is_known_unauthenticated() -> 
         ("model/pdf_model.py", "open_pdf"),
         # F11-OPEN-1: read once on the fresh ``fitz.open(stream=...)`` handle, before authenticate.
         ("model/pdf_model.py", "import_session_transfer"),
-        ("model/pdf_model.py", "_open_numbering_clone"),
         # S17-ENC-MERGE: the one place a KEEP serialization is reopened and unlocked (fresh handle, read before authenticate).
         ("model/pdf_model.py", "_open_authenticated"),
+        # B7 drafts 1a (D15): read once on the fresh in-memory copy, before authenticate
+        # (1b moved the read from isolated_copy into open_isolated_copy; B7 drafts 3 moved it into
+        # open_isolated_copy_with_bytes, which open_isolated_copy wraps).
+        ("model/doc_bytes.py", "open_isolated_copy_with_bytes"),
         ("model/pdf_model.py", "_atomic_full_save"),
         ("model/pdf_model.py", "_reauthenticate_if_needed"),
         ("model/tools/watermark_tool.py", "prepare_doc_for_save"),
@@ -1968,7 +1971,7 @@ def test_real_file_saved_repeatedly_passes_a_strict_reader(tmp_path) -> None:
     (through pikepdf) is the strict reader the old multi-save tests lacked."""
     import shutil
 
-    pikepdf = pytest.importorskip("pikepdf")
+    pikepdf = pytest.importorskip("pikepdf", exc_type=ImportError)
     source = ROOT / "test_files" / "1.pdf"
     if not source.is_file():
         pytest.skip("test_files/1.pdf not available")
@@ -2531,12 +2534,20 @@ def test_a_failed_install_after_the_close_rebinds_the_live_doc_with_numbering_an
     try:
         _edit_and_orphan(model, orphan=False)
         epoch, length = model.xref_epoch, model.doc.xref_length()
+        objects = [model.doc.xref_object(x, compressed=True) for x in range(1, length)]
         with monkeypatch.context() as patch:
             _fail_install(patch, "replace")
             with pytest.raises(PermissionError):
                 model.save_as(str(path))
         assert model.xref_epoch == epoch, "garbage=1 keeps the numbering: snapshots stay valid"
-        assert model.doc.xref_length() == length
+        # Every object keeps its number; the full save's object / xref stream
+        # containers (``use_objstms``) take the numbers past the table.
+        assert [model.doc.xref_object(x, compressed=True) for x in range(1, length)] == objects
+        assert all(
+            "/Type/ObjStm" in model.doc.xref_object(x, compressed=True)
+            or "/Type/XRef" in model.doc.xref_object(x, compressed=True)
+            for x in range(length, model.doc.xref_length())
+        )
         backing = model._backing_file(model.doc)
         assert backing is not None and backing != path.resolve()
         assert model._model_temp_file_of(model.doc) is not None
@@ -2637,9 +2648,9 @@ def test_a_failed_secure_overwrite_of_the_open_file_keeps_the_session_edits(
             with pytest.raises(PermissionError) as raised:
                 model.save_as(str(path))
         assert raised.value.errno == 13, "the real error must surface"
-        # the garbage=4 save renumbered the live doc (new epoch); the rebind keeps that epoch
+        # the level-1 secure save keeps the numbering (same epoch); the rebind keeps it
         epoch = seen[-1]
-        assert epoch != epoch_before
+        assert epoch == epoch_before
         assert path.read_bytes() == before, "the target is untouched"
         assert not model.doc.is_closed
         assert "MY EDIT" in model.doc[0].get_text(), "the unsaved edit must not be lost"

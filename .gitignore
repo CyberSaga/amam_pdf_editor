@@ -24,6 +24,7 @@ output/
 .cursor/
 .agents/*
 !.agents/skills/
+!.agents/hooks.json
 .worktrees/
 # scripts/run_suite.py output (logs, heartbeats, junit, evidence)
 .run_suite/
@@ -42,7 +43,6 @@ for_Linux/
 for_Windows/
 
 # 文件
-docs/solutions.md
 docs/prompts.md
 memory
 最佳化的PDF/
@@ -96,3 +96,8 @@ _evidence_pilot/**/preview-*.png
 _evidence_pilot/INGEST/
 # Corpus census (brief section 3.8): hash-identifies the proprietary corpus, never committed
 _evidence_pilot/*_census/
+
+# Local experiment records, API responses/budget ledger, and machine handoffs.
+_evidence_pilot/
+/handoff-82a18060.md
+/handoff-new-machine.md

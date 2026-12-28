@@ -18,6 +18,7 @@ repository。安全政策與漏洞回報範圍請見 `SECURITY.md`。
 - 可將一個或多個本機 PDF 直接拖曳到視窗上開啟成分頁（拖曳不會自動合併）
 - 頁面操作：刪除、旋轉、插入、匯出、合併
 - 操作物件模式：可移動/縮放/旋轉/刪除矩形與圖片，且允許物件彼此重疊
+- 編輯向量物件模式：點選頁面上的線條並刪除（可復原/重做；加密檔不支援）；設定環境變數 `PDF_EDITOR_VECTOR_EDIT=0` 可關閉
 - 檔案頁籤提供最佳化副本輸出：內建 `快速` / `平衡` / `極致壓縮` 預設、可按需查看空間審計報告，並顯示容量縮減摘要
 - 單一匯出對話框：可選當前頁/指定頁、DPI（`72` 到 `2400`）、輸出 PDF 或影像（`JPG/PNG/TIFF`）
 - 重疊安全的文字編輯，並具備所見即所得（WYSIWYG）保真度：點擊文字時，編輯框以凍結的 PyMuPDF 預覽影格開啟，字形不會跳動；在任何縮放比例與 DPI 下，編輯框大小、換行寬度與行高均與來源 PDF 完全一致
@@ -39,10 +40,9 @@ repository。安全政策與漏洞回報範圍請見 `SECURITY.md`。
 
 - 功能行為：`docs/FEATURES.md`
 - 架構與邊界：`docs/ARCHITECTURE.md`
-- 問題歷程與修正：`docs/solutions.md`
+- 問題歷程與修正：`docs/history/solutions.md`
 - 安全政策：`SECURITY.md`
 - 貢獻指南：`CONTRIBUTING.md`
-- 測試腳本索引：`test_scripts/TEST_SCRIPTS.md`
 
 ## 環境需求
 
@@ -69,7 +69,7 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r optional-requirements.txt
 ```
 
-OCR 說明：OCR 功能使用 Surya，需安裝 `surya-ocr`（選用 `torch`）。請執行 `pip install surya-ocr torch` 或使用 `optional-requirements.txt`。GPU 會自動優先使用（CUDA → MPS → CPU），並可在 OCR 對話框中手動設定。
+OCR 說明：OCR 功能使用 Surya，需安裝 `surya-ocr`（選用 `torch`）。請執行 `.venv\Scripts\python -m pip install -r ocr-requirements.txt`。GPU 會自動優先使用（CUDA → MPS → CPU），並可在 OCR 對話框中手動設定。
 
 ## 執行
 
@@ -82,7 +82,7 @@ python main.py
 重新打包前，先刷新建置環境相依套件，確保輸出的執行檔符合 `requirements.txt`：
 
 ```text
-.venv\Scripts\python -m pip install -U "Pillow>=12.2.0" numpy
+.venv\Scripts\python -m pip install -U "Pillow>=13.0.0" numpy
 ```
 
 ```text

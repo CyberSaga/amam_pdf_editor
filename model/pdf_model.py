@@ -12,33 +12,58 @@ import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
+import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
 import fitz
+import unicodedata
 
 # Optimizer internals live in `model/pdf_optimizer.py`.
 # `PDFModel` keeps the public facade stable and delegates to the internal module.
 from model import doc_bytes, pdf_object_ops, pdf_optimizer, pdf_text_edit, save_compaction, signed_append_save
-from model import outline_ops, page_refs, xref_compaction
+from model import ocr_history, ocr_layer
+from model import content_scan, fitz_setup, outline_ops, page_refs, pdf_content_ops, table_objects, xref_compaction
+from model.content_scan import StreamScan
+from model.inline_image_resources import device_space_redefined
 from model.navigation_graft import NavigationGraft
-from model.edit_commands import CommandManager, DocSnapshot, EditTextResult, MaintenanceBook
-from model.object_requests import DeleteObjectRequest, MoveObjectRequest, ObjectHitInfo, RotateObjectRequest
-from model.object_requests import ResizeObjectRequest
+from model.edit_commands import (
+    CommandManager,
+    DocSnapshot,
+    EditTextResult,
+    MaintenanceBook,
+    next_revision,
+    stored_file_paths_of,
+)
+from model.paragraph_line_pitch import LineSpacing, line_spacing, set_line_spacing
+from model.write_gate import Applied, Deferred, DocumentWriteGate, Lease, Stale, TransactionRecoveryFailed, WriteGateBusy
+from model.write_gate import install as _install_write_gate
+from model.object_requests import (
+    DeleteObjectRequest,
+    MoveObjectRequest,
+    ObjectHitInfo,
+    ObjectLookupPending,
+    OcrTextHit,
+    RotateObjectRequest,
+)
+from model.object_requests import ResizeObjectRequest, VectorSelectionInfo, VectorSelectionQuery
 from model.object_op_refusal import ObjectOpRefused
+from model.ocr_layer import OcrTextNotWritable
 from model.edit_requests import RebuildConsent, SourceShowRef, UnkeepableGlyph
 from model.joined_edit_runs import (
     JoinedEditGroup,
     JoinedEditRun,
     prove_joined_group,
 )
-from model.page_content_text import content_text
+from model.page_content_text import content_text, visible_clip_text
 from model.rtl_text import contains_rtl
 from model.selection_text import clip_directions, order_run_glyphs, whitespace_between_runs, whitespace_chars
 from model.page_snapshot import (
@@ -51,8 +76,8 @@ from model.text_block import (
     EditableParagraph,
     EditableSpan,
     TextBlockManager,
-    rotation_degrees_from_dir,
 )
+from model.text_block_parsing import compose_block_text_for_hit, indexed_blocks, is_ocr_block
 from model.geometry import (
     clamp_rect_to_page,
     rect_overlap_ratio,
@@ -65,19 +90,23 @@ from model.geometry import (
 )
 from model.text_commit.dto import CommitOutcome, CommitStatus, RejectReason, TextCommitSettings
 from model.text_commit.engine import TieredCommitEngine
-from model.text_commit.transforms import insert_text_page_space
+from model.text_commit.transforms import insert_text_page_space, shape_writer_scale
 from model.text_commit.source_run import (
     SourceRunGroup,
     SourceRunResolver,
     group_anchor_first_member,
 )
 from model.text_commit.inspect import (
+    SignatureStateUnknown,
     document_has_a_signed_signature,
     page_has_widgets_or_signatures,
 )
 from model.text_normalization import normalize_text, normalized_similarity
 from model.tools import ToolManager
+from model.tools.ocr_tool import _render_ocr_page
+from utils import object_probe_platform
 from utils.pdf_object_source import exact_set_key, xref_set_key_exact
+from utils.text_chars import css_font_family
 
 # [優化 1] 模組級正則預編譯：避免每次呼叫 _convert_text_to_html 時重新編譯，提升效能
 _RE_HTML_TEXT_PARTS = re.compile(r'([\u4e00-\u9fff\u3040-\u30ff]+|[^\u4e00-\u9fff\u3040-\u30ff\n ]+| +|\n)')
@@ -129,6 +158,26 @@ logger = logging.getLogger(__name__)
 # replaced by a fresh handle (see ``PDFModel._renew_handle_after_incremental_save``).
 _INCREMENTAL_SPENT_ATTR = "_amam_incremental_save_spent"
 
+# ``edit_text`` results documented as zero mutation (``EditTextResult``).  Any
+# other result -- one added later included -- counts as a commit that replaced
+# on-disk text (CF17, ``PDFModel.note_saved_content_replaced``).
+_EDIT_RESULTS_WITHOUT_MUTATION = frozenset(
+    {
+        EditTextResult.NO_CHANGE,
+        EditTextResult.TARGET_BLOCK_NOT_FOUND,
+        EditTextResult.TARGET_SPAN_NOT_FOUND,
+        EditTextResult.REJECTED_STRICT,
+        EditTextResult.REJECTED_UNSUPPORTED,
+        EditTextResult.STALE_PLAN,
+        EditTextResult.STALE_UNDO,
+        EditTextResult.FALLBACK_DECLINED,
+        EditTextResult.TARGET_SOURCE_MISMATCH,
+        EditTextResult.PREVIEW_PENDING,
+        EditTextResult.PREVIEW_STALE,
+        EditTextResult.REJECTED,
+    }
+)
+
 
 class SaveRecoveryError(RuntimeError):
     """A save over the open file failed AFTER the live handle was closed, and the
@@ -165,6 +214,17 @@ DAMAGED_SESSION_SAVE_MESSAGE = (
     "為避免蓋掉原本的檔案，本次儲存已取消（檔案未變更）。"
     "請改用「另存新檔」存成新的檔名，或關閉這個分頁（不儲存）後重新開啟原本的檔案。"
 )
+
+# Garbage level of every save in a secure-latched session (``secure_save_required``:
+# page delete, page move, TOC edit, metadata edit, ``delete_objects_atomic``).
+# Level 1 frees the unreachable objects (the edited-out content) without the
+# 4-23 s duplicate-pruning of levels 3/4 and without renumbering the live doc.
+# Measured leak-free at levels 1-4 and leaking at 0 for page delete, TOC edit and
+# object delete (page move and metadata edit remove nothing, so they are
+# structural checks only): test_scripts/test_secure_save_leakage.py.  Full
+# compaction (garbage=4) is applied only by the optimize action on a snapshot
+# that is still latched (model/pdf_optimizer.py).
+SECURE_SAVE_GARBAGE_LEVEL = 1
 
 # Export / merge / optimize copy / recovery copy pointed at a file a damaged
 # session protects (F14-DMG-1): the same refusal, worded for a write that is
@@ -281,6 +341,12 @@ OptimizeOutputCredentials = pdf_optimizer.OptimizeOutputCredentials
 # or render. These cap the worst case; they do not affect any realistic document.
 _MAX_PDF_BYTES = 512 * 1024 * 1024  # 512 MB
 _MAX_PAGES = 5_000
+#: D42 (c): wall-clock the open-time ExtGState capture of the whole document may use (the object walk beside it is
+#: capped at about 1 s); the pages past it are captured on first use as before.
+_OPEN_CAPTURE_BUDGET_S = 2.0
+#: 6c (e): resident bytes of the captures the open keeps (a quarter of D26's 256 MB); past it the open still reads
+#: each page (its duplicate-key verdicts go to the attestation map) but drops the capture itself.
+_OPEN_CAPTURE_BYTES = 64 * 1024 * 1024
 # MuPDF can report 0 pages for a file other readers parse fine (e.g. a /Prev loop).
 _ZERO_PAGE_MESSAGE = "無法讀取來源檔案：MuPDF 讀到 0 頁（檔案結構可能損毀），已拒絕處理以免覆蓋或遺漏內容: {path}"
 # _MAX_PIXMAP_PX is re-exported here for backward compatibility: external callers
@@ -394,6 +460,14 @@ def _install_rawdict_text_compat() -> None:
 _install_rawdict_text_compat()
 
 
+@dataclass(frozen=True)
+class PublishedSnapshot:
+    """The bytes of one published revision and its stamp (``PDFModel.capture_published_snapshot``, D17)."""
+
+    revision: tuple | None
+    data: bytes = field(repr=False)
+
+
 @dataclass
 class TextHit:
     target_span_id: str
@@ -456,6 +530,37 @@ def _next_xref_epoch() -> int:
     return next(_XREF_EPOCHS)
 
 
+# Identity of one live ``fitz.Document`` handle (H3, owner decision D1).  Unlike
+# ``id(doc)`` it is never reused after a handle dies, and unlike ``xref_epoch`` no
+# installer ever puts an old value back: every handle replacement in the ``doc``
+# setter takes a fresh one.  Caches of derived page data key on it.
+_HANDLE_GENERATIONS = itertools.count(1)
+
+
+def _next_handle_generation() -> int:
+    return next(_HANDLE_GENERATIONS)
+
+
+_VECTOR_SELECTION_TOKENS = itertools.count(1)  # process-wide: a token of one tab never equals another tab's
+
+
+@dataclass(frozen=True, eq=False)  # identity equality: the mask is an array (no elementwise __eq__/__hash__)
+class VectorSelectionState:
+    """One vector selection (B7 drafts 5, D18/D32), owned by its session and never changed in place: a new click,
+    Clear or publication replaces or drops it.  Live only while ``published_revision()`` still equals
+    ``(session_id, handle_generation, content_revision)`` and ``index`` is still the installed index of ``page_num``.
+    ``mask`` is a private read-only bool array."""
+
+    session_id: str | None
+    handle_generation: int
+    content_revision: tuple[int, int]
+    page_num: int
+    token: int
+    index: Any
+    mask: Any
+    skipped: int = 0
+
+
 @dataclass
 class DocumentSession:
     session_id: str
@@ -475,8 +580,21 @@ class DocumentSession:
     auth_level: int | None = None
     # Destructive edits may leave recoverable orphan xrefs in the live in-memory
     # document.  Once latched, every persistent / external serialization must do
-    # a full garbage=4 rewrite.  Deliberately conservative: undo does not clear it.
+    # a rewrite at ``SECURE_SAVE_GARBAGE_LEVEL`` or above (saves use the level;
+    # print / export / merge still use 4).  Deliberately conservative: undo does
+    # not clear it.
     secure_save_required: bool = False
+    # Vector path editing (card B6): the sentence once vector editing is latched off for this document (a restore or an
+    # undo that did not verify), and the work time of the last whole-document digest pass (H22).  Never reset in a session.
+    vector_editing_blocked: str | None = None
+    vector_last_pass_ms: float = 0.0
+    # An edit replaced or removed content the file on disk holds (a note's text,
+    # text a true-text edit replaced, a textbox marker's payload, an undo/redo
+    # of an in-place command).  An incremental save would keep the old bytes in
+    # the earlier revision, so the next save back of an UNSIGNED document takes
+    # the numbering-preserving garbage=1 full rewrite instead (CF17).  Cleared
+    # by any successful save; signed documents ignore it (they keep appending).
+    saved_content_replaced: bool = False
     # A failed edit whose rollback also failed left the live document possibly
     # half-rewritten (S13-DLG5-DAMAGED).  Latched for the session's life (undo
     # does not clear it): ``save_as`` onto the session's own file is refused,
@@ -517,11 +635,21 @@ class DocumentSession:
     transferred_dirty: bool = False
     # Identity of the live document's xref numbering (see ``_next_xref_epoch``).
     xref_epoch: int = field(default_factory=_next_xref_epoch)
+    # Identity of the live handle ``doc`` (see ``_next_handle_generation``).
+    handle_generation: int = field(default_factory=_next_handle_generation)
+    # A fresh ``next_revision()`` on every write of ``edit_count`` (see ``content_revision``).
+    edit_revision: int = field(default_factory=next_revision)
     # ``xref_length()`` of the file backing ``doc`` as last persisted (set on
     # open, after a reopen-after-save and after a successful incremental save;
     # ``None`` = unknown).  Objects at xref >= this value were created in this
     # session, which is what the incremental-save orphan check scans.
     persisted_xref_length: int | None = None
+    # ``xref_length()`` of the file as this session OPENED it (``None`` = not
+    # file-backed at open, or a detached transfer).  Unlike the persisted
+    # watermark it never moves on save: objects at or above it are in no
+    # revision the session was given (the signed one included), which is what a
+    # signed document's note delete may overwrite with empty objects (CF5, option b).
+    opened_xref_length: int | None = None
     # Lowest xref number the live table may allocate a NEW object at: the
     # ``xref_length()`` of the file as a signed append (R7-1) last left it.  The
     # appended revision's xref stream / object stream take numbers beyond the
@@ -529,6 +657,12 @@ class DocumentSession:
     # the next new object a number the file's container already owns (R8-SIG-B).
     # Applied to every handle the session installs (see the ``doc`` setter).
     reserved_xref_length: int = 0
+    # The open did not load every object of the live handle (``xref_compaction.MAX_READ_ALL_SLOTS``, an unbacked
+    # table), so MuPDF may still rebuild the table from the file and drop every edit.  The session's first write loads
+    # the rest (``PDFModel._settle_table_before_write``) and clears this.
+    unread_objects: bool = False
+    # What a whole write of this encrypted file damages (``doc_bytes.encrypted_rewrite_loss``); "?" until asked.
+    rewrite_loss: str | None = "?"
     # ``_file_fingerprint`` of the file this session owns (``disk_fingerprint_path``,
     # canonical) as it opened or last wrote it.  A save back to that path whose
     # current fingerprint differs was rewritten by another program and is refused
@@ -541,6 +675,36 @@ class DocumentSession:
     # another user file, that one.  Kept in step by ``_sync_session_file_locks``,
     # released by ``close_session``; the app's own writes suspend them.
     file_locks: list[file_share_lock.FileShareLock] = field(default_factory=list)
+    # Scanned vector indexes of this session's pages: {page_num: (handle_generation, content_revision, index)}
+    # (``PDFModel.install_vector_index``; B7 drafts 3: one cache per session, one byte budget for the model).
+    vector_indexes: dict[int, tuple[int, tuple[int, int], Any]] = field(default_factory=dict)
+    # The vector selection of this session (B7 drafts 5, D18/D32): one immutable ``VectorSelectionState`` or None.
+    vector_selection: VectorSelectionState | None = None
+    # B7 drafts 6c (design 9.1, C-6): the ExtGState capture of each page, {page_num: (handle_generation,
+    # content_revision, ExtGStateCapture, verifiable)}; the session's duplicate-key attestation map (made on first use,
+    # never replaced: the identity check compares it by identity); and the handle generation the session produced by
+    # serializing (a publish swap or a snapshot restore): that handle runs no file proof, the map decides.
+    vector_captures: dict[int, tuple[int, tuple[int, int], Any, bool]] = field(default_factory=dict)
+    # D60: {page_num: weak reference to the stored ExtGStateCapture whose layout re-capture was refused}; weak, so it
+    # dies with the capture wherever ``vector_captures`` drops it (evict, trim, publish swap, session close)
+    vector_layout_refused: dict[int, Any] = field(default_factory=dict)
+    vector_resources_memo: Any = None  # (stamp, ResourcesMemo) of the live handle: pages sharing a /Resources resolve it once
+    vector_attestations: Any = None
+    vector_serialized_generation: int = 0
+    # B7 drafts 6b (design 2.4, B-3): the session holds content of a file that was encrypted on disk (it was opened
+    # from one, or a mutating graft copied pages of one in; owner-password-only files too).  Never cleared for the
+    # session's lifetime (an undo of the graft does not clear it); travels with a tab transfer.  While set, the
+    # storage ladder's FILE rung is refused (``PDFModel.file_rung_allowed``): such content never spills to disk.
+    holds_encrypted_content: bool = False
+    # B7 drafts 6b (design 2.3, B-7): after a RAM rung failed on allocation, every later step of this session goes
+    # straight to the FILE rung until the session is closed.  Set only while the FILE rung is allowed
+    # (``PDFModel.file_rung_allowed``); cleared by a storage failure on a FILE attempt.  Not transferred with a tab
+    # (a transferred tab is a new session in another model and starts unlatched, like its history, D24).
+    file_rung_latched: bool = False
+
+    def __post_init__(self) -> None:
+        # History entries carry their session (``CommandManager.owner_id``, B7 drafts 3).
+        self.command_manager.owner_id = self.session_id
 
 
 class PDFModel:
@@ -587,13 +751,24 @@ class PDFModel:
         self._legacy_saved_path: str | None = None
         self._legacy_password: str | None = None
         self._legacy_block_manager: TextBlockManager = TextBlockManager()
+        self.write_gate = DocumentWriteGate()
+        self.write_gate.before_write = self._before_write
+        self._ocr_pending: list[tuple[Any, int, tuple, tuple | None]] = []
+        self._ocr_draining = False
         self._legacy_command_manager: CommandManager = CommandManager()
         self._legacy_edit_count: int = 0
         self._legacy_secure_save_required: bool = False
+        self._legacy_saved_content_replaced: bool = False
         self._legacy_damaged: bool = False
         self._legacy_damaged_protected_paths: frozenset[str] = frozenset()
+        self._legacy_holds_encrypted_content: bool = False  # DocumentSession.holds_encrypted_content, session-less
+        self._legacy_file_rung_latched: bool = False  # DocumentSession.file_rung_latched, session-less
+        # normcase names of the hist_/live_ files (.pdf and .part) an attempt still in progress reserved: the history
+        # sweep keeps them until the attempt releases them (D47 (1) (a); ``reserve_attempt_file``)
+        self._in_flight_temp_names: set[str] = set()
         self._legacy_save_lost_error: SaveRecoveryError | None = None
         self._legacy_persisted_xref_length: int | None = None
+        self._legacy_opened_xref_length: int | None = None
         self._legacy_reserved_xref_length: int = 0
         self._legacy_pending_edits: list = []
         self._legacy_fidelity_protected_pages: set = set()
@@ -614,11 +789,7 @@ class PDFModel:
         self._audit_report_cache_value: PdfAuditReport | None = None
         self._initialize_temp_dir()
         # 全局 glyph 高度調整（文件推薦，import 後設定一次）
-        try:
-            fitz.TOOLS.set_small_glyph_heights(True)
-            logger.debug("已設定 PyMuPDF TOOLS.set_small_glyph_heights(True)")
-        except AttributeError:
-            logger.warning("PyMuPDF 版本無 TOOLS 支援，跳過 glyph 調整")
+        fitz_setup.apply_production_tools()
 
     def _canonicalize_path(self, path: str) -> str:
         """Normalize path for dedupe across tabs (case-insensitive on Windows)."""
@@ -778,9 +949,12 @@ class PDFModel:
         self._release_session_file_locks(session)
         if detached_copy is not None:
             self._remove_detached_copy(detached_copy)
-        self._sweep_retired_live_copies(collect=True)
         self._sessions_by_id.pop(session_id, None)
         self._session_ids = [sid for sid in self._session_ids if sid != session_id]
+        # AFTER the pop (design 2.2, B-8): the closing tab's history is unreachable only once the session is gone.
+        # The sweep ends in the retire queue's collect sweep that used to run here.
+        self._sweep_history_files(collect=True)
+        self._retire_dead_handle_results()  # D1: the closed handle's results go with it
         # Only while the path still names THIS session: a lost session released
         # it, and a newer tab may own it now.
         if self._path_to_session_id.get(session.canonical_path) == session_id:
@@ -819,12 +993,17 @@ class PDFModel:
 
     @doc.setter
     def doc(self, value: fitz.Document | None) -> None:
+        gate = getattr(self, "write_gate", None)
+        if gate is not None:
+            gate.touch()  # a handle swap: whatever was derived from the old handle is retired
         session = self._active_session()
         if session:
             if session.doc is not value:
                 self._retire_replaced_handle(session.doc, value)
                 session.tiered_commit_engine = None
                 session.xref_epoch = _next_xref_epoch()
+                session.handle_generation = _next_handle_generation()
+                self._retire_dead_handle_results()
                 # A new handle has an unknown persisted baseline until the
                 # installer (open / reopen-after-save) records it.
                 session.persisted_xref_length = None
@@ -835,9 +1014,32 @@ class PDFModel:
                 self._retire_replaced_handle(getattr(self, "_legacy_doc", None), value)
                 self._legacy_tiered_commit_engine = None
                 self._legacy_xref_epoch = _next_xref_epoch()
+                self._legacy_handle_generation = _next_handle_generation()
                 self._legacy_persisted_xref_length = None
             self._legacy_doc = value
+            self._retire_dead_handle_results()
             self._reserve_xref_numbers(value, getattr(self, "_legacy_reserved_xref_length", 0))
+
+    @property
+    def handle_generation(self) -> int:
+        """Process-unique identity of the active live handle (H3, D1); 0 when none was installed."""
+        session = self._active_session()
+        return session.handle_generation if session else getattr(self, "_legacy_handle_generation", 0)
+
+    def _retire_dead_handle_results(self) -> None:
+        """Drop the per-handle answer stores once no handle is live (D1, D12): the table cache and
+        failures, and the scan failures (the scan cache itself is bounded by its record cap)."""
+        table_objects.retire_dead_handles(self)
+        live = self.live_handle_generations()
+        content_scan.retire_failed_sets(live)
+        self._retire_reader_copy(live)
+
+    def live_handle_generations(self) -> frozenset[int]:
+        """Generations of every handle this model still holds (all tabs); others are retired."""
+        live = {s.handle_generation for s in getattr(self, "_sessions_by_id", {}).values()}
+        if getattr(self, "_legacy_doc", None) is not None:
+            live.add(getattr(self, "_legacy_handle_generation", 0))
+        return frozenset(live)
 
     @property
     def xref_epoch(self) -> int:
@@ -861,6 +1063,16 @@ class PDFModel:
             session.persisted_xref_length
             if session
             else getattr(self, "_legacy_persisted_xref_length", None)
+        )
+
+    @property
+    def opened_xref_length(self) -> int | None:
+        """``xref_length()`` of the file as the session opened it; never moves on save."""
+        session = self._active_session()
+        return (
+            session.opened_xref_length
+            if session
+            else getattr(self, "_legacy_opened_xref_length", None)
         )
 
     def _set_persisted_xref_length(self, value: int | None) -> None:
@@ -952,6 +1164,11 @@ class PDFModel:
             self._legacy_saved_path = value
 
     @property
+    def save_garbage_level(self) -> int:
+        """Garbage level a Save / Save As runs at for the active session."""
+        return SECURE_SAVE_GARBAGE_LEVEL if self.secure_save_required else 1
+
+    @property
     def secure_save_required(self) -> bool:
         session = self._active_session()
         return session.secure_save_required if session else self._legacy_secure_save_required
@@ -963,6 +1180,62 @@ class PDFModel:
             session.secure_save_required = bool(value)
         else:
             self._legacy_secure_save_required = bool(value)
+
+    @property
+    def vector_editing_blocked(self) -> str | None:
+        session = self._active_session()
+        return session.vector_editing_blocked if session else self.__dict__.get("_legacy_vector_editing_blocked")
+
+    @vector_editing_blocked.setter
+    def vector_editing_blocked(self, value: str | None) -> None:
+        session = self._active_session()
+        if session:
+            session.vector_editing_blocked = value
+        else:
+            self.__dict__["_legacy_vector_editing_blocked"] = value
+
+    @property
+    def vector_last_pass_ms(self) -> float:
+        session = self._active_session()
+        return session.vector_last_pass_ms if session else float(self.__dict__.get("_legacy_vector_last_pass_ms", 0.0))
+
+    @vector_last_pass_ms.setter
+    def vector_last_pass_ms(self, value: float) -> None:
+        session = self._active_session()
+        if session:
+            session.vector_last_pass_ms = float(value)
+        else:
+            self.__dict__["_legacy_vector_last_pass_ms"] = float(value)
+
+    @property
+    def saved_content_replaced(self) -> bool:
+        """See ``DocumentSession.saved_content_replaced`` (CF17)."""
+        session = self._active_session()
+        return session.saved_content_replaced if session else self._legacy_saved_content_replaced
+
+    @saved_content_replaced.setter
+    def saved_content_replaced(self, value: bool) -> None:
+        session = self._active_session()
+        if session:
+            session.saved_content_replaced = bool(value)
+        else:
+            self._legacy_saved_content_replaced = bool(value)
+
+    def note_saved_content_replaced(self, xrefs: Iterable[int] | None = None) -> None:
+        """Record that an edit replaced or removed content the file on disk may hold.
+
+        ``xrefs`` names the objects the edit overwrote when it knows them: if
+        every one sits at or above the persisted watermark it was created after
+        the file was last written, is in no revision on disk, and nothing is
+        recorded (a note added and then typed into stays a cheap append).
+        Without ``xrefs``, or with an unknown watermark, it is recorded.
+        """
+        if xrefs is not None:
+            base = self.persisted_xref_length
+            numbers = [int(x) for x in xrefs]
+            if base is not None and numbers and all(x >= base for x in numbers):
+                return
+        self.saved_content_replaced = True
 
     @property
     def session_damaged(self) -> bool:
@@ -1183,6 +1456,56 @@ class PDFModel:
         else:
             self._legacy_password = value
 
+    def password_for_handle(self, doc: fitz.Document) -> str | None:
+        """The password of the session that owns ``doc`` (``doc_bytes.isolated_copy``).
+
+        Found by identity, so an inactive tab's handle gets its own session's
+        password, never the active tab's (``self.password``).  A handle no session
+        owns falls back to the legacy single-document password.
+        """
+        for session in getattr(self, "_sessions_by_id", {}).values():
+            if session.doc is doc:
+                return session.password
+        return getattr(self, "_legacy_password", None)
+
+    def _reader_copies(self) -> doc_bytes.IsolatedCopyCache:
+        cache = getattr(self, "_reader_copy_cache", None)
+        if cache is None:
+            cache = self._reader_copy_cache = doc_bytes.IsolatedCopyCache()
+        return cache
+
+    @contextmanager
+    def cached_isolated_copy(self) -> Iterator[fitz.Document]:
+        """``doc_bytes.isolated_copy`` of the ACTIVE handle, reused while it reads the same (B7 drafts 1b).
+
+        For readers that run once per page (the overlay render, the overlay print):
+        one whole-document serialization per document revision instead of one per
+        page.  The key is the handle (identity and ``handle_generation``) and the write
+        gate's ``write_epoch``, which moves on every admitted ``@gated`` call (entry and
+        exit), lease begin and release, command-manager execute / record / undo / redo,
+        ``edit_count`` write and handle swap, so it covers what ``content_revision`` and
+        the admission count did and the writes neither saw.  A direct write to the handle
+        outside all of them is not seen here; the write-effect guard of the test suite
+        (``scripts/pytest_write_guard.py``) is what finds those.  The copy is
+        closed when the key changes, when its handle is retired
+        (``_retire_dead_handle_results``) and on :meth:`close`; it never touches disk.
+        """
+        doc = self.doc
+        if doc is None:
+            raise RuntimeError("沒有開啟的 PDF 文件")
+        gate = getattr(self, "write_gate", None)
+        key = (id(doc), self.handle_generation, getattr(gate, "write_epoch", 0))
+        with self._reader_copies().borrow(doc, self.password_for_handle(doc), key) as copy:
+            yield copy
+
+    def _retire_reader_copy(self, live_generations: frozenset[int] | None = None) -> None:
+        """Close the cached reader copy when its handle is gone (``None``: unconditionally)."""
+        cache = getattr(self, "_reader_copy_cache", None)
+        if cache is None or cache.key is None:
+            return
+        if live_generations is None or cache.key[1] not in live_generations:
+            cache.clear()
+
     def get_tiered_commit_engine(self) -> TieredCommitEngine:
         """Return the engine owned by the active document session.
 
@@ -1237,7 +1560,12 @@ class PDFModel:
     @property
     def block_manager(self) -> TextBlockManager:
         session = self._active_session()
-        return session.block_manager if session else self._legacy_block_manager
+        manager = session.block_manager if session else self._legacy_block_manager
+        # Every manager is reached through here (default, legacy, imported).
+        settings = getattr(self, "_text_commit_settings", None)
+        if settings is not None and settings.paragraph_grouping:
+            manager.paragraph_grouping = True
+        return manager
 
     @block_manager.setter
     def block_manager(self, value: TextBlockManager) -> None:
@@ -1250,15 +1578,32 @@ class PDFModel:
     @property
     def command_manager(self) -> CommandManager:
         session = self._active_session()
-        return session.command_manager if session else self._legacy_command_manager
+        manager = session.command_manager if session else self._legacy_command_manager
+        manager.write_gate = self.write_gate
+        manager.history_executor = self._step_verified_history  # B7 drafts 6a: the verified vector undo/redo
+        manager.on_mutated = self._sweep_history_files  # B7 drafts 6b (design 2.2): a real manager only
+        manager.step_scope = self._ocr_step_scope  # A4: a step runs on the page without its OCR layer
+        manager.on_recorded = self._ocr_recorded
+        if session is not None:
+            manager.owner_id = session.session_id
+            manager.active_owner = self.get_active_session_id
+        return manager
 
     @command_manager.setter
     def command_manager(self, value: CommandManager) -> None:
         session = self._active_session()
         if session:
+            value.owner_id = session.session_id
             session.command_manager = value
         else:
             self._legacy_command_manager = value
+        self._sweep_history_files()  # the replaced history is unreachable now (design 2.2, B-8)
+
+    def _ocr_step_scope(self, cmd: Any, direction: str, lease: Any = None) -> Any:
+        return ocr_history.history_step(self, cmd, direction, lease)
+
+    def _ocr_recorded(self, cmd: Any) -> None:
+        ocr_history.attach_revocations(self, cmd)
 
     @property
     def edit_count(self) -> int:
@@ -1270,8 +1615,24 @@ class PDFModel:
         session = self._active_session()
         if session:
             session.edit_count = value
+            session.edit_revision = next_revision()
         else:
             self._legacy_edit_count = value
+            self._legacy_edit_revision = next_revision()
+        self.write_gate.touch()
+
+    @property
+    def content_revision(self) -> tuple[int, int]:
+        """Revision of the active document's content for caches of derived page data (H3).
+
+        ``edit_count`` is not one: undo and redo never change it and a save resets it.  This pair
+        changes on every write of ``edit_count`` and on every execute, record, undo and redo of
+        the command manager, and never repeats an earlier value (one process-wide counter).
+        """
+        session = self._active_session()
+        if session:
+            return (session.edit_revision, session.command_manager.revision)
+        return (getattr(self, "_legacy_edit_revision", 0), self._legacy_command_manager.revision)
 
     @property
     def pending_edits(self) -> list:
@@ -1480,6 +1841,9 @@ class PDFModel:
 
     def _initialize_temp_dir(self):
         """初始化臨時目錄，確保可寫入"""
+        # B7 drafts 6b (design 2.4): the cwd/pdf_temp fallback inherits the folder's ACLs, so the storage ladder's
+        # FILE rung never spills there (``file_rung_allowed``).
+        self._temp_dir_is_fallback = False
         try:
             self.temp_dir = tempfile.TemporaryDirectory()
             logger.debug(f"成功創建臨時目錄: {self.temp_dir.name}")
@@ -1491,6 +1855,7 @@ class PDFModel:
             logger.error(f"無法創建臨時目錄: {e!s}")
             # 後備：使用當前工作目錄下的自訂臨時目錄
             fallback_dir = Path.cwd() / "pdf_temp"
+            self._temp_dir_is_fallback = True
             try:
                 fallback_dir.mkdir(exist_ok=True)
                 self.temp_dir = tempfile.TemporaryDirectory(dir=str(fallback_dir))
@@ -1555,7 +1920,8 @@ class PDFModel:
         so opening still succeeds.
         """
         try:
-            repaired_bytes = doc.tobytes(garbage=1)
+            # pretty: keeps an empty PDF name without a search of the table (``doc_bytes._spaced_options``)
+            repaired_bytes = doc.tobytes(garbage=1, pretty=1)
             repaired = fitz.open("pdf", repaired_bytes)
         except Exception as exc:  # noqa: BLE001 - never let auto-repair break open
             logger.warning(
@@ -1594,6 +1960,82 @@ class PDFModel:
         if walk.repaired:
             logger.info("開檔讀取全部物件時發現延遲損毀的 XREF 表，MuPDF 已於開檔時修復（尚無任何編輯）")
         return walk
+
+    def _before_write(self) -> None:
+        """``write_gate.prepare_write``: read what the open left unread, then refuse any write of a view-only file."""
+        self._settle_table_before_write()
+        if self._rewrite_loss() == "content":
+            doc_bytes.refuse_loss("content")
+
+    def _rewrite_loss(self) -> str | None:
+        """:func:`doc_bytes.encrypted_rewrite_loss` of the active document, asked once: an edit never changes the
+        encryption nor adds a ``/Crypt`` stream."""
+        session = self._active_session()
+        if session is None:
+            return None if self.doc is None else doc_bytes.encrypted_rewrite_loss(self.doc)
+        if session.rewrite_loss == "?":
+            session.rewrite_loss = doc_bytes.encrypted_rewrite_loss(session.doc)
+        return session.rewrite_loss
+
+    def refuse_unsavable_rewrite(self) -> None:
+        """For an edit that replaces saved text and has no undo: refuse it on a file no whole write can save."""
+        if self._rewrite_loss() is not None and self._known_signed() is not True:
+            doc_bytes.refuse_loss(self._rewrite_loss())
+
+    def _known_signed(self) -> bool | None:
+        """``None``: unknown, and then ``save_as`` writes whole, whatever was edited."""
+        try:
+            return document_has_a_signed_signature(self.doc, require_known=True)
+        except SignatureStateUnknown:
+            return None
+
+    def edits_need_a_refused_write(self) -> bool:
+        """Whether the session holds edits only a whole write could save, on a file that must not be written whole."""
+        if self.doc is None or self._rewrite_loss() is None:
+            return False
+        signed = self._known_signed()
+        if signed is None:
+            return self.session_has_unsaved_changes(self.get_active_session_id() or "")
+        return not signed and (self.secure_save_required or self._saved_content_blocks_incremental())
+
+    def _settle_table_before_write(self, between: Callable[[], None] | None = None) -> None:
+        """Load what the open left unread before the session's first write (``write_gate.prepare_write``).
+
+        MuPDF finds a damaged entry of a lazily loaded object only when something loads it, and then rebuilds the
+        whole table from the FILE: every in-memory edit is gone.  ``open_pdf`` reads everything for that reason, but
+        not on a very large table; there, rendering another page after an edit was enough to lose it.  The repair now
+        happens while no edit exists.  The handle MuPDF repaired stays (as for an encrypted file at open): it cannot
+        save incrementally, so every later save is a full rewrite with a clean table.
+
+        ``between`` (the vector delete's pump) runs during the walk; the caller holds the write gate, so no other write
+        starts meanwhile.  What it raises propagates and leaves the walk to the next write.
+        """
+        session = self._active_session()
+        if session is None or not session.unread_objects:
+            return
+        session.unread_objects = False  # first: the walk itself must not come back here, and it runs once
+        if between is not None:
+            try:
+                self._read_unread_objects(session, between)
+            except BaseException:
+                session.unread_objects = True
+                raise
+            return
+        try:
+            self._read_unread_objects(session)
+        except Exception as exc:  # noqa: BLE001 - an unreadable table must not make editing impossible
+            logger.warning("首次寫入前讀取全部物件失敗: %s", self._safe_exc_message(exc))
+
+    def _read_unread_objects(self, session: DocumentSession, between: Callable[[], None] | None = None) -> None:
+        doc = session.doc
+        started = time.perf_counter()
+        repaired = xref_compaction.read_objects_in_use(doc, between)
+        logger.info(
+            "首次寫入前讀取全部物件: %d 個 xref 項目，%.2f 秒，xref 表%s",
+            int(doc.xref_length()), time.perf_counter() - started, "損毀，已由 MuPDF 重建" if repaired else "完好",
+        )
+        if repaired and session.persisted_xref_length is not None:
+            session.persisted_xref_length = session.opened_xref_length = int(doc.xref_length())
 
     def _compact_doc_xref_in_memory(
         self,
@@ -1782,6 +2224,7 @@ class PDFModel:
                 # 修復便發生在開檔、由下方的修復 round-trip 接手。上限
                 # MAX_READ_ALL_SLOTS（約 1 秒）；同一趟的 free 計數供壓實判斷重用。
                 walk = self._read_every_object_at_open(doc, src_path)
+                unread_objects = walk is None or not walk.walked
                 doc = self._compact_doc_xref_in_memory(doc, src_path, walk)
 
                 if self._doc_needs_xref_repair(doc) and not self._doc_is_encrypted(doc):
@@ -1806,6 +2249,9 @@ class PDFModel:
                 raise
 
             session_id = str(uuid.uuid4())
+            # File-backed only: a repaired / compacted / in-memory doc never
+            # saves incrementally (``name == "pdf"`` is a stream, not a file).
+            backed_length = int(doc.xref_length()) if self._backing_file(doc) is not None else None
             session = DocumentSession(
                 session_id=session_id,
                 canonical_path=canonical_path,
@@ -1816,12 +2262,12 @@ class PDFModel:
                 # re-authenticate the reopened handle (see _reopen_doc_after_save).
                 password=password,
                 auth_level=auth_level,
-                # File-backed only: a repaired / compacted / in-memory doc never
-                # saves incrementally (``name == "pdf"`` is a stream, not a file).
-                persisted_xref_length=(
-                    int(doc.xref_length()) if self._backing_file(doc) is not None else None
-                ),
+                persisted_xref_length=backed_length,
+                opened_xref_length=backed_length,
                 file_locks=[file_lock],
+                unread_objects=unread_objects and not self._doc_needs_xref_repair(doc) and backed_length is not None,
+                # B7 drafts 6b (design 2.4): an encrypted file (owner-password-only too: the trailer's string)
+                holds_encrypted_content=doc_bytes.source_is_encrypted(doc),
             )
             lock_adopted = True
             self._record_disk_fingerprint(session, src_path)
@@ -1830,6 +2276,9 @@ class PDFModel:
             self._path_to_session_id[canonical_path] = session_id
             self._active_session_id = session_id
             self.tools.on_session_open(session_id, doc)
+            # B7 drafts 6c (D42 (c)): every page's ExtGState table is read now, before any later serialization of the
+            # live handle can rewrite the xref entries the file proof reads.
+            self._capture_vector_pages_at_open()
 
             # 文字方塊索引改由 Controller 分批建立（方向 B），開檔不阻塞
             # self.block_manager.build_index(self.doc)
@@ -1900,6 +2349,10 @@ class PDFModel:
             damaged_protected_paths=frozenset(
                 str(p) for p in (getattr(payload, "damaged_protected_paths", ()) or ())
             ),
+            # The sender's taint travels (design 2.4, B-3); an encrypted document taints like an open of one.
+            holds_encrypted_content=(
+                bool(getattr(payload, "holds_encrypted_content", False)) or doc_bytes.source_is_encrypted(doc)
+            ),
         )
         # The baseline is the SENDER's (F11-OPEN-2): measuring the file here
         # would take whatever a foreign writer did since the sender opened or
@@ -1920,9 +2373,14 @@ class PDFModel:
             self._path_to_session_id[canonical_path] = session_id
         self._active_session_id = session_id
         self.tools.on_session_open(session_id, doc)
+        sent_watermarks = getattr(payload, "watermarks", None)
+        if sent_watermarks is not None:
+            self.tools.watermark.adopt_session_watermarks(
+                session_id, sent_watermarks, modified=bool(getattr(payload, "watermarks_modified", False))
+            )
         return session_id
 
-    def ensure_page_index_built(self, page_num: int) -> None:
+    def ensure_page_index_built(self, page_num: int) -> bool:
         """
         Ensure the requested page is immediately edit/search-ready.
 
@@ -1933,12 +2391,83 @@ class PDFModel:
 
         Notes:
         - `page_num` is 1-based to match public UI-facing APIs.
+        - Returns False when the build has to wait: the page is ROTATED and a vector transaction is comparing the
+          published document between two pumps (B7 step 7, D62).  The read no longer writes the live page (it reads a
+          detached /Rotate 0 copy, `unrotated_page`); the wait is kept until the vector lane drops it.  The page keeps
+          its state; a background batch asks again.
         """
         page_idx = page_num - 1
         if page_idx < 0 or not self.doc or page_idx >= len(self.doc):
-            return
+            return True
         if self.block_manager.page_state(page_idx) in {"missing", "stale"}:
+            if self.write_gate.drafting and self.doc[page_idx].rotation != 0:
+                return False
             self.block_manager.rebuild_page(page_idx, self.doc)
+        self._capture_vector_page_early(page_num)
+        return True
+
+    def _capture_vector_pages_at_open(self) -> None:
+        """B7 drafts 6c (D42 (c), design 9.6 D40 (1)): capture the ExtGState table of EVERY page of the document just
+        opened, before anything serializes the live handle (the render worker snapshot, Save, print, OCR, a text commit,
+        a delete on another page, a structural undo).  A page whose first capture comes after such a serialization can no
+        longer be proved from the file and is bytes-only for its revision; recapturing at click does not help it, so the
+        read happens here and not on first use.  Only while vector editing is on (the flag); one page's failure is logged
+        and never stops the open or the other pages (a failed page is captured again, or is bytes-only, on first use).
+        Bounded (review of D42): it stops after ``_OPEN_CAPTURE_BUDGET_S`` seconds, and when the attestation map is too
+        full to take one more page of the largest table (a full map makes the next page EMPTY for the whole session, so
+        the pages left are captured on first use instead); either stop is logged once with the page it stopped at."""
+        from model.vector_paths.extgstate import MAX_STATE_ENTRIES
+        from utils.feature_flags import vector_edit_enabled
+
+        if not vector_edit_enabled() or not self.doc:
+            return
+        attestations = self._vector_attestations()
+        started = time.monotonic()
+        failures = 0
+        held = 0  # what THIS open keeps (other tabs' captures are the D26 trim's business)
+        shared_seen: set[int] = set()
+        over = False
+        for page_num in range(1, len(self.doc) + 1):
+            if time.monotonic() - started > _OPEN_CAPTURE_BUDGET_S:
+                logger.info("open-time ExtGState capture stopped before page %s: %.1f s spent", page_num, _OPEN_CAPTURE_BUDGET_S)
+                break
+            if len(attestations) + MAX_STATE_ENTRIES > attestations.limit:
+                logger.info("open-time ExtGState capture stopped before page %s: the attestation map is nearly full", page_num)
+                break
+            try:
+                capture = self._vector_capture(page_num, recapture=False)
+            except Exception:  # noqa: BLE001 - opening never fails for the vector table
+                failures += 1
+                logger.warning("open-time ExtGState capture of page %s failed", page_num, exc_info=failures == 1)
+                continue
+            shared = getattr(capture, "shared", None)
+            held += int(getattr(capture, "own_bytes", 0))
+            if shared is not None and id(shared) not in shared_seen:
+                shared_seen.add(id(shared))
+                held += int(shared.nbytes)
+            if held > _OPEN_CAPTURE_BYTES:
+                # keep the verdicts (the attestation map), not the capture: a page read again at first use is still
+                # table-backed after a serialization of the live handle (6c (e), D26)
+                self._vector_capture_cache().pop(page_num, None)
+                held -= int(getattr(capture, "own_bytes", 0))
+                if not over:
+                    over = True
+                    logger.info("open-time ExtGState captures reached %s bytes: later pages keep their verdicts only", _OPEN_CAPTURE_BYTES)
+        self._trim_vector_cache()  # the captures count in D26's budget from the open on
+
+    def _capture_vector_page_early(self, page_num: int) -> None:
+        """B7 drafts 6c (design 9.6 "commit 3 must" (a), D40): capture the page's ExtGState table when its page index
+        is built, so its duplicate-key verdicts are in the attestation map before any later serialization of the live
+        handle (a commit draft, a text-commit snapshot, Save) rewrites the object-stream entries the file proof reads.
+        Only while vector editing is on (the flag); once per page per published revision; never raises."""
+        from utils.feature_flags import vector_edit_enabled
+
+        if not vector_edit_enabled():
+            return
+        try:
+            self._vector_capture(page_num, recapture=False)
+        except Exception:  # noqa: BLE001 - text indexing never fails for the vector table
+            logger.warning("early ExtGState capture of page %s failed", page_num, exc_info=True)
 
     def refresh_structural_indexes(self, affected_pages: list[int]) -> None:
         """
@@ -1959,7 +2488,16 @@ class PDFModel:
             return
         # Snapshot restore invalidates the old cache wholesale, so rebuild only the hot pages now.
         self.block_manager.clear()
+        from model import text_index_jobs  # local: text_index_jobs imports table_objects, which imports this module
+
         for page_num in sorted({page for page in affected_pages if 1 <= page <= len(self.doc)}):
+            # A child-routed (big) page is not rebuilt on the GUI thread (A6.6): it stays
+            # non-clean and the gesture / prewarm path requests it from the child.
+            try:
+                if not text_index_jobs.restore_builds_inline(self, page_num):  # size only, no copy
+                    continue
+            except Exception:
+                logger.debug("routing of page %s after a snapshot restore failed", page_num, exc_info=True)
             self.block_manager.rebuild_page(page_num - 1, self.doc)
 
     def _insert_rotate_for_htmlbox(self, rotation: int) -> int:
@@ -2067,56 +2605,8 @@ class PDFModel:
         return bool(_RE_NUMBERED_BULLET.match(stripped))
 
     def _compose_block_text_for_hit(self, block: dict) -> str:
-        """
-        Build editable text for fallback point-hit extraction.
-        Wrapped lines are joined with spaces, while bullets / large visual gaps keep line breaks.
-        """
-        lines = block.get("lines", []) or []
-        if not lines:
-            return ""
-
-        line_texts: list[str] = []
-        line_boxes: list[fitz.Rect] = []
-        for line in lines:
-            parts = [
-                (span.get("text", "") or "").strip()
-                for span in (line.get("spans", []) or [])
-                if (span.get("text", "") or "").strip()
-            ]
-            if not parts:
-                continue
-            line_texts.append(" ".join(parts))
-            bbox = line.get("bbox")
-            if bbox is not None:
-                line_boxes.append(fitz.Rect(bbox))
-                continue
-            spans = line.get("spans", []) or []
-            if spans:
-                line_box = fitz.Rect(spans[0].get("bbox", (0, 0, 0, 0)))
-                for span in spans[1:]:
-                    line_box.include_rect(fitz.Rect(span.get("bbox", (0, 0, 0, 0))))
-                line_boxes.append(line_box)
-            else:
-                line_boxes.append(fitz.Rect(0, 0, 0, 0))
-
-        if not line_texts:
-            return ""
-
-        composed: list[str] = []
-        for idx, line_text in enumerate(line_texts):
-            if idx == 0:
-                composed.append(line_text)
-                continue
-            prev_box = line_boxes[idx - 1]
-            curr_box = line_boxes[idx]
-            prev_height = max(prev_box.height, 0.0)
-            gap = curr_box.y0 - prev_box.y1
-            if self._starts_bullet_item(line_text) or (prev_height > 0 and gap > prev_height * 0.5):
-                composed.append("\n")
-            elif composed and not composed[-1].endswith((" ", "\n", "-")):
-                composed.append(" ")
-            composed.append(line_text)
-        return "".join(composed).strip()
+        """Thin wrapper over the pure ``compose_block_text_for_hit``."""
+        return compose_block_text_for_hit(block)
 
     def _resolve_paragraph_candidate(
         self,
@@ -2243,6 +2733,7 @@ class PDFModel:
     def close(self):
         logger.debug("關閉PDF並清理臨時目錄")
         self.close_all_sessions()
+        self._retire_reader_copy()
         self._legacy_doc = None
         self._legacy_tiered_commit_engine = None
         self._legacy_original_path = None
@@ -2257,7 +2748,7 @@ class PDFModel:
         if isinstance(legacy_pending_edits, list):
             legacy_pending_edits.clear()
         self._legacy_edit_count = 0
-        self._sweep_retired_live_copies(collect=True)
+        self._sweep_history_files(collect=True)  # ends in the retire queue's collect sweep
         if getattr(self, "temp_dir", None):
             try:
                 self.temp_dir.cleanup()
@@ -2690,10 +3181,13 @@ class PDFModel:
                 else:
                     logger.warning(f"匯出PDF時略過無效頁碼: {page_num}")
             # F16-NAV-3: the exported pages keep their bookmarks, labels, named
-            # destinations and the links insert_pdf alone drops.
-            graft = NavigationGraft(new_doc)
-            graft.copy_pages(doc, exported)
-            graft.finish()
+            # destinations and the links insert_pdf alone drops.  The graft reads a
+            # private copy: a full insert_pdf strips the SOURCE's widget /P and
+            # dirties it (D15); the whole graft, finish() included, runs inside it.
+            with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as source:
+                graft = NavigationGraft(new_doc)
+                graft.copy_pages(source, exported)
+                graft.finish()
             # The exported pages carry the session's pending watermark like Save does
             # (F17-COH-4); its page list is renumbered for the exported order.
             self._prepare_derived_document(new_doc, [page_idx + 1 for page_idx in exported])
@@ -2846,6 +3340,9 @@ class PDFModel:
             # (a clash is renamed, this document's name wins) and the page labels of the
             # whole document are rebuilt so every label stays on its page.
             inserted_positions: list[int] = []
+            if doc_bytes.source_is_encrypted(source_doc):
+                # Before the graft (a graft that fails half-way may still have copied pages in): design 2.4, B-3.
+                self.note_encrypted_content()
             graft = NavigationGraft(self.doc, into_existing=True)
             try:
                 targets = graft.copy_pages(
@@ -2911,6 +3408,73 @@ class PDFModel:
         doc = self.doc
         return doc is not None and self._doc_is_encrypted(doc)
 
+    @property
+    def holds_encrypted_content(self) -> bool:
+        """The active session's taint (``DocumentSession.holds_encrypted_content``; B7 drafts 6b, design 2.4)."""
+        session = self._active_session()
+        if session is not None:
+            return bool(session.holds_encrypted_content)
+        return bool(getattr(self, "_legacy_holds_encrypted_content", False))
+
+    def note_encrypted_content(self) -> None:
+        """Taint the active session: content of a file encrypted on disk entered it (a mutating graft; the merge
+        into the current document calls this from the controller).  Set only, never cleared (design 2.4, B-3)."""
+        session = self._active_session()
+        if session is not None:
+            session.holds_encrypted_content = True
+        else:
+            self._legacy_holds_encrypted_content = True
+
+    def file_rung_allowed(self, session_id: str | None = None) -> bool:
+        """May the storage ladder's FILE rung write this session's content to the private temp dir (B7 drafts 6b,
+        design 2.3 / 2.4; asked by the history rung since step iv, by the delete rung from step v)?  No when the session
+        is tainted, its document is encrypted on disk, the temp dir is the ``cwd/pdf_temp`` fallback or gone, or
+        there is no document.  ``session_id`` defaults to the active session (the legacy document without one)."""
+        if getattr(self, "temp_dir", None) is None or getattr(self, "_temp_dir_is_fallback", False):
+            return False
+        if session_id is None:
+            session = self._active_session()
+            if session is None:
+                doc = getattr(self, "_legacy_doc", None)
+                tainted = bool(getattr(self, "_legacy_holds_encrypted_content", False))
+                return doc is not None and not tainted and not doc_bytes.source_is_encrypted(doc)
+        else:
+            session = getattr(self, "_sessions_by_id", {}).get(session_id)
+            if session is None:
+                return False
+        if session.holds_encrypted_content or session.save_lost_error is not None or session.doc is None:
+            return False
+        return not doc_bytes.source_is_encrypted(session.doc)
+
+    def _latch_owner(self, session_id: str | None) -> tuple[bool, DocumentSession | None]:
+        """``(found, session)`` for the FILE-rung latch ``session_id`` names: the session, ``(True, None)`` for the
+        session-less legacy document, ``(False, None)`` for a session that is gone."""
+        if session_id is None:
+            return True, self._active_session()
+        session = getattr(self, "_sessions_by_id", {}).get(session_id)
+        return session is not None, session
+
+    def file_rung_latched(self, session_id: str | None = None) -> bool:
+        """Does this session's next history step skip the RAM rung (B7 drafts 6b, design 2.3 sticky rule, B-7)?
+        ``session_id`` defaults to the active session (the legacy document without one); a gone session is not."""
+        found, session = self._latch_owner(session_id)
+        if not found:
+            return False
+        if session is None:
+            return bool(getattr(self, "_legacy_file_rung_latched", False))
+        return bool(session.file_rung_latched)
+
+    def set_file_rung_latch(self, session_id: str | None, latched: bool) -> None:
+        """Set or clear the sticky FILE-rung latch (design 2.3).  The rung's caller sets it only while
+        :meth:`file_rung_allowed` holds and clears it on a storage failure; a gone session is ignored."""
+        found, session = self._latch_owner(session_id)
+        if not found:
+            return
+        if session is None:
+            self._legacy_file_rung_latched = bool(latched)
+        else:
+            session.file_rung_latched = bool(latched)
+
     def compose_merged_document(
         self,
         ordered_sources: list[dict],
@@ -2930,8 +3494,14 @@ class PDFModel:
         *,
         keep_encryption: bool = False,
         bake_watermarks: bool = True,
+        on_encrypted_source: Callable[[], None] | None = None,
     ) -> tuple[fitz.Document, list[int | None]]:
         """Build the merged document of ``ordered_sources`` (``current`` and ``file`` entries).
+
+        ``on_encrypted_source`` is called (once per such source) when a source it grafts was encrypted on disk
+        (``doc_bytes.source_is_encrypted``, owner-password-only too): this method also serves the read-only
+        ``save_ordered_sources_as_new``, so it only REPORTS; the mutating caller taints its session (B7 drafts 6b,
+        design 2.4, B-3).
 
         Returns it with its page map: ``origins[j]`` is the live page that merged page
         ``j + 1`` was copied from (``None`` for the pages of a file).  A ``current`` entry
@@ -2940,8 +3510,9 @@ class PDFModel:
         in as the live (unbaked) document and moves the watermark list with
         ``replace_active_document_from_snapshot(page_origins=...)`` instead.
 
-        S17-ENC-MERGE: an ENCRYPTED current document is read through an authenticated
-        numbering clone (its ``encryption=KEEP`` snapshot reopens LOCKED, and
+        S17-ENC-MERGE: the current document (any) is read through
+        ``doc_bytes.isolated_copy``, an authenticated numbering clone (an encrypted
+        document's ``encryption=KEEP`` snapshot reopens LOCKED, and
         ``insert_pdf`` from a locked handle raises "document closed or encrypted").
         The output container is a fresh plaintext document, unless ``keep_encryption``
         asks for the current document's encryption: the container is then an emptied
@@ -2954,10 +3525,12 @@ class PDFModel:
 
         encrypted = self._doc_is_encrypted(self.doc)
         keep = bool(keep_encryption) and encrypted
+
+        def report(source_doc: fitz.Document) -> None:
+            if on_encrypted_source is not None and doc_bytes.source_is_encrypted(source_doc):
+                on_encrypted_source()
+
         merged = self._open_emptied_encrypted_container() if keep else fitz.open()
-        # A plain current document is reopened from its snapshot as before; an
-        # encrypted one is cloned (authenticated) at its entry below.
-        current_snapshot = None if encrypted else self._capture_doc_snapshot()
         # F16-NAV-3: insert_pdf alone drops every source's outline, page labels,
         # named destinations and its LINK_NAMED links; the graft carries them.
         graft = NavigationGraft(merged)
@@ -2966,14 +3539,13 @@ class PDFModel:
             for source in ordered_sources or []:
                 source_kind = (source or {}).get("source_kind")
                 if source_kind == "current":
-                    if current_snapshot is None:
-                        current_doc = self._open_numbering_clone(self.doc)
-                    else:
-                        current_doc = fitz.open("pdf", current_snapshot)
-                    try:
+                    # A private, authenticated copy (D15): the graft strips its
+                    # source's widget /P, and the undo snapshot this used to read
+                    # (``_capture_doc_snapshot``) rewrote the live trailer /ID.
+                    live = self.doc
+                    report(live)  # already tainted when opened, unless the session came another way
+                    with doc_bytes.isolated_copy(live, self.password_for_handle(live)) as current_doc:
                         targets = graft.copy_pages(current_doc)
-                    finally:
-                        current_doc.close()
                     origins.extend(range(1, len(targets) + 1))
                     continue
 
@@ -2990,6 +3562,7 @@ class PDFModel:
                 # _MAX_PDF_BYTES/_MAX_PAGES limits a merge previously bypassed.
                 file_doc = _guard_foreign_doc(Path(str(path)), password=password)
                 try:
+                    report(file_doc)
                     targets = graft.copy_pages(file_doc)
                 finally:
                     file_doc.close()
@@ -3015,7 +3588,8 @@ class PDFModel:
         matches the plaintext container of an unencrypted merge; the orphaned
         objects are pruned by ``_prune_encrypted_container``.
         """
-        clone = self._open_numbering_clone(self.doc)
+        live = self.doc
+        clone = doc_bytes.open_isolated_copy(live, self.password_for_handle(live))
         try:
             if len(clone):
                 clone.delete_pages(0, len(clone) - 1)
@@ -3045,7 +3619,10 @@ class PDFModel:
         """
         data = self.serialize_document_bytes(container, garbage=4, encryption=fitz.PDF_ENCRYPT_KEEP)
         container.close()
-        return self._open_authenticated(data, "合併後的加密文件重新驗證密碼失敗")
+        live = self.doc
+        return self._open_authenticated(
+            data, self.password_for_handle(live), "合併後的加密文件重新驗證密碼失敗"
+        )
 
     def open_merge_source(self, path: str, password: str | None = None) -> dict:
         src_path = Path(path).resolve()
@@ -3135,11 +3712,13 @@ class PDFModel:
         if not self.doc or page_num < 1 or page_num > len(self.doc):
             return None
         page = self.doc[page_num - 1]
-        hit = self._get_text_info_at_point_unrotated(
-            page_num,
-            visual_to_unrotated_point(page, point),
-            allow_fallback=allow_fallback,
-        )
+        # allow_fallback: the hit is an edit target, and OCR text is none (A4)
+        with self.block_manager.without_ocr() if allow_fallback else nullcontext():
+            hit = self._get_text_info_at_point_unrotated(
+                page_num,
+                visual_to_unrotated_point(page, point),
+                allow_fallback=allow_fallback,
+            )
         return self._text_hit_to_visual(page, hit)
 
     @staticmethod
@@ -3337,40 +3916,23 @@ class PDFModel:
             return None
 
         # Backward-compatible fallback if span extraction misses the point.
-        page = self.doc[page_idx]
-        blocks = content_text(page, "dict", flags=0)["blocks"]
-        for block_idx, block in enumerate(blocks):
-            if block.get("type") != 0:
-                continue
-            rect = fitz.Rect(block["bbox"])
+        # Reads the rows cached at index build (flags-0 dict blocks); no
+        # page interpretation happens at lookup time.
+        for row in self.block_manager.get_fallback_rows(page_idx):
+            rect = fitz.Rect(row.bbox)
             if point not in rect:
                 continue
-
-            font_name = "helv"
-            font_size = 12.0
-            color_int = 0
-            rotation = 0
-
-            if block.get("lines") and block["lines"][0].get("spans"):
-                first_span = block["lines"][0]["spans"][0]
-                font_name = first_span.get("font", "helv")
-                font_size = float(first_span.get("size", 12.0))
-                color_int = int(first_span.get("color", 0))
-            if block.get("lines") and block["lines"][0].get("dir") is not None:
-                rotation = rotation_degrees_from_dir(block["lines"][0]["dir"])
-
-            rgb_int = fitz.sRGB_to_rgb(color_int) if color_int else (0, 0, 0)
+            rgb_int = fitz.sRGB_to_rgb(row.color_int) if row.color_int else (0, 0, 0)
             color = tuple(c / 255.0 for c in rgb_int)
-            text_content = self._compose_block_text_for_hit(block)
-            fallback_span_id = f"p{page_idx}_b{block_idx}_l0_s0"
+            fallback_span_id = f"p{page_idx}_b{row.block_idx}_l0_s0"
             return TextHit(
                 target_span_id=fallback_span_id,
                 target_bbox=rect,
-                target_text=text_content,
-                font=font_name,
-                size=font_size,
+                target_text=row.text,
+                font=row.font,
+                size=row.size,
                 color=color,
-                rotation=rotation,
+                rotation=row.rotation,
                 cluster_span_ids=[fallback_span_id],
                 target_mode=mode if mode in {"run", "paragraph"} else "run",
             )
@@ -3436,7 +3998,7 @@ class PDFModel:
 
         spans = self.block_manager.get_runs(page_idx)
         if not spans:
-            text = (page.get_text("text", clip=clipped_unrotated, sort=True) or "").strip()
+            text = (visible_clip_text(page, clipped_unrotated) or "").strip()
             return text, (fitz.Rect(clipped) if text else None)
 
         selected_keys: set[tuple[int, int]] = set()
@@ -3450,7 +4012,7 @@ class PDFModel:
         if not selected_keys:
             return "", None
 
-        raw_blocks = content_text(page, "dict", flags=0).get("blocks", [])
+        raw_blocks = indexed_blocks(page)
         line_texts: list[str] = []
         line_rects: list[fitz.Rect] = []
         for key in sorted(selected_keys):
@@ -3460,7 +4022,7 @@ class PDFModel:
             )
             block_idx, line_idx = key
             raw_line = None
-            if 0 <= block_idx < len(raw_blocks):
+            if block_idx in raw_blocks:
                 block_lines = raw_blocks[block_idx].get("lines") or []
                 if 0 <= line_idx < len(block_lines):
                     raw_line = block_lines[line_idx]
@@ -3892,13 +4454,14 @@ class PDFModel:
         if not self.doc or page_idx < 0 or page_idx >= len(self.doc):
             return []
         bm = self.block_manager
-        if mode == "paragraph":
-            items = list(getattr(bm, "get_paragraphs", lambda _i: [])(page_idx) or [])
-        else:
-            runs: list = getattr(bm, "get_runs", lambda _i: [])(page_idx) or []
-            items = self._group_runs_for_targets(page_idx, runs)
-            if blocks_fallback and not items:
-                items = list(getattr(bm, "get_blocks", lambda _i: [])(page_idx) or [])
+        with getattr(bm, "without_ocr", nullcontext)():  # an outline is what a click can edit: no OCR text (A4)
+            if mode == "paragraph":
+                items = list(getattr(bm, "get_paragraphs", lambda _i: [])(page_idx) or [])
+            else:
+                runs: list = getattr(bm, "get_runs", lambda _i: [])(page_idx) or []
+                items = self._group_runs_for_targets(page_idx, runs)
+                if blocks_fallback and not items:
+                    items = list(getattr(bm, "get_blocks", lambda _i: [])(page_idx) or [])
         page = self.doc[page_idx]
         return [self._text_geometry_to_visual(page, item) for item in items]
 
@@ -3909,6 +4472,9 @@ class PDFModel:
         resolver = getattr(self, "_source_run_resolver", None)
         if resolver is None:
             resolver = self._source_run_resolver = SourceRunResolver()
+        if any(is_ocr_block(run.block_idx) for run in runs):  # a browse lookup: group the page's own runs, as an edit does
+            with self.block_manager.without_ocr():
+                runs = self.block_manager.get_runs(page_idx)
         return resolver.group_for_span(self.doc, page_idx, runs, span_id)
 
     def _group_runs_for_targets(self, page_idx: int, runs) -> list:
@@ -4016,7 +4582,7 @@ class PDFModel:
         css_family = self._font_token_to_css_family(token)
         # Use absolute local path so MuPDF can resolve the face during htmlbox rendering.
         src = font_path.as_posix()
-        return f'@font-face {{ font-family: "{css_family}"; src: url("{src}"); }}'
+        return f'@font-face {{ font-family: "{css_font_family(css_family)}"; src: url("{src}"); }}'
 
     def _insert_tiny_plain_text(
         self,
@@ -4042,6 +4608,7 @@ class PDFModel:
             rotate=int(page.rotation) % 360,
         )
 
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num], appends=True)
     def add_image_object(
         self,
         page_num: int,
@@ -4066,12 +4633,18 @@ class PDFModel:
         self,
         page_num: int,
         spans: list,
+        *,
+        write_lease: Lease | None = None,
     ) -> int:
-        """Insert OCR-detected strings as invisible text (render_mode=3).
+        """Make OCR-detected strings the page's managed invisible text layer (render_mode=3).
 
         ``spans`` is a sequence of ``OcrSpan``-like objects with ``bbox``,
         ``text``, and ``confidence`` attributes. Bboxes are in visual page
         coordinates. Returns the number of spans actually written.
+        The write-gate wrapper consumes ``write_lease`` before calling this method.
+
+        The layer replaces the page's earlier one and is no part of the undo history (A4, ``model.ocr_history``).
+        All or nothing: on an exception the page is what it was.
         """
         if not self.doc:
             return 0
@@ -4081,59 +4654,132 @@ class PDFModel:
             return 0
 
         page_idx = page_num - 1
-        page = self.doc[page_idx]
-        unrot_bounds = self._unrotated_page_rect(page)
-        page_rotation = int(page.rotation) % 360
 
-        inserted = 0
-        for span in spans:
+        def insert(page: fitz.Page, span: Any) -> tuple[str, tuple[float, float, float, float]] | None:
             text = (getattr(span, "text", "") or "").strip()
             if not text:
-                continue
+                return None
             bbox = getattr(span, "bbox", None)
             if bbox is None or len(bbox) != 4:
-                continue
+                return None
+            unrot_bounds = self._unrotated_page_rect(page)
+            page_rotation = int(page.rotation) % 360
 
             visual_rect = fitz.Rect(*bbox)
             unrot_rect = self._visual_rect_to_unrotated_rect(page, visual_rect)
             unrot_rect = clamp_rect_to_page(unrot_rect, unrot_bounds)
-            height = float(unrot_rect.height)
-            width = float(unrot_rect.width)
+            # the line as the reader sees it: on a turned page its height and its left end are other sides of unrot_rect
+            seen_rect = unrotated_to_visual_rect(page, unrot_rect)
+            height = float(seen_rect.height)
+            width = float(seen_rect.width)
             if height < 1.0 or width < 1.0:
-                continue
+                return None
 
             font_name = self._pick_ocr_font(text)
             font_size = max(1.0, height * 0.9)
-            baseline_x = float(unrot_rect.x0)
-            baseline_y = float(unrot_rect.y1 - height * 0.12)
 
-            try:
+            insert_text_page_space(
+                page,
+                visual_to_unrotated_point(page, fitz.Point(seen_rect.x0, seen_rect.y1 - height * 0.12)),
+                text,
+                fontname=font_name,
+                fontsize=font_size,
+                render_mode=3,
+                rotate=page_rotation,
+            )
+            return text, (unrot_rect.x0, unrot_rect.y0, unrot_rect.x1, unrot_rect.y1)
+
+        layer = ocr_layer.build(self.doc, self.doc.page_xref(page_idx), spans, insert)
+        if layer is None:
+            return 0
+        ocr_history.accept(self, page_idx, layer)
+        self.edit_count += 1
+        logger.info("apply_ocr_spans page=%s inserted=%s", page_num, len(layer.spans))
+        return len(layer.spans)
+
+    def clear_ocr_layer(self, page_num: int) -> bool:
+        """Remove the page's managed OCR text; ``False`` when it has none.  Undo and Redo do not bring it back."""
+        if not self.doc or page_num < 1 or page_num > len(self.doc):
+            raise ValueError(f"無效頁碼: {page_num}")
+        if ocr_history.page_layer(self, page_num - 1) is None:
+            return False
+        ocr_history.accept(self, page_num - 1, None)
+        self.edit_count += 1
+        return True
+
+    def _covering_ocr_font(self, text: str) -> str:
+        """The built-in font that writes every character of ``text`` so that it reads back; the usual one first.
+        Raises :class:`OcrTextNotWritable` naming what none of them has."""
+        wanted = Counter("".join(text.split()))
+        missing = wanted
+        for font in dict.fromkeys((self._pick_ocr_font(text), "helv", "china-t", "china-s", "japan", "korea")):
+            with fitz.open() as probe:
+                page = probe.new_page()
+                insert_text_page_space(page, fitz.Point(0, 100), text, fontname=font, fontsize=1, render_mode=3)
+                lost = wanted - Counter(content_text(page, clip=fitz.INFINITE_RECT()))
+            if not lost:
+                return font
+            missing = missing & lost
+        raise OcrTextNotWritable("".join(missing or lost))
+
+    def has_ocr_layer(self, page_num: int) -> bool:
+        """Whether the page holds OCR text this program manages (what :meth:`clear_ocr_layer` removes)."""
+        doc = self.doc
+        return doc is not None and 1 <= page_num <= len(doc) and ocr_history.page_layer(self, page_num - 1) is not None
+
+    def ocr_text_at(self, page_num: int, point: fitz.Point) -> OcrTextHit | None:
+        """The managed OCR line under ``point`` (displayed space), or ``None``.  Reads only."""
+        doc = self.doc
+        if doc is None or not self.has_ocr_layer(page_num):
+            return None
+        page = doc[page_num - 1]
+        layer, matrix = ocr_history.page_layer(self, page_num - 1), ocr_layer.user_space(page)
+        if layer is None or matrix is None:
+            return None
+        at = visual_to_unrotated_point(page, fitz.Point(point)) * matrix
+        index = layer.span_at(at.x, at.y)
+        if index is None:
+            return None
+        span = layer.spans[index]
+        shown = unrotated_to_visual_rect(page, fitz.Rect(span.rect) * ~matrix)
+        return OcrTextHit(int(page_num), index, layer.digest, span.text, shown)
+
+    def rewrite_ocr_text(self, hit: OcrTextHit, new_text: str) -> bool:
+        """Give the OCR line ``hit`` other text, at the same place and size (OA-20261224-01); an empty text removes the
+        line.  ``False``: nothing to change, or the page's OCR text is another one by now.  Like a recognition it is no
+        part of Undo / Redo, and all or nothing."""
+        if not self.doc or not 1 <= hit.page_num <= len(self.doc):
+            return False
+        page_idx = hit.page_num - 1
+        layer = ocr_history.page_layer(self, page_idx)
+        # invisible format characters (a pasted soft hyphen) have no glyph to write
+        text = " ".join("".join(ch for ch in new_text if unicodedata.category(ch) != "Cf").split())
+        if layer is None or layer.digest != hit.digest or text == " ".join(layer.spans[hit.index].text.split()):
+            return False
+        self.refuse_unsavable_rewrite()
+        line = None
+        if text:
+            fontname = self._covering_ocr_font(text)
+            old = layer.spans[hit.index]
+            origin, size, turn = ocr_layer.placement(old)
+
+            def insert(page: fitz.Page, words: str) -> tuple[str, tuple[float, float, float, float]]:
+                matrix = ocr_layer.user_space(page)
+                if matrix is None:
+                    raise ocr_layer.OcrLayerError("the page's coordinate space cannot be proven")
                 insert_text_page_space(
-                    page,
-                    fitz.Point(baseline_x, baseline_y),
-                    text,
-                    fontname=font_name,
-                    fontsize=font_size,
-                    render_mode=3,
-                    rotate=page_rotation,
+                    page, origin * ~matrix, words, fontname=fontname, fontsize=size / shape_writer_scale(page),
+                    render_mode=3, rotate=turn,
                 )
-                inserted += 1
-            except Exception:
-                logger.exception(
-                    "apply_ocr_spans: insert_text failed (page=%s font=%s text=%r)",
-                    page_num,
-                    font_name,
-                    text,
-                )
-                continue
+                area = fitz.Rect(old.area or old.rect) * ~matrix
+                return words, (area.x0, area.y0, area.x1, area.y1)
 
-        if inserted:
-            self.block_manager.rebuild_page(page_idx, self.doc)
-            self.mark_page_content_dirty(page_idx, fitz.Rect(page.rect))
-            self.edit_count += 1
-            logger.info("apply_ocr_spans page=%s inserted=%s", page_num, inserted)
-        return inserted
+            line = ocr_layer.build(self.doc, self.doc.page_xref(page_idx), [text], insert)
+        ocr_history.accept(self, page_idx, layer.with_span(hit.index, line))
+        self.edit_count += 1
+        return True
 
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num], appends=True)
     def add_textbox(
         self,
         page_num: int,
@@ -4145,21 +4791,1278 @@ class PDFModel:
     ) -> None:
         return pdf_object_ops.add_textbox(self, page_num, visual_rect, text, font=font, size=size, color=color)
 
-    def get_object_info_at_point(self, page_num: int, point: fitz.Point) -> ObjectHitInfo | None:
-        return pdf_object_ops.get_object_info_at_point(self, page_num, point)
+    def get_object_info_at_point(
+        self,
+        page_num: int,
+        point: fitz.Point,
+        *,
+        blocking: bool = True,
+        page_input: table_objects.PageInput | None = None,
+        scan_input: pdf_content_ops.PageScanSet | None = None,
+    ) -> ObjectHitInfo | ObjectLookupPending | None:
+        return pdf_object_ops.get_object_info_at_point(
+            self, page_num, point, blocking=blocking, page_input=page_input, scan_input=scan_input
+        )
 
+    def image_scan_input(self, page_num: int) -> pdf_content_ops.PageScanSet | None:
+        """One lazy, shareable scan set of the page for a single lookup, click or answer (pass it to
+        ``image_scan_lookup`` and the methods below); ``None`` without a document."""
+        if not self.doc:
+            return None
+        return pdf_content_ops.PageScanSet(self.doc, page_num)
+
+    def image_scan_set_key(
+        self, page_num: int, scan_input: pdf_content_ops.PageScanSet | None = None
+    ) -> tuple[bytes, ...]:
+        """The page's scan set: the ordered distinct content keys of every stream discovery reads
+        (D12).  A failure and a job frame are scoped to ``(page, this)``."""
+        scan_input = scan_input if scan_input is not None else self.image_scan_input(page_num)
+        return scan_input.set_key if scan_input is not None else ()
+
+    def image_scan_lookup(
+        self, page_num: int, scan_input: pdf_content_ops.PageScanSet | None = None
+    ) -> tuple[list[tuple[bytes, bytes]], frozenset[bytes]]:
+        """``(jobs, skip)`` for one lookup: the long streams awaiting the child, or, when the page's
+        scan set failed in the child, no jobs and the set's keys to skip in discovery (D12)."""
+        if not object_probe_platform.contained_probe_supported():
+            # No contained child here (owner ruling 2026-11-20): never pending, discovery scans
+            # the long streams in-process as before the child existed.
+            return [], frozenset()
+        scan_input = scan_input if scan_input is not None else self.image_scan_input(page_num)
+        if scan_input is None:
+            return [], frozenset()
+        set_key = scan_input.set_key
+        self._record_over_cap(page_num, scan_input)
+        if content_scan.set_failed(self.handle_generation, page_num, set_key):
+            return [], scan_input.skip_keys
+        return scan_input.jobs, frozenset()
+
+    def vector_page_source(
+        self, page_num: int
+    ) -> tuple[tuple[bytes, ...], tuple[float, float, float, float, float, float], Any]:
+        """What the vector scanner needs for ``page_num`` (1-based): the decoded content streams in order, the
+        user-space frame (``page_user_space_matrix``) and the page's ExtGState capture (``ExtGStateCapture``; scan
+        with ``capture.table``), from one read on the GUI thread; the scan itself then runs on bytes, off the thread.
+
+        The capture is the page's one capture for this published revision (B7 drafts 6c, design 9.1): kept while it
+        still holds, else resolved again here (the scan request is where a page captures again after an eviction).
+        Raises ``ValueError`` without a document, ``IndexError`` outside it, and ``VectorPageRefused`` (``TOO_LARGE``:
+        the decoded streams pass the scanner's cap or a filter chain cannot be sized before decoding; ``NO_FRAME``:
+        the frame cannot be proved).  No edit count, no write to the document."""
+        streams, frame = self._vector_page_streams(page_num)
+        return streams, frame, self._vector_capture(page_num, recapture=True)
+
+    def _vector_page_streams(
+        self, page_num: int
+    ) -> tuple[tuple[bytes, ...], tuple[float, float, float, float, float, float]]:
+        """The decoded content streams and the frame of ``page_num`` without touching its ExtGState capture (the plan
+        and the ink build read the page; only a scan request captures).  Raises as ``vector_page_source``."""
+        # ``limits``, not ``scan``: the scanner (and numpy with it) is imported in the worker or the
+        # child that scans, never on the GUI thread here.
+        from model.vector_paths import limits as vector_limits
+
+        if not self.doc:
+            raise ValueError("no document is open")
+        if not 1 <= page_num <= len(self.doc):
+            raise IndexError(f"page {page_num} is outside 1..{len(self.doc)}")
+        page = self.doc[page_num - 1]
+        frame = pdf_content_ops.page_user_space_matrix(page)
+        if frame is None:
+            raise vector_limits.VectorPageRefused("NO_FRAME", "the page frame cannot be proved")
+        streams = pdf_content_ops.page_streams_within(self.doc, page, vector_limits.MAX_DECODED_BYTES)
+        if streams is None:
+            raise vector_limits.VectorPageRefused(
+                "TOO_LARGE",
+                f"decoded content streams pass {vector_limits.MAX_DECODED_BYTES} bytes or cannot be sized",
+            )
+        if device_space_redefined(self.doc, page, streams):
+            raise vector_limits.VectorPageRefused("SCAN_ERROR", "the page redefines a device colour space an inline image may use")
+        return tuple(streams), frame
+
+    # ----- vector path selection (card B5) and delete commit (card B6) --------------------------------
+    def vector_plan_inputs(self, token: int) -> tuple[Any, Any, tuple[bytes, ...]] | None:
+        """(index, mask, decoded streams) for planning a delete of the selection ``token``; ``None`` when stale: also
+        when the page's ExtGState capture no longer holds or is not the table the index was scanned with (B7 drafts 6c,
+        design 9.1: the identity check, never a resolve, except D60's one re-capture after an object-stream layout move;
+        the selection is kept, the next click evicts)."""
+        state = self._live_vector_selection()
+        if state is None or state.token != token:
+            return None
+        capture = self.vector_page_capture(state.page_num)
+        if capture is None or bytes(capture.digest) != bytes(state.index.extgstate_digest):
+            return None
+        streams, _frame = self._vector_page_streams(state.page_num)
+        mask = state.mask.copy()  # never the live array: a planner cannot change what the user selected
+        mask.flags.writeable = False
+        return state.index, mask, streams
+
+    def plan_vector_move(self, token: int, dx: float, dy: float) -> Any | None:
+        """The plan that moves the movable part of the selection ``token`` by (dx, dy) in visual page coordinates;
+        ``None`` when the token is stale or the move writes nothing.  ``ValueError`` when nothing in it can move, or it
+        would all leave the page (it could not be picked again there)."""
+        import numpy as np
+
+        from model.vector_paths import index as vector_queries
+        from model.vector_paths.move import plan_move
+
+        inputs = self.vector_plan_inputs(token)
+        page_num = self.vector_selection_page(token)
+        if inputs is None or page_num is None:
+            return None
+        index, mask, streams = inputs
+        assert self.doc is not None  # vector_plan_inputs checked it
+        page = self.doc[page_num - 1]
+        a, b, c, d, _e, _f = self._vector_visual_affine(page)
+        x, y = np.linalg.solve(np.array([[a, c], [b, d]], dtype=np.float64), np.array([float(dx), float(dy)]))
+        movable = mask & vector_queries.movable_rows(index)
+        _count, _skipped, bbox = vector_queries.summary(index, movable)
+        if bbox is not None:
+            box = unrotated_to_visual_rect(page, fitz.Rect(*bbox))
+            shown = page.rect
+            if box.x1 + dx < shown.x0 or box.x0 + dx > shown.x1 or box.y1 + dy < shown.y0 or box.y0 + dy > shown.y1:
+                raise ValueError("the move leaves the page")
+        return plan_move(index, mask, streams, (float(x), float(y)))
+
+    def reselect_moved_vectors(self, page_num: int, mask: Any, index: Any) -> bool:
+        """Select the rows of ``mask`` again after a published move: a move keeps the row order, so they are the same
+        paths.  False when ``index`` (the plan's derived index) is not the installed one; the user then clicks again."""
+        installed = self.vector_index(page_num)
+        if installed is None or installed is not index or len(mask) != len(installed.paths):
+            return False
+        self._set_vector_selection(page_num, mask, index)
+        return True
+
+    def commit_vector_plan(
+        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None, lease: Any = None,
+        record: bool = False,
+    ) -> Any:
+        """Apply a delete plan (GUI thread): a private RAM draft of the published document is edited and verified,
+        then one swap publishes it (B7 drafts 3, ``model.vector_paths.commit``).  ``None`` after a refusal recorded
+        in ``last_object_op_refusal``; the published document, history and index are then exactly as they were.
+
+        Without ``record`` the publication is history-free (owner option A's low-level operation); with it the
+        history record is prepared privately and published in the same swap (``record_vector_delete``).  Holds the
+        write gate for the whole run: pass the caller's own ``lease``, or one is taken and released here.  Raises
+        ``WriteGateBusy`` before anything is read when another transaction holds the document."""
+        from model.vector_paths.commit import commit_delete
+
+        if lease is not None:
+            if not self.write_gate.holds(lease):
+                raise WriteGateBusy("the lease is not the live one")
+            return commit_delete(self, plan, token, on_yield, lease, record=record)
+        with self.write_gate.begin("vector_delete", self.get_active_session_id(), holder_prepares=True) as own:
+            return commit_delete(self, plan, token, on_yield, own, record=record)
+
+    def record_vector_delete(
+        self, plan: Any, token: int, *, on_yield: Callable[[int, int], None] | None = None,
+        on_published: Callable[[Any], None] | None = None,
+    ) -> Any:
+        """The controller's vector edit, a delete or a move plan (the plan's ``kind`` names the history record):
+        document, history record and index publish in one swap (B7 drafts 3).  Returns the recorded ``SnapshotCommand``, or ``None`` after a refusal (nothing published).
+        ``on_published(command)`` runs after publication while queued OCR still waits (``write_transaction``)."""
+        command: list[Any] = []
+
+        def notify() -> None:
+            if on_published is not None and command:
+                on_published(command[0])
+
+        with self.write_transaction("vector_delete", on_published=notify, holder_prepares=True) as lease:
+            result = self.commit_vector_plan(plan, token, on_yield=on_yield, lease=lease, record=True)
+            if result is not None and result.command is not None:
+                command.append(result.command)
+        return command[0] if command else None
+
+    def _step_verified_history(
+        self, manager: Any, cmd: Any, direction: str, on_yield: Callable[[int, int], None] | None = None,
+        on_published: Callable[[Any], None] | None = None,
+    ) -> None:
+        """``CommandManager.history_executor`` of this model (B7 drafts 6a): the verified Undo/Redo of a vector
+        delete (``model.vector_paths.history``)."""
+        from model.vector_paths.history import step_verified_history
+
+        step_verified_history(self, manager, cmd, direction, on_yield, on_published)
+
+    def _publish_candidate(self, prepared: Any, lease: Any) -> None:
+        """The one publish swap of a private candidate: a vector draft (``commit.PreparedDraft``, delete) or a
+        verified history step (``history.PreparedHistoryStep``, Undo/Redo, B7 drafts 6a).
+
+        Admission first, with nothing assigned: the lease is live, the active session and handle are the ones the
+        candidate was made from, the content revision and the history did not move, and for a draft the selection is
+        still the one the plan was made for (raises ``VectorDraftStale`` / ``HistoryStepStale``; a
+        ``HistoryOwnerMismatch`` propagates as itself).  Then only plain assignments (handle, generation, history
+        stacks, bookkeeping, index cache), so the swap cannot stop half-way; it bypasses the ``doc`` setter, whose
+        retire calls run before its assignment.  Afterwards every duty is guarded and logged, never raised (I-14):
+        the successor is complete and published."""
+        from model.edit_commands import HistoryOwnerMismatch, HistoryStepStale
+        from model.vector_paths.commit import VectorDraftStale
+        from model.vector_paths.history import PreparedHistoryStep
+
+        step = isinstance(prepared, PreparedHistoryStep)
+        stale: type[Exception] = HistoryStepStale if step else VectorDraftStale
+        session = self._active_session()
+        if (
+            not self.write_gate.holds(lease)
+            or self.get_active_session_id() != prepared.session_id
+            or self.doc is not prepared.source
+            or self.handle_generation != prepared.generation
+            or self.content_revision != prepared.revision
+        ):
+            raise stale("the published document changed while the candidate was prepared")
+        if not step and self.vector_selection_page(prepared.token) != prepared.page_num:
+            raise stale("the selection changed while the draft was prepared")
+        history = self.command_manager
+        if prepared.history is not None:
+            try:
+                history.check_prepared(prepared.history)
+            except HistoryOwnerMismatch:
+                raise
+            except RuntimeError as exc:
+                raise stale(str(exc)) from exc
+        generation = _next_handle_generation()
+        edit_revision = next_revision()
+        history_revision = prepared.history.revision if prepared.history is not None else history.revision
+        if step:
+            indexes: dict[int, Any] = {}  # I-11: the handle changed; the scan re-derives an index on the next click
+            epoch = prepared.xref_epoch if prepared.xref_epoch is not None else _next_xref_epoch()
+        else:
+            indexes = {prepared.page_num: (generation, (edit_revision, history_revision), prepared.index)}
+        # B7 drafts 6c (design 9.1): the new handle is the session's own serialization, so the page whose index is kept
+        # captures again on it (the attestation map decides, no file proof) BEFORE the swap; the derived index stays
+        # only when that capture's table digest is the one it was scanned with, else the next click rescans.
+        captures: dict[int, tuple[int, tuple[int, int], Any, bool]] = {}
+        for page_num, (_gen, revision, index) in list(indexes.items()):
+            rebound = self._rebind_vector_capture(prepared.draft, page_num, index)
+            if rebound is None:
+                del indexes[page_num]
+            else:
+                captures[page_num] = (generation, revision, *rebound)
+        book = prepared.book if step else None
+        # ---- the swap: plain assignments only
+        if session is not None:
+            session.doc = prepared.draft
+            session.handle_generation = generation
+            session.vector_serialized_generation = generation
+            session.vector_captures = captures
+            session.tiered_commit_engine = None
+            session.persisted_xref_length = None
+            if step:
+                session.xref_epoch = epoch  # undo/redo never change edit_count (I-13) or the secure latch (I-12)
+            else:
+                session.edit_count = session.edit_count + 1
+                session.secure_save_required = True
+            session.edit_revision = edit_revision
+            session.vector_indexes = indexes
+            if book is not None:
+                session.pending_edits = book[0]
+                session.fidelity_protected_pages.clear()
+                session.fidelity_protected_pages.update(book[1])
+        else:
+            self._legacy_doc = prepared.draft
+            self._legacy_handle_generation = generation
+            self.__dict__["_legacy_vector_serialized_generation"] = generation
+            self.__dict__["_legacy_vector_captures"] = captures
+            self._legacy_tiered_commit_engine = None
+            self._legacy_persisted_xref_length = None
+            if step:
+                self._legacy_xref_epoch = epoch
+            else:
+                self._legacy_edit_count = self._legacy_edit_count + 1
+                self._legacy_secure_save_required = True
+            self._legacy_edit_revision = edit_revision
+            self.__dict__["_legacy_vector_indexes"] = indexes
+            if book is not None:
+                self._legacy_pending_edits = book[0]
+                self._legacy_fidelity_protected_pages.clear()
+                self._legacy_fidelity_protected_pages.update(book[1])
+        self.write_gate.touch()  # the swap itself: a new handle is the session's document
+        if prepared.history is not None:
+            history.install_prepared(prepared.history)
+        if session is not None:
+            session.vector_selection = None  # D32: a publication clears that session's selection
+        else:
+            self.__dict__["_legacy_vector_selection_state"] = None
+        lease.published = True
+        # ---- after the swap: every duty guarded, never raised (I-14)
+        pages = [p - 1 for p in prepared.affected_pages] if step else [prepared.page_num - 1]
+        duties: list[tuple[str, Callable[[], Any]]] = [
+            ("retire the replaced handle", lambda: self._retire_replaced_handle(prepared.source, prepared.draft)),
+            ("invalidate the source-run resolver", lambda: self._invalidate_source_runs(pages)),
+        ]
+        if step:
+            duties += [
+                ("restore the tools' page state", lambda: self._restore_tool_page_state(prepared.page_state)),
+                ("refresh the structural indexes", lambda: self.refresh_structural_indexes(prepared.affected_pages)),
+                ("note the pass time", lambda: setattr(self, "vector_last_pass_ms", prepared.elapsed_ms)),
+            ]
+        else:
+            duties.append(("mark the page stale", lambda: self.block_manager.mark_page_stale(prepared.page_num - 1)))
+        replaced: fitz.Document = prepared.source
+        duties += [
+            ("retire per-handle results", self._retire_dead_handle_results),
+            ("close the replaced handle", replaced.close),
+            # the history files no live stack reaches any more, then the retire queue (design 2.2)
+            ("sweep history files and retired live copies", lambda: self._sweep_history_files(collect=True)),
+            ("trim the vector cache", self._trim_vector_cache),
+        ]
+        for name, duty in duties:
+            try:
+                duty()
+            except Exception:  # noqa: BLE001 - published and complete; a stale cache entry is keyed off by generation
+                logger.exception("vector revision published; %s failed", name)
+
+    def _invalidate_source_runs(self, pages: list[int]) -> None:
+        resolver = getattr(self, "_source_run_resolver", None)
+        if resolver is not None and hasattr(resolver, "invalidate"):
+            for page_idx in pages:
+                resolver.invalidate(page_idx)
+
+    def _restore_tool_page_state(self, page_state: dict | None) -> None:
+        """The tools' page identity of a restored snapshot, ALWAYS restored (as ``_restore_doc_from_snapshot`` does):
+        a capture mutates tool state, so a "only when it differs" shortcut would skip the materialisation (6a 2.3)."""
+        session_id = self.get_active_session_id()
+        if isinstance(page_state, dict) and session_id:
+            self.tools.restore_page_state(session_id, page_state)
+
+    @contextmanager
+    def write_transaction(
+        self, kind: str, *, on_published: Callable[[], None] | None = None, holder_prepares: bool = False,
+    ) -> Iterator[Any]:
+        """Hold the write gate across a whole transaction (commit, after-capture, history record, index rebind),
+        then release it and write the OCR pages that arrived meanwhile (also after a failure whose recovery verified).  Document, history and index publish or
+        come back together: a failure anywhere between the commit and the end of the block takes the history
+        record and the document back, and the lease is released whatever happens.  on_ocr_applied (set by the
+        controller) runs when any queued OCR page was written, so the worker snapshot cache can be dropped.
+        On success, ``on_published`` runs after publication while OCR is still gated.  ``holder_prepares``: see
+        ``DocumentWriteGate.begin``."""
+        lease = self.write_gate.begin(kind, self.get_active_session_id(), holder_prepares=holder_prepares)
+        lease.pinned = kind.startswith("vector")
+        lease.identity = self._transaction_identity()
+        settled = False  # the document is whole again: published, or taken back and verified
+        try:
+            try:
+                yield lease
+                if lease.published:  # the record moved the revision; the index that was just derived follows it
+                    for page_num, derived in lease.rebind:
+                        self.install_vector_index(page_num, derived)
+            except BaseException as exc:
+                self._recover_unpublished(lease, cause=exc)  # raises TransactionRecoveryFailed: settled stays False
+                settled = True
+                raise
+            if not lease.published:
+                self._recover_unpublished(lease, cause=None)  # written but never recorded: not half-done
+            settled = True
+        finally:
+            try:
+                if settled and lease.published and on_published is not None:
+                    on_published()
+            finally:
+                lease.release()
+                if settled:  # an OCR arrival is independent of whether the vector edit stuck
+                    self.drain_pending_ocr()
+
+    def _transaction_identity(self) -> tuple[Any, ...]:
+        return (self.get_active_session_id(), id(self.doc), self.handle_generation)
+
+    def _recover_unpublished(self, lease: Any, cause: BaseException | None) -> None:
+        """Put back what the transaction wrote: the history record first, then the document.  Raises
+        TransactionRecoveryFailed when it cannot (including when the active document is no longer the one the
+        transaction wrote), so the caller never sees a quiet success over a half-restored document."""
+        undo_record, lease.undo_record = lease.undo_record, None
+        undo_write, lease.undo_write = lease.undo_write, None
+        lease.published = False
+        failures: list[BaseException] = []
+        if undo_record is not None:
+            try:
+                undo_record()
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("taking back the history record of a %s transaction failed", lease.kind)
+                failures.append(exc)
+        if undo_write is not None:
+            if lease.identity is not None and lease.identity != self._transaction_identity():
+                logger.error("recovery of a %s transaction refused: the active document is not the one it wrote", lease.kind)
+                failures.append(RuntimeError("the rollback target is not the active document"))
+            else:
+                try:
+                    undo_write()  # verifies the restore itself and latches vector editing off when it cannot
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("recovery of an unpublished %s transaction failed", lease.kind)
+                    failures.append(exc)
+        if failures:
+            raise TransactionRecoveryFailed(f"recovery of the {lease.kind} transaction failed: {failures[0]}") from (cause or failures[0])
+
+    @staticmethod
+    def _page_proof(doc: Any, page_num: int) -> tuple | None:
+        """Page identity and the digest of the RGB raster and coordinate mapping used by OCR."""
+        if not doc or not 1 <= page_num <= len(doc):
+            return None
+
+        page = doc[page_num - 1]
+        pix, transform = _render_ocr_page(page)
+        digest = hashlib.sha256(struct.pack("!II3d", pix.width, pix.height, *transform))
+        digest.update(pix.samples_mv)
+        geometry = (page.xref, page.rotation, tuple(page.rect), tuple(page.cropbox))
+        return (*geometry, digest.digest())
+
+    def ocr_source_key(self, page_num: int) -> tuple | None:
+        """Proof of the page an OCR run was started on (see _page_proof)."""
+        return self._page_proof(self.doc, page_num)
+
+    def ocr_source_keys_from_snapshot(self, snapshot: bytes, page_nums: list[int]) -> dict[int, tuple | None]:
+        """The proofs of the very bytes the worker recognises, so a later page change cannot hide behind a live read."""
+        snap = fitz.open(stream=snapshot, filetype="pdf")
+        try:
+            return {p: self._page_proof(snap, p) for p in page_nums}
+        finally:
+            snap.close()
+
+    def _ocr_key_holds(self, key: tuple | None, page_num: int) -> bool:
+        """Re-render every source proof, including after an unrelated content revision."""
+        if key is None:
+            return False
+        current = self.ocr_source_key(page_num) if len(key) == 5 else self._ocr_page_key(page_num)
+        return key == current
+
+    def submit_ocr_page(self, page_num: int, spans: list, source: tuple | None = None) -> Applied | Deferred | Stale:
+        """OCR result entry (B7).  Written at once when the document is free; queued while a transaction holds
+        it, and applied by ``drain_pending_ocr`` after that transaction published (plan A: OCR is not history).
+        ``source`` is the proof from ``ocr_source_key`` taken when the recognition started: a result for a page
+        that changed since is ``Stale``. For callers supplying spans without a recognition proof, the fallback
+        preserves the arrival-time page geometry check. A latched session takes no new OCR, queued or direct."""
+        if self.vector_editing_blocked:
+            return Stale("vector editing is latched off for this session")
+        position = len(self._ocr_pending)
+        key = source if source is not None else self._ocr_page_key(page_num)
+        self._ocr_pending.append((self.get_active_session_id(), page_num, tuple(spans), key))
+        outcomes = self.drain_pending_ocr()
+        return outcomes[position] if position < len(outcomes) else Deferred(len(self._ocr_pending))
+
+    def _ocr_page_key(self, page_num: int) -> tuple | None:
+        """What the page looked like when its OCR result arrived: a queued result is applied only to that page."""
+        if not self.doc or not 1 <= page_num <= len(self.doc):
+            return None
+        page = self.doc[page_num - 1]
+        return (int(page.xref), int(page.rotation), tuple(round(float(v), 3) for v in page.rect), tuple(round(float(v), 3) for v in page.cropbox))
+
+    @property
+    def pending_ocr_count(self) -> int:
+        return len(self._ocr_pending)
+
+    def drain_pending_ocr(self) -> list[Applied | Deferred | Stale]:
+        """Acknowledge only the completed prefix. A failed attempt leaves its head in place."""
+        if self._ocr_draining or ocr_history.busy(self):
+            return []  # a page being edited without its layer drains again when it is whole
+        out: list[Applied | Deferred | Stale] = []
+        self._ocr_draining = True
+        try:
+            while self._ocr_pending and not self.write_gate.active and not self.vector_editing_blocked:
+                session_id, page_num, spans, key = self._ocr_pending[0]
+                outcome: Applied | Stale
+                try:
+                    if session_id != self.get_active_session_id():
+                        outcome = Stale("session changed")
+                    elif not self._ocr_key_holds(key, page_num):
+                        outcome = Stale("page changed")
+                    else:
+                        with self.write_gate.begin("ocr_page", session_id) as lease:
+                            outcome = self._apply_ocr_now(page_num, list(spans), lease=lease)
+                except doc_bytes.EncryptedRewriteError as exc:  # no retry can help, and the pages behind it may be fine
+                    logger.warning("OCR of page %s refused: %s", page_num, exc)
+                    outcome = Stale("refused: the file could not be saved afterwards")
+                    refused = getattr(self, "on_ocr_refused", None)
+                    if refused is not None:
+                        refused(page_num)
+                except Exception:
+                    logger.exception("OCR write deferred for retry on page %s", page_num)
+                    break
+                del self._ocr_pending[0]  # acknowledge this head before any reentrant notification
+                out.append(outcome)
+                hook = getattr(self, "on_ocr_applied", None)
+                if hook is not None and isinstance(outcome, Applied):
+                    try:
+                        hook()
+                    except Exception:
+                        logger.exception("OCR notification failed after writing page %s", page_num)
+        finally:
+            self._ocr_draining = False
+        return out
+
+    def _apply_ocr_now(self, page_num: int, spans: list, *, lease: Lease) -> Applied | Stale:
+        doc = self.doc
+        if not doc or not 1 <= page_num <= len(doc):
+            return Stale("page gone")
+        return Applied(self.apply_ocr_spans(page_num, spans, write_lease=lease))  # all or nothing (ocr_history.accept)
+
+    def verify_vector_digest(self, table: Any) -> bool:
+        """A fresh whole-document pass equals ``table`` (a ``DigestTable`` or a stored ``PackedTable``); a mismatch
+        latches vector editing off.  Exhaustion during the pass (``doc_bytes.is_out_of_memory``) is re-raised and latches
+        nothing.  A check of the PUBLISHED document: Undo/Redo verify their candidate before publication instead (B7
+        drafts 6a, ``model.vector_paths.history``)."""
+        from model.vector_paths import commit_state
+        from model.vector_paths.commit import LATCH_RESTORE_MISMATCH
+
+        if not self.doc:
+            return False
+        from model.doc_bytes import is_out_of_memory
+
+        try:
+            now = commit_state.digest_table(self.doc)
+        except Exception as exc:  # noqa: BLE001
+            if is_out_of_memory(exc):
+                raise  # exhaustion says nothing about the document: no latch (Carbon 12-14, B-1 review item 1)
+            now = None
+        if now is not None:
+            self.vector_last_pass_ms = now.elapsed_ms
+        if now is not None and commit_state.equivalent(now, table):
+            return True
+        self.vector_editing_blocked = LATCH_RESTORE_MISMATCH
+        return False
+    _VECTOR_CACHE_BYTES = 256 * 1024 * 1024
+    vector_last_click_probe_count = 0  # distinct probe renders the last click made (bounded by the click deadline, D9)
+
+    def install_vector_index(self, page_num: int, index: Any, *, expected_revision: tuple | None = None) -> bool:
+        """Keep the scanned index of ``page_num`` (1-based) for queries.  LRU by ``index.nbytes`` (256 MB).
+        Valid only for the handle and content revision it was installed under (H3).  The cache is the active
+        session's (B7 drafts 3); the byte budget spans every session (``_trim_vector_cache``).
+
+        ``expected_revision`` (B7 drafts 5): the ``published_revision()`` the scanned streams were read under; when it
+        is given and differs from the current one (an edit, swap or session switch landed during the scan) nothing is
+        installed and False is returned, so an old index is never stamped with the current revision."""
+        from model.vector_paths import index as vector_queries
+
+        if expected_revision is not None and self.published_revision() != expected_revision:
+            return False
+        cache = self._vector_index_cache()
+        cache.pop(page_num, None)
+        if hasattr(index, "paths"):
+            vector_queries.warm(index)  # the first click pays no array build
+        cache[page_num] = (self.handle_generation, self.content_revision, index)
+        self._trim_vector_cache()
+        return True
+
+    def _vector_index_cache(self) -> dict[int, tuple[int, tuple[int, int], Any]]:
+        """The active session's vector index cache (the model's own dict without a session)."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_indexes
+        return self.__dict__.setdefault("_legacy_vector_indexes", {})
+
+    def _trim_vector_cache(self) -> None:
+        """Evict indexes (with their query caches and page ink) beyond the one byte budget of the model: other
+        sessions' first, then the active session's oldest; the active session's newest is always kept."""
+        from model.vector_paths import index as vector_queries
+
+        pairs = self._vector_cache_pairs()
+        caches = [indexes for indexes, _, _ in pairs]
+        active = caches[-1]
+
+        def cost(entry: Any) -> int:
+            return int(getattr(entry[2], "nbytes", 0)) + (vector_queries.resident_bytes(entry[2]) if hasattr(entry[2], "paths") else 0)
+
+        total = sum(cost(entry) for cache in caches for entry in cache.values())
+        users: dict[int, int] = {}  # id(shared table) -> how many captures hold it
+        shared_bytes: dict[int, int] = {}
+        for _, captures, _ in pairs:
+            for entry in captures.values():
+                total += int(getattr(entry[2], "own_bytes", 0))
+                shared = getattr(entry[2], "shared", None)
+                if shared is not None:
+                    users[id(shared)] = users.get(id(shared), 0) + 1
+                    shared_bytes[id(shared)] = int(shared.nbytes)
+        total += sum(shared_bytes.values())
+        budget = self._VECTOR_CACHE_BYTES
+        if total <= budget:
+            return
+        for session in getattr(self, "_sessions_by_id", {}).values():  # the memo is a cache: it must not pin what is dropped
+            if session.vector_resources_memo is not None:
+                session.vector_resources_memo[1].clear()
+        legacy_memo = self.__dict__.get("_legacy_vector_resources_memo")
+        if legacy_memo is not None:
+            legacy_memo[1].clear()
+
+        def drop_capture(captures: dict[int, Any], page: int) -> None:
+            """Drop one page's capture; a table that pages share leaves the count when its last page goes."""
+            nonlocal total
+            capture = captures.pop(page)[2]
+            total -= int(getattr(capture, "own_bytes", 0))
+            shared = getattr(capture, "shared", None)
+            if shared is not None:
+                users[id(shared)] -= 1
+                if not users[id(shared)]:
+                    total -= shared_bytes[id(shared)]
+
+        # 6c (e): captures go before any index.  First the ones of a handle that is gone (they can never hold again),
+        # then pages without an index, other sessions first, oldest first.  A dropped capture costs a read at first
+        # use; its duplicate-key verdicts stay in the session's attestation map, so a page dropped before any
+        # serialization of the live handle is still table-backed after it.
+        for indexes, captures, generation in pairs:
+            for page in [p for p, e in indexes.items() if generation is not None and e[0] != generation]:
+                total -= cost(indexes.pop(page))  # an index of a handle that is gone is never served: not the "kept" one
+            for page in [p for p, e in captures.items() if generation is not None and e[0] != generation]:
+                drop_capture(captures, page)
+        for indexes, captures, _ in pairs:
+            for page in list(captures):
+                if total <= budget:
+                    return
+                if page not in indexes:
+                    drop_capture(captures, page)
+        for indexes, captures, _ in pairs:  # then indexes, each with the capture it pinned
+            for key in list(indexes):
+                if total <= budget or (indexes is active and len(indexes) <= 1):
+                    break
+                total -= cost(indexes.pop(key))
+                if key in captures:
+                    drop_capture(captures, key)
+
+    def _vector_cache_pairs(self) -> list[tuple[dict[int, Any], dict[int, Any], int | None]]:
+        """(index cache, capture cache, its handle generation) of every session: the inactive ones first, then the
+        model's own (no session), the active one last.  One list for the byte accounting and both trims."""
+        active_indexes = self._vector_index_cache()
+        active_captures = self._vector_capture_cache()
+        pairs: list[tuple[dict[int, Any], dict[int, Any], int | None]] = [
+            (s.vector_indexes, s.vector_captures, s.handle_generation)
+            for s in getattr(self, "_sessions_by_id", {}).values()
+            if s.vector_indexes is not active_indexes
+        ]
+        legacy_indexes = self.__dict__.get("_legacy_vector_indexes")
+        legacy_captures = self.__dict__.get("_legacy_vector_captures")
+        if (legacy_indexes is not None or legacy_captures is not None) and legacy_indexes is not active_indexes:
+            pairs.append((
+                legacy_indexes if legacy_indexes is not None else {},
+                legacy_captures if legacy_captures is not None else {},
+                getattr(self, "_legacy_handle_generation", 0),
+            ))
+        pairs.append((active_indexes, active_captures, self.handle_generation))
+        return pairs
+
+    def vector_index(self, page_num: int) -> Any | None:
+        cache = self._vector_index_cache()
+        entry = cache.get(page_num)
+        if entry is None:
+            return None
+        if entry[0] != self.handle_generation or entry[1] != self.content_revision:
+            cache.pop(page_num, None)
+            return None
+        return entry[2]
+
+    # ----- B7 drafts 6c: one ExtGState capture per page per published revision (design 9.1, 9.6, C-4, C-6) ----------
+    vector_index_evictions = 0  # page indexes a click evicted because the page's ExtGState capture missed
+
+    def vector_index_current(self, page_num: int) -> Any | None:
+        """The click's index (design 9.1, C-4 (1)): ``vector_index`` (the revision stamp) and then the identity check of
+        the page's ExtGState capture, never a resolve (except D60's one re-capture after an object-stream layout move,
+        ``vector_page_capture``).  A miss, or a capture whose table is not the one the index was
+        scanned with, evicts the page's index, ink and selection and returns None: the controller's pending-click +
+        ``ensure_index`` branch then scans again, and the scan request captures again."""
+        index = self.vector_index(page_num)
+        if index is None:
+            return None
+        capture = self.vector_page_capture(page_num)
+        if capture is not None and bytes(capture.digest) == bytes(index.extgstate_digest):
+            return index
+        logger.info("page %s: the ExtGState capture no longer holds for its vector index; the index is evicted", page_num)
+        self._evict_vector_page(page_num)
+        self.vector_index_evictions += 1
+        return None
+
+    def vector_page_capture(self, page_num: int) -> Any | None:
+        """The page's ``ExtGStateCapture`` while it still holds (``identity_holds``: one print per dependency, no
+        resolve); None on a miss, except a miss whose only cause is an object-stream layout move (D60: one re-capture,
+        kept only when ``layout_only_drift`` holds, ``_recapture_after_layout_move``).  A page with no capture for the
+        current published revision is captured now (its first capture of the revision, e.g. an index installed without
+        a scan request).  Plan, commit and the ink build call this; only ``vector_index_current`` evicts."""
+        if not self.doc or not 1 <= page_num <= len(self.doc):
+            return None
+        entry = self._vector_capture_cache().get(page_num)
+        if entry is None or (entry[0], entry[1]) != (self.handle_generation, self.content_revision):
+            try:
+                return self._vector_capture(page_num, recapture=False)
+            except Exception:  # noqa: BLE001 - an unreadable page has no capture: plan and commit are stale, no ink
+                logger.warning("ExtGState capture of page %s failed", page_num, exc_info=True)
+                return None
+        if self._vector_capture_holds(entry):
+            return entry[2]
+        moved = self._recapture_after_layout_move(page_num, entry)
+        if moved is not None:
+            return moved
+        logger.info("ExtGState identity of page %s no longer holds: plan and commit are stale", page_num)
+        return None
+
+    def _recapture_after_layout_move(self, page_num: int, entry: tuple[int, tuple[int, int], Any, bool]) -> Any | None:
+        """D60 fix (b'): a MuPDF write of the live handle (a snapshot, an isolated copy, a before-image) moves its
+        object-stream entries o -> n without a new published revision, so a stored capture that recorded them misses
+        identity although nothing it read changed.  Capture the page once more and keep it ONLY when it verifies, its
+        digest is the stored one and ``layout_only_drift`` holds; otherwise None (stale, as before).  Only when an
+        ``o`` record moved (``layout_moved``), and once per stored capture: a refused attempt is not retried (the
+        session's ``vector_layout_refused`` marks it weakly, so the mark dies with the capture)."""
+        import weakref
+
+        from model.vector_paths.extgstate import layout_moved, layout_only_drift
+
+        refused = self._vector_layout_refused()
+        mark = refused.get(page_num)
+        if mark is not None and mark() is entry[2]:
+            return None
+        assert self.doc is not None
+        if not layout_moved(self.doc, entry[2].deps):
+            return None
+        refused[page_num] = weakref.ref(entry[2])  # this stored capture gets one attempt
+        stamp = (self.handle_generation, self.content_revision)
+        try:
+            capture, verifiable = self._capture_vector_page_on(
+                self.doc, page_num, serialized=self._vector_handle_serialized(), memo=self._vector_resources_memo(stamp),
+            )
+        except Exception:  # noqa: BLE001 - as a miss: plan and commit stay stale
+            logger.warning("ExtGState re-capture of page %s after a layout move failed", page_num, exc_info=True)
+            return None
+        if not verifiable:
+            logger.debug("page %s: the layout re-capture does not verify on the live handle; stale", page_num)
+            return None
+        if bytes(capture.digest) != bytes(entry[2].digest):
+            logger.debug("page %s: the layout re-capture reads another ExtGState table; stale", page_num)
+            return None
+        if not layout_only_drift(entry[2].deps, capture.deps):
+            logger.debug("page %s: the layout re-capture differs by more than an o -> n move; stale", page_num)
+            return None
+        logger.info("page %s: only the object-stream layout moved; the ExtGState capture is kept", page_num)
+        self._vector_capture_cache()[page_num] = (*stamp, capture, True)
+        refused.pop(page_num, None)
+        return capture
+
+    def _vector_layout_refused(self) -> dict[int, Any]:
+        """The active session's D60 marks (the model's own without a session)."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_layout_refused
+        return self.__dict__.setdefault("_legacy_vector_layout_refused", {})
+
+    def _vector_capture(self, page_num: int, *, recapture: bool) -> Any:
+        """The page's capture for the current published revision, captured (and stored) when there is none.  With
+        ``recapture`` (the scan request) a stored capture that no longer holds is replaced; without it a current one is
+        returned as stored (the early capture, and a first capture)."""
+        cache = self._vector_capture_cache()
+        stamp = (self.handle_generation, self.content_revision)
+        entry = cache.get(page_num)
+        if entry is not None and (entry[0], entry[1]) == stamp and (not recapture or self._vector_capture_holds(entry)):
+            return entry[2]
+        assert self.doc is not None
+        capture, verifiable = self._capture_vector_page_on(
+            self.doc, page_num, serialized=self._vector_handle_serialized(), memo=self._vector_resources_memo(stamp),
+        )
+        cache[page_num] = (*stamp, capture, verifiable)
+        return capture
+
+    def _vector_resources_memo(self, stamp: tuple[int, tuple[int, int]]) -> Any:
+        """The ``ResourcesMemo`` of the active session's live handle at ``stamp`` (made on first use, replaced when the
+        handle or the published revision changes; the rebind on a candidate handle never uses it)."""
+        from model.vector_paths.extgstate import ResourcesMemo
+
+        session = self._active_session()
+        holder = session.vector_resources_memo if session is not None else self.__dict__.get("_legacy_vector_resources_memo")
+        if holder is None or holder[0] != stamp:
+            holder = (stamp, ResourcesMemo())
+            if session is not None:
+                session.vector_resources_memo = holder
+            else:
+                self.__dict__["_legacy_vector_resources_memo"] = holder
+        return holder[1]
+
+    def vector_capture_bytes(self) -> int:
+        """Resident bytes of every session's ExtGState captures, a table or record set that pages share counted once
+        (an estimate; the D26 budget counts it with the indexes)."""
+        total = 0
+        seen: set[int] = set()
+        for captures in self._all_vector_capture_caches():
+            for entry in captures.values():
+                capture = entry[2]
+                total += int(getattr(capture, "own_bytes", 0))
+                shared = getattr(capture, "shared", None)
+                if shared is not None and id(shared) not in seen:
+                    seen.add(id(shared))
+                    total += int(shared.nbytes)
+        return total
+
+    def _all_vector_capture_caches(self) -> list[dict[int, tuple[int, tuple[int, int], Any, bool]]]:
+        """Every session's capture cache (inactive ones first, the active one last), then the legacy one."""
+        return [captures for _, captures, _ in self._vector_cache_pairs()]
+
+    def _capture_vector_page_on(
+        self, doc: fitz.Document, page_num: int, *, serialized: bool, memo: Any = None,
+    ) -> tuple[Any, bool]:
+        """One resolve of the page's table on ``doc`` with the session's attestation map, and whether it can verify.
+        A capture that does not verify on the very handle it was taken from can never verify: it counts as bytes-only
+        (the EMPTY table; D40 (b): one scan per revision, never an eviction per click).
+
+        ``memo`` (6c (e)): the live handle's ``ResourcesMemo``, so pages sharing one ``/Resources`` resolve it once.  A
+        capture that used it and does not verify is taken again without it (the memo is then dropped): a stale entry
+        costs a resolve, never a wrong table."""
+        from model.vector_paths.extgstate import (
+            EMPTY_DIGEST,
+            EMPTY_EXTGSTATE,
+            ExtGStateCapture,
+            capture_extgstate,
+            identity_holds,
+        )
+
+        attestations = self._vector_attestations()
+        hits = memo.hits if memo is not None else 0
+        capture = capture_extgstate(
+            doc, doc[page_num - 1].xref, attestations=attestations, serialized=serialized, memo=memo,
+        )
+        if identity_holds(doc, capture.deps, attestations, serialized=serialized):
+            return capture, True
+        if memo is not None and memo.hits != hits and capture.shared is not None:
+            memo.discard(capture.shared)  # the entry this page reused no longer holds; the others stay
+            capture = capture_extgstate(doc, doc[page_num - 1].xref, attestations=attestations, serialized=serialized)
+            if identity_holds(doc, capture.deps, attestations, serialized=serialized):
+                return capture, True
+        logger.info("ExtGState capture of page %s never verifies: the page is bytes-only for this revision", page_num)
+        return ExtGStateCapture(EMPTY_EXTGSTATE, EMPTY_DIGEST, capture.deps, capture.own_bytes, capture.shared), False
+
+    def _vector_capture_holds(self, entry: tuple[int, tuple[int, int], Any, bool]) -> bool:
+        if not entry[3]:
+            return True  # bytes-only for its revision: nothing to verify (D40 (b))
+        from model.vector_paths.extgstate import identity_holds
+
+        assert self.doc is not None
+        return identity_holds(
+            self.doc, entry[2].deps, self._vector_attestations(), serialized=self._vector_handle_serialized(),
+        )
+
+    def _rebind_vector_capture(self, draft: fitz.Document, page_num: int, index: Any) -> tuple[Any, bool] | None:
+        """The publish rebind (design 9.1): capture ``page_num`` again on the candidate handle (the session's own
+        serialization: the attestation map decides).  None, and the index is not kept, when its table digest is not the
+        one the index was scanned with or the capture fails."""
+        try:
+            capture, verifiable = self._capture_vector_page_on(draft, page_num, serialized=True)
+        except Exception:  # noqa: BLE001 - before the swap: the page simply keeps no index
+            logger.warning("ExtGState capture of page %s on the new handle failed; its index is not kept", page_num, exc_info=True)
+            return None
+        if bytes(capture.digest) != bytes(getattr(index, "extgstate_digest", b"")):
+            logger.info("page %s: the ExtGState table changed on the new handle; its derived index is not kept", page_num)
+            return None
+        return capture, verifiable
+
+    def _evict_vector_page(self, page_num: int) -> None:
+        """Drop the page's index (its ink goes with the index's query cache), its capture and a selection on it."""
+        self._vector_index_cache().pop(page_num, None)
+        self._vector_capture_cache().pop(page_num, None)
+        state = self._stored_vector_selection()
+        if state is not None and state.page_num == page_num:
+            self._store_vector_selection(None)
+
+    def _vector_capture_cache(self) -> dict[int, tuple[int, tuple[int, int], Any, bool]]:
+        session = self._active_session()
+        if session is not None:
+            return session.vector_captures
+        return self.__dict__.setdefault("_legacy_vector_captures", {})
+
+    def _vector_attestations(self) -> Any:
+        """The active session's ExtGState attestation map (the model's own without a session), made once and kept."""
+        from model.vector_paths.extgstate import ExtGStateAttestations
+
+        session = self._active_session()
+        if session is not None:
+            if session.vector_attestations is None:
+                session.vector_attestations = ExtGStateAttestations()
+            return session.vector_attestations
+        found = self.__dict__.get("_legacy_vector_attestations")
+        if found is None:
+            found = self.__dict__["_legacy_vector_attestations"] = ExtGStateAttestations()
+        return found
+
+    def _vector_handle_serialized(self) -> bool:
+        """The live handle was produced by the session serializing (C-6 (b)): marked at the publish swap and the
+        snapshot restore; a handle opened from a file (open, reopen after save) has a new generation, so it is not."""
+        session = self._active_session()
+        mark = session.vector_serialized_generation if session is not None else self.__dict__.get(
+            "_legacy_vector_serialized_generation", 0
+        )
+        return bool(mark) and mark == self.handle_generation
+
+    def _mark_vector_handle_serialized(self) -> None:
+        session = self._active_session()
+        if session is not None:
+            session.vector_serialized_generation = session.handle_generation
+        else:
+            self.__dict__["_legacy_vector_serialized_generation"] = self.handle_generation
+
+    def _stored_vector_selection(self) -> VectorSelectionState | None:
+        """The active session's selection as stored (live or not); the model's own slot without a session."""
+        session = self._active_session()
+        if session is not None:
+            return session.vector_selection
+        return self.__dict__.get("_legacy_vector_selection_state")
+
+    def _store_vector_selection(self, state: VectorSelectionState | None) -> None:
+        session = self._active_session()
+        if session is not None:
+            session.vector_selection = state
+        else:
+            self.__dict__["_legacy_vector_selection_state"] = state
+
+    def _set_vector_selection(self, page_num: int, mask: Any, index: Any, skipped: int = 0) -> int:
+        """Store a new selection of the active session under a fresh token (``vector_select``; tests that need an
+        exact mask).  The mask is copied and frozen; the state carries the current published revision."""
+        import numpy as np
+
+        frozen = np.array(mask, dtype=bool, copy=True)
+        frozen.flags.writeable = False
+        token = next(_VECTOR_SELECTION_TOKENS)
+        revision = self.published_revision()
+        session_id, generation, content = revision if revision is not None else (None, self.handle_generation, self.content_revision)
+        self._store_vector_selection(VectorSelectionState(
+            session_id, generation, content, int(page_num), token, index, frozen, int(skipped),
+        ))
+        return token
+
+    def _live_vector_selection(self) -> VectorSelectionState | None:
+        """The active session's selection while the published revision it was made on is still the published one
+        and its index is still the installed index of its page; else None."""
+        state = self._stored_vector_selection()
+        if state is None or not self.doc:
+            return None
+        if (state.session_id, state.handle_generation, state.content_revision) != self.published_revision():
+            return None
+        if self.vector_index(state.page_num) is not state.index:
+            return None
+        return state
+
+    def live_vector_selection_token(self) -> int | None:
+        state = self._live_vector_selection()
+        return state.token if state is not None else None
+
+    def clear_vector_selection(self, token: int | None = None) -> bool:
+        """Drop the active session's selection.  ``None``: unconditionally (True when one was stored).  A token:
+        only when it is the live selection's token (a stale Clear keeps the newer selection, False)."""
+        state = self._stored_vector_selection()
+        if token is not None:
+            live = self._live_vector_selection()
+            if live is None or live.token != token:
+                return False
+        self._store_vector_selection(None)
+        return state is not None
+
+    def vector_selection_page(self, token: int) -> int | None:
+        """The page of the live selection ``token``; None when that token is not the live selection any more."""
+        state = self._live_vector_selection()
+        return int(state.page_num) if state is not None and state.token == token else None
+
+    def vector_line_overlaps(self, token: int) -> tuple[int, int]:
+        """(coincident, nearby) lines of the one line selected on screen; (0, 0) for any other selection."""
+        from model.vector_paths.index import line_overlaps
+
+        state = self._live_vector_selection()
+        if state is None or state.token != token:
+            return 0, 0
+        result = line_overlaps(state.index, state.mask)
+        if result is None:
+            return 0, 0
+        exact, nearby = result
+        return int(exact.sum()), int(nearby.sum())
+
+    def select_coincident_vector_lines(self, token: int) -> tuple[int, int]:
+        """Grow the one line selected on screen to its coincident lines; the counts of :meth:`vector_line_overlaps`.
+        A selection that has nothing to add stays as it is."""
+        from model.vector_paths.index import line_overlaps
+
+        exact, nearby = self.vector_line_overlaps(token)
+        state = self._live_vector_selection()
+        result = line_overlaps(state.index, state.mask) if exact > 1 and state is not None else None
+        if result is not None and state is not None:
+            self._set_vector_selection(state.page_num, result[0], state.index)
+        return exact, nearby
+
+    def widen_vector_line_selection(self, token: int) -> tuple[int, int] | None:
+        """Grow the lines selected on screen by the parallel lines within 0.5 pt of one of them (coincident ones too).
+        ``(selected now, added)``; None when the selection is not made of lines of one length and direction."""
+        from model.vector_paths.index import widen_lines
+
+        state = self._live_vector_selection()
+        if state is None or state.token != token:
+            return None
+        wider = widen_lines(state.index, state.mask)
+        if wider is None:
+            return None
+        count = int(wider.sum())
+        added = count - int(state.mask.sum())
+        if added:
+            self._set_vector_selection(state.page_num, wider, state.index)
+        return count, added
+
+    def vector_selection_mask(self) -> Any:
+        state = self._live_vector_selection()
+        if state is None:
+            return None
+        copy = state.mask.copy()  # never the stored array itself
+        copy.flags.writeable = False
+        return copy
+
+    def _vector_visual_affine(self, page: fitz.Page) -> tuple[float, float, float, float, float, float]:
+        o = unrotated_to_visual_point(page, fitz.Point(0, 0))
+        x = unrotated_to_visual_point(page, fitz.Point(1, 0))
+        y = unrotated_to_visual_point(page, fitz.Point(0, 1))
+        return (x.x - o.x, x.y - o.y, y.x - o.x, y.y - o.y, o.x, o.y)
+
+    def _vector_page_ink(self, page_num: int, index: Any) -> Any | None:
+        """The real-ink gate and probe of a click (B7 D8), built once per installed index from the live page on this
+        (GUI) thread and kept in the index's query cache, so it goes stale exactly when the index does.  ``None`` when the
+        page cannot be read or no longer matches the index: the click then keeps the bytes-only test."""
+        from model.vector_paths import index as vector_queries
+        from model.vector_paths import probe
+
+        known = vector_queries.cached_ink(index)
+        if known is not None:
+            return known
+        # B7 drafts 6c (design 9.1, R9): the page's capture after its identity check, never a resolve; a miss = no ink
+        capture = self.vector_page_capture(page_num)
+        if capture is None:
+            logger.info("no page ink for page %s: its ExtGState capture no longer holds (bytes-only)", page_num)
+            return None
+        if bytes(capture.digest) != bytes(index.extgstate_digest):  # checked before the display list is built
+            logger.info("no page ink for page %s: the index's ExtGState table digest differs from the page's", page_num)
+            return None
+        try:
+            streams, _frame = self._vector_page_streams(page_num)
+            assert self.doc is not None  # _vector_page_streams checked it
+            ink = probe.PageInk(self.doc[page_num - 1], streams)
+        except Exception:  # noqa: BLE001 - a refused or unreadable page keeps the bytes-only test
+            logger.warning("no page ink for page %s: clicks keep the bytes-only test", page_num, exc_info=True)
+            return None
+        if not probe.matches(index, ink, extgstate_digest=capture.digest):
+            return None
+        vector_queries.attach_ink(index, ink)
+        cache = self._vector_index_cache()
+        if page_num in cache:
+            cache[page_num] = cache.pop(page_num)  # most recently used: the trim below never evicts the page in hand
+        self._trim_vector_cache()  # the display list now counts against the cache budget
+        return ink
+
+    def prepare_vector_ink(self, page_num: int) -> None:
+        """Build the click ink of the installed index now (after a delete published, while the user still waits for
+        it), so the next click pays no display-list build.  Outside any transaction: a failure only logs (D8)."""
+        index = self.vector_index(page_num)
+        if index is not None and self.doc and 1 <= page_num <= len(self.doc):
+            self._vector_page_ink(page_num, index)
+
+    def vector_select(self, query: VectorSelectionQuery) -> VectorSelectionInfo | None:
+        """Apply ``query`` (visual coordinates) to the installed index of its page; ``None`` without one."""
+        import hashlib
+
+        import numpy as np
+
+        from model.vector_paths import index as vector_queries
+
+        index = self.vector_index(query.page_num)
+        if index is None or not self.doc or not 1 <= query.page_num <= len(self.doc):
+            return None
+        page = self.doc[query.page_num - 1]
+        n = len(index.paths)
+        mode = query.mode
+        skipped = 0
+        if mode == "clear":
+            fresh = np.zeros(n, dtype=bool)
+            how = "replace"
+        elif mode == "all":
+            fresh, skipped = vector_queries.select_counting_skipped(index, (-1e30, -1e30, 1e30, 1e30), 0.0, "contain")
+            how = "replace"
+        else:
+            r = visual_to_unrotated_rect(page, fitz.Rect(*query.rect))  # normalised: min/max after the quarter turn
+            ink = self._vector_page_ink(query.page_num, index) if mode == "click" else None
+            fresh, skipped, reason = vector_queries.select_with_reason(
+                index, (r.x0, r.y0, r.x1, r.y1), float(query.tolerance), mode, ink=ink,  # type: ignore[arg-type]
+            )
+            self.vector_last_click_probe_count = ink.last_probe_count if ink is not None else 0
+            if reason is not None:  # timed out or unresolved: not a blank click, the live selection stays as it is
+                live = self._live_vector_selection()  # the token says whether it still is (0: an eviction killed it)
+                return VectorSelectionInfo(
+                    query.page_num, int(live.token) if live is not None else 0, b"", 0, 0, None,
+                    supports_move=False, supports_delete=False, no_pick_reason=reason,
+                )
+            how = query.combine
+        state = self._live_vector_selection()  # only a live selection of this session, page and index combines
+        same_index = (
+            state is not None and state.page_num == query.page_num and state.index is index
+            and (query.base_token is None or state.token == query.base_token)  # only the selection the view shows (D32)
+        )
+        old = state.mask if same_index and state is not None and len(state.mask) == n else np.zeros(n, dtype=bool)  # never lent across indexes
+        mask = vector_queries.combine(old, fresh, how)  # type: ignore[arg-type]
+        token = self._set_vector_selection(query.page_num, mask, index, skipped)
+        count, _, bbox = vector_queries.summary(index, mask)
+        visual_bbox = None
+        if bbox is not None:
+            vr = unrotated_to_visual_rect(page, fitz.Rect(*bbox))
+            visual_bbox = (vr.x0, vr.y0, vr.x1, vr.y1)
+        movable_count = int(np.count_nonzero(mask & vector_queries.movable_rows(index)))  # owner 11-26: the movable subset, not all-or-nothing
+        # the stream digests and the ExtGState table the index was scanned with (B7 drafts 6c, C-4 (4)); the name stays
+        digest = hashlib.sha256(b"".join(index.stream_digests) + bytes(index.extgstate_digest)).digest()
+        return VectorSelectionInfo(
+            query.page_num, token, digest, count, skipped, visual_bbox,
+            supports_move=movable_count > 0,
+            supports_delete=count > 0,
+            movable_count=movable_count,
+        )
+
+    def vector_selection_segments(self) -> Any:
+        """float32 (K, 4) of the selected rows' segments in visual page coordinates (display only)."""
+        import numpy as np
+
+        from model.vector_paths import index as vector_queries
+
+        state = self._live_vector_selection()
+        if state is None:
+            return np.zeros((0, 4), dtype=np.float32)
+        index = state.index
+        seg = vector_queries.selected_segments(index, state.mask).astype(np.float64)
+        assert self.doc is not None  # _live_vector_selection checked it
+        a, b, c, d, e, f = self._vector_visual_affine(self.doc[state.page_num - 1])
+        out = np.empty_like(seg)
+        for k in (0, 2):
+            out[:, k] = a * seg[:, k] + c * seg[:, k + 1] + e
+            out[:, k + 1] = b * seg[:, k] + d * seg[:, k + 1] + f
+        return out.astype(np.float32)
+
+    def vector_selection_presentation(self) -> Any:
+        """The current selection as a view DTO: movable and fixed rows apart, in visual page coordinates; ``None``
+        without a live selection or after its index went stale."""
+        import numpy as np
+
+        from model.vector_paths import index as vector_queries
+        from model.vector_paths.scan import PathFlag
+        from utils.vector_selection_dto import VectorGeometry, VectorSelectionPresentation
+
+        state = self._live_vector_selection()
+        if state is None:
+            return None
+        index = state.index
+        mask = state.mask
+        flags = index.paths["flags"].astype(np.int64)
+        selected = mask & ((flags & int(PathFlag.EDITABLE)) != 0)
+        count, _skipped, bbox = vector_queries.summary(index, mask)
+        skipped = int(state.skipped)
+        can_move = vector_queries.movable_rows(index)
+        movable, fixed = selected & can_move, selected & ~can_move
+        assert self.doc is not None  # _live_vector_selection checked it
+        page = self.doc[state.page_num - 1]
+        a, b, c, d, e, f = self._vector_visual_affine(page)
+
+        def geometry(rows: Any) -> Any:
+            seg = vector_queries.selected_segments(index, rows).astype(np.float64)
+            out = np.empty_like(seg)
+            for k in (0, 2):
+                out[:, k] = a * seg[:, k] + c * seg[:, k + 1] + e
+                out[:, k + 1] = b * seg[:, k] + d * seg[:, k + 1] + f
+            dots = index.dots
+            pts = dots[rows[dots["path"].astype(np.int64)]] if len(dots) else dots
+            dx, dy = pts["x"].astype(np.float64), pts["y"].astype(np.float64)
+            visual = np.stack([a * dx + c * dy + e, b * dx + d * dy + f], axis=1) if len(pts) else None
+            return VectorGeometry.of(out.astype(np.float32), None if visual is None else visual.astype(np.float32))
+
+        visual_bbox = None
+        if bbox is not None:
+            vr = unrotated_to_visual_rect(page, fitz.Rect(*bbox))
+            visual_bbox = (vr.x0, vr.y0, vr.x1, vr.y1)
+        return VectorSelectionPresentation(
+            state.page_num, state.token, count, int(np.count_nonzero(movable)), skipped, visual_bbox,
+            supports_move=bool(movable.any()), supports_delete=count > 0,
+            movable_geometry=geometry(movable), fixed_geometry=geometry(fixed),
+        )
+
+    def _record_over_cap(self, page_num: int, scan_input: pdf_content_ops.PageScanSet) -> None:
+        """A page with a stream over the decode cap is a recorded ``resource_limited`` scan failure
+        (F3): its images cannot all be found, so none is offered and edits say why."""
+        if scan_input.limited_keys and not content_scan.set_failed(
+            self.handle_generation, page_num, scan_input.set_key
+        ):
+            content_scan.mark_set_failed(self.handle_generation, page_num, scan_input.set_key, "resource_limited")
+
+    def image_scan_jobs(
+        self, page_num: int, scan_input: pdf_content_ops.PageScanSet | None = None
+    ) -> list[tuple[bytes, bytes]]:
+        """``(content key, decoded stream)`` of each long image-page stream awaiting the child (A5);
+        empty for a page whose scan set failed (D12)."""
+        return self.image_scan_lookup(page_num, scan_input)[0]
+
+    def image_scan_failed(self, page_num: int, scan_input: pdf_content_ops.PageScanSet | None = None) -> bool:
+        """True when the page's scan set, as it is now, failed in the child (D12)."""
+        if not object_probe_platform.contained_probe_supported():
+            return False  # nothing is recorded without the child, and the set is not walked for it
+        scan_input = scan_input if scan_input is not None else self.image_scan_input(page_num)
+        if scan_input is None:
+            return False
+        self._record_over_cap(page_num, scan_input)
+        return content_scan.set_failed(self.handle_generation, page_num, scan_input.set_key)
+
+    def image_scan_failure_reason(
+        self, page_num: int, scan_input: pdf_content_ops.PageScanSet | None = None
+    ) -> str | None:
+        """The status recorded with the page's scan failure; ``None`` when it did not fail."""
+        if not object_probe_platform.contained_probe_supported():
+            return None
+        scan_input = scan_input if scan_input is not None else self.image_scan_input(page_num)
+        if scan_input is None:
+            return None
+        self._record_over_cap(page_num, scan_input)
+        return content_scan.failure_reason(self.handle_generation, page_num, scan_input.set_key)
+
+    def mark_image_scan_failed(self, page_num: int, set_key: tuple[bytes, ...], reason: str = "") -> None:
+        content_scan.mark_set_failed(self.handle_generation, page_num, set_key, reason)
+
+    def admit_image_scan_set(
+        self,
+        frame: tuple[int, tuple[bytes, ...]],
+        answered: dict[bytes, StreamScan],
+        scan_input: pdf_content_ops.PageScanSet | None = None,
+    ) -> bool:
+        """Admit the scans of a job frame ``(page, set key)`` as one set: the answered ones, those
+        already cached, and those of the page's short streams that have none yet (scanned here, the
+        way discovery would: they count against the cache bound too).  A long member neither
+        answered nor cached (evicted meanwhile) is left out; the next lookup asks for it.  ``False``
+        and nothing stored when the whole set does not fit the cache.
+
+        ``scan_input`` is the page's scan set the caller already built for the frame check; it is
+        read, never walked again."""
+        page_num, set_key = frame
+        scan_input = scan_input if scan_input is not None else self.image_scan_input(page_num)
+        short = scan_input.short_streams if scan_input is not None else {}
+        members: dict[bytes, StreamScan] = {}
+        for key in set_key:
+            scan = answered.get(key)
+            if scan is None:
+                scan = content_scan.cached_scan(key)
+            if scan is None and key in short:
+                scan = content_scan.scan_stream(short[key])
+            if scan is not None:
+                members[key] = scan
+        return content_scan.admit_set(members)
+
+    def store_verified_scan(self, key: bytes, scan: StreamScan) -> bool:
+        """Keep a scan a background worker lexed in this process from the decoded stream ``key`` names
+        (a writer then lexes nothing for that stream).  The controller calls this on the GUI thread
+        when the worker's result arrives."""
+        return content_scan.store_verified(key, scan)
+
+    def take_verification_requests(self) -> list[tuple[int, bytes, bytes]]:
+        """``(page, content key, decoded stream)`` of the long streams an edit was just refused for
+        (``ObjectOpRefusal.ANALYSING``); each is returned once."""
+        return content_scan.take_verification_requests()
+
+    @ocr_history.on_base_page(lambda request: [request.source_page, request.destination_page], appends=True, refuses=True)
     def move_object(self, request: MoveObjectRequest) -> bool:
         return pdf_object_ops.move_object(self, request)
 
+    @ocr_history.on_base_page(lambda request: [request.page_num], appends=True, refuses=True)
     def rotate_object(self, request: RotateObjectRequest) -> bool:
         return pdf_object_ops.rotate_object(self, request)
 
+    @ocr_history.on_base_page(lambda request: [request.page_num], refuses=True)
     def delete_object(self, request: DeleteObjectRequest) -> bool:
         return pdf_object_ops.delete_object(self, request)
 
+    @ocr_history.on_base_page(lambda requests: [request.page_num for request in requests], refuses=True)
     def delete_objects_atomic(self, requests: list[DeleteObjectRequest]) -> bool:
         return pdf_object_ops.delete_objects_atomic(self, requests)
 
+    @ocr_history.on_base_page(lambda request: [request.page_num], appends=True, refuses=True)
     def resize_object(self, request: ResizeObjectRequest) -> bool:
         return pdf_object_ops.resize_object(self, request)
 
@@ -4201,16 +6104,17 @@ class PDFModel:
         latin_css_family = self._font_token_to_css_family(latin_font_name)
         cjk_css_family = self._font_token_to_css_family(cjk_font_name)
 
+        # F14: the family can come from PDF data (a span's font name); keep it inert.
         for part in parts:
             if part == '\n':
                 html_parts.append('<br>')
             elif part.isspace():
-                html_parts.append(f'<span style="font-family: {latin_css_family};">{part}</span>')
+                html_parts.append(f'<span style="font-family: {css_font_family(latin_css_family)};">{part}</span>')
             elif _RE_CJK.match(part):
-                html_parts.append(f'<span style="font-family: {cjk_css_family};">{_html_mod.escape(part)}</span>')
+                html_parts.append(f'<span style="font-family: {css_font_family(cjk_css_family)};">{_html_mod.escape(part)}</span>')
             else:
                 html_parts.append(
-                    f'<span style="font-family: {latin_css_family};">{_latin_word_html(part)}</span>'
+                    f'<span style="font-family: {css_font_family(latin_css_family)};">{_latin_word_html(part)}</span>'
                 )
 
         return "".join(html_parts)
@@ -4294,20 +6198,21 @@ class PDFModel:
             g = int(round(run_color[1] * 255))
             b = int(round(run_color[2] * 255))
             color_css = f"color: rgb({r}, {g}, {b});"
+            # F14: the family can come from PDF data (a span's font name); keep it inert.
             for part in _RE_HTML_TEXT_PARTS.findall(chunk):
                 if part == "\n":
                     html_parts.append("<br>")
                 elif part.isspace():
                     html_parts.append(
-                        f'<span style="font-family: {latin_css_family}; {color_css}">{part}</span>'
+                        f'<span style="font-family: {css_font_family(latin_css_family)}; {color_css}">{part}</span>'
                     )
                 elif _RE_CJK.match(part):
                     html_parts.append(
-                        f'<span style="font-family: {cjk_css_family}; {color_css}">{_html_mod.escape(part)}</span>'
+                        f'<span style="font-family: {css_font_family(cjk_css_family)}; {color_css}">{_html_mod.escape(part)}</span>'
                     )
                 else:
                     html_parts.append(
-                        f'<span style="font-family: {latin_css_family}; {color_css}">{_latin_word_html(part)}</span>'
+                        f'<span style="font-family: {css_font_family(latin_css_family)}; {color_css}">{_latin_word_html(part)}</span>'
                     )
         return "".join(html_parts)
 
@@ -4401,7 +6306,7 @@ class PDFModel:
         doc: fitz.Document,
         *,
         garbage: int = 0,
-        no_new_id: int = 0,
+        no_new_id: int = 1,
         deflate: int = 0,
         encryption: int = fitz.PDF_ENCRYPT_KEEP,
         in_memory: bool = False,
@@ -4409,11 +6314,15 @@ class PDFModel:
         """``doc.tobytes(...)`` through MuPDF's native output (H10-2 Part B, ``model.doc_bytes``).
 
         Every whole-document snapshot in the model goes through here.  The default
-        ``encryption`` is KEEP (the ``_save_doc`` invariant).  The temp file goes to
+        ``encryption`` is KEEP (the ``_save_doc`` invariant), and ``no_new_id`` is 1: a
+        snapshot never gives the document it reads a new ``/ID``, also when it is called
+        as an injected ``serialize(doc)``; the save writes the new one.  The temp file goes to
         this model's private temp dir; a decrypted copy of an encrypted document,
-        a caller-flagged plaintext copy (``in_memory``) and every snapshot of a
+        a caller-flagged plaintext copy (``in_memory``), every snapshot of a
         secure-latched session (its garbage=0 bytes still hold what the
-        destructive edit removed) stay in memory instead.
+        destructive edit removed) and every plaintext snapshot of a session that
+        took pages from an encrypted source (D47 (3): encrypted content never
+        reaches disk unencrypted, owner 11-28) stay in memory instead.
         """
         temp_dir = getattr(self, "temp_dir", None)
         return doc_bytes.serialize_doc(
@@ -4423,7 +6332,9 @@ class PDFModel:
             deflate=deflate,
             encryption=encryption,
             scratch_dir=None if temp_dir is None else temp_dir.name,
-            in_memory=in_memory or bool(self.secure_save_required),
+            in_memory=in_memory or bool(self.secure_save_required) or (
+                self.holds_encrypted_content and not doc_bytes.source_is_encrypted(doc)
+            ),
         )
 
     def capture_worker_snapshot_bytes(self) -> bytes:
@@ -4431,6 +6342,24 @@ class PDFModel:
         if not self.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
         return self._decrypted_snapshot_bytes(garbage=0)
+
+    def published_revision(self) -> tuple | None:
+        """Stamp of the published revision of the active document (D17): ``(session id, handle generation,
+        content revision)``; ``None`` without a document.  It moves on every publication: a handle swap (vector
+        draft, snapshot restore, reopen) changes the generation, every other write the content revision."""
+        if not self.doc:
+            return None
+        return (self.get_active_session_id(), self.handle_generation, self.content_revision)
+
+    def capture_published_snapshot(self) -> PublishedSnapshot:
+        """One published-revision read (D17): the worker snapshot bytes and the stamp of the revision they hold.
+        The serialization never yields to the event loop, so stamp and bytes cannot straddle a publication; the
+        stamp is checked again afterwards and a mismatch raises instead of pairing bytes with the wrong stamp."""
+        revision = self.published_revision()
+        data = self.capture_worker_snapshot_bytes()
+        if self.published_revision() != revision:
+            raise RuntimeError("the published revision moved during the snapshot")
+        return PublishedSnapshot(revision, data)
 
     def capture_session_transfer_bytes(self) -> bytes:
         """Capture the live doc for a tab detached into another window (F11-OPEN-1).
@@ -4443,6 +6372,7 @@ class PDFModel:
         """
         if not self.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        doc_bytes.refuse_lossy_rewrite(self.doc)
         return self._encryption_keeping_bytes(self.doc)
 
     def _encryption_keeping_bytes(self, doc: fitz.Document) -> bytes:
@@ -4461,9 +6391,10 @@ class PDFModel:
         """Capture print input, pruning destructive-edit orphans when required."""
         if not self.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        doc_bytes.refuse_lossy_rewrite(self.doc)
         if not self.secure_save_required:
             return self.capture_worker_snapshot_bytes()
-        return self._decrypted_snapshot_bytes(garbage=4)
+        return self._decrypted_snapshot_bytes(garbage=SECURE_SAVE_GARBAGE_LEVEL)
 
     def _decrypted_snapshot_bytes(self, *, garbage: int) -> bytes:
         """Decrypt-and-flatten the live doc into plain bytes for worker/print readers.
@@ -4475,58 +6406,47 @@ class PDFModel:
         the save itself reports success and needs_pass/is_encrypted look
         normal. Since worker/print snapshots are captured on every render --
         long before any save -- this would silently poison the *next* save.
-        Route the decrypt through a throwaway clone opened from an
-        ``encryption=KEEP`` snapshot instead, so rendering/printing can never
-        touch the live handle's crypt state. Skipped for unencrypted docs with
-        ``garbage < 2``: cloning there is pure overhead.
+        The decrypt therefore runs on ``doc_bytes.isolated_copy`` (D15: an in-memory
+        ``garbage=0`` / ``no_new_id=1`` / ``encryption=KEEP`` copy, same xref numbering,
+        authenticated with the owning session's password), on EVERY branch: a plain
+        document too (B7 drafts 1b review r1 S3; the secure print's ``garbage`` prune
+        used to run on the plain live handle), so the live handle only ever sees that
+        pure serialization.  ``garbage >= 2`` renumbers, which on the live handle would
+        strand every page-snapshot undo/redo and every listed xref (DS-1).
 
-        ``garbage >= 2`` (the secure-session print prune) ALWAYS runs on the
-        clone: serializing the LIVE handle with it renumbers the document in
-        place, which strands every page-snapshot undo/redo and every xref the
-        UI listed (DS-1).  The live handle only ever sees ``garbage=0``.
+        The decrypted bytes of an encrypted document never touch disk: ``model.doc_bytes``
+        writes them into an in-memory MuPDF buffer (H10-2 Part B).  The copy keeps the numbering and the ``/ID``.
 
-        The decrypted bytes of an encrypted clone never touch disk: ``model.doc_bytes``
-        writes them into an in-memory MuPDF buffer (H10-2 Part B).
+        A plain document with nothing to prune has nothing to decrypt: the copy's own bytes (the same pure
+        serialization of the live handle) are the answer, one write instead of two (B7 step 7, D62: on a 334k-xref
+        file the second one kept the window from repainting for over a second after a vector redo).  They hold the
+        same objects as a second write would; MuPDF only moves /Type to the front of a dictionary when it re-prints
+        a reopened one.
         """
         doc: fitz.Document = self.doc
-        if garbage < 2 and not self._doc_is_encrypted(doc):
-            return self.serialize_document_bytes(
-                doc, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
-            )
-        clone = self._open_numbering_clone(doc)
-        try:
+        if garbage == 0 and not doc_bytes.source_is_encrypted(doc):
+            return doc_bytes.serialize_in_memory(doc, garbage=0, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP)
+        with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             return self.serialize_document_bytes(
                 clone, garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_NONE
             )
-        finally:
-            clone.close()
 
-    def _open_numbering_clone(self, doc: fitz.Document) -> fitz.Document:
-        """Throwaway, authenticated clone of ``doc`` with IDENTICAL xref numbering.
-
-        The clone is built from a ``garbage=0`` / ``encryption=KEEP`` serialization of
-        the live handle (numbering-preserving, crypt-state safe), so any
-        renumbering or pruning serialization can run on the clone instead of the
-        live document.  The caller closes it.
-        """
-        return self._open_authenticated(
-            self._encryption_keeping_bytes(doc), "worker/print 快照重新驗證密碼失敗"
-        )
-
-    def _open_authenticated(self, data: bytes, failure_message: str) -> fitz.Document:
+    def _open_authenticated(
+        self, data: bytes, password: str | None, failure_message: str
+    ) -> fitz.Document:
         """Open ``data`` (an ``encryption=KEEP`` serialization) and unlock it with the session password.
 
         ``needs_pass`` is read exactly once, on the handle ``fitz.open`` just
         returned and before ``authenticate`` (R9 M9-1: on an authenticated handle
         the read clobbers its crypt key).  An unencrypted ``data``, and an
         owner-password-only one that opens without a prompt, need no password.
-        Raises ``RuntimeError(failure_message)`` and closes the handle when the
-        session has no password or it is rejected.
+        Raises ``RuntimeError(failure_message)`` and closes the handle when
+        ``password`` is None or rejected.  Not a live-handle copy (that is
+        ``doc_bytes.isolated_copy``): the merge container's own re-open.
         """
         fresh = fitz.open("pdf", data)
         try:
             if fresh.needs_pass:
-                password = self.password
                 if password is None or fresh.authenticate(password) == 0:
                     raise RuntimeError(failure_message)
         except BaseException:
@@ -4545,14 +6465,17 @@ class PDFModel:
         doc: fitz.Document | None = self.doc
         if doc is None:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        doc_bytes.refuse_lossy_rewrite(doc)
         if garbage < 2:
-            self._save_doc(doc, str(dest), garbage=garbage)
+            # Not ``_save_doc``: a save of the LIVE handle without ``no_new_id``
+            # rewrites the live trailer's /ID (plans/b7-drafts.md P5); a print input
+            # needs no new id.  Same KEEP invariant as ``_save_doc``.
+            doc.save(
+                str(dest), garbage=garbage, no_new_id=1, encryption=fitz.PDF_ENCRYPT_KEEP
+            )
             return
-        clone = self._open_numbering_clone(doc)
-        try:
+        with doc_bytes.isolated_copy(doc, self.password_for_handle(doc)) as clone:
             self._save_doc(clone, str(dest), garbage=garbage)
-        finally:
-            clone.close()
 
     @staticmethod
     def preset_optimize_options(preset: str) -> PdfOptimizeOptions:
@@ -4609,6 +6532,9 @@ class PDFModel:
         metadata.update(normalized)
         with exact_set_key(self.doc):
             self.doc.set_metadata(metadata)
+            # The XMP packet mirrors the Info dict (dc:title ...); keeping it would leak the
+            # values just replaced, so a metadata edit drops it.
+            self.doc.del_xml_metadata()
         self.secure_save_required = True
         return True
 
@@ -4717,10 +6643,10 @@ class PDFModel:
     def _fast_save_kwargs(options: PdfOptimizeOptions) -> dict[str, int]:
         return pdf_optimizer.fast_save_kwargs(options)
 
-    def _postprocess_optimized_pdf_with_pikepdf(self, source_path: Path, options: PdfOptimizeOptions) -> None:
+    def _postprocess_optimized_pdf_with_pikepdf(self, source_path: Path | io.BytesIO, options: PdfOptimizeOptions) -> None:
         pdf_optimizer.postprocess_optimized_pdf_with_pikepdf(self, source_path, options)
 
-    def _save_optimized_working_doc(self, working_doc: fitz.Document, temp_save: Path, options: PdfOptimizeOptions) -> None:
+    def _save_optimized_working_doc(self, working_doc: fitz.Document, temp_save: Path | io.BytesIO, options: PdfOptimizeOptions) -> None:
         pdf_optimizer.save_optimized_working_doc(self, working_doc, temp_save, options)
 
     def save_optimized_copy(
@@ -4771,8 +6697,18 @@ class PDFModel:
         # Open the replacement first: a bad snapshot must not leave the session
         # on a closed handle (an in-memory doc holds no file lock to release).
         fresh = self._reauthenticate_if_needed(fitz.open("pdf", snapshot_bytes))
+        if restore_tool_state:  # else: a merge result, whose pages already carry their current OCR text
+            try:
+                state, snapshot_epoch = getattr(snapshot_bytes, "page_state", None), getattr(snapshot_bytes, "xref_epoch", None)
+                ocr_history.compose(self, fresh, state, snapshot_epoch, rollback=True)  # A4: history never rewinds OCR
+            except BaseException:
+                fresh.close()
+                raise
         doc.close()
         self.doc = fresh
+        # B7 drafts 6c (C-6): a handle the session made from its own serialization runs no ExtGState file proof (the
+        # writer collapsed any repeated key); the session's attestation map decides
+        self._mark_vector_handle_serialized()
         self._sweep_retired_live_copies(collect=True)
         # A whole-document snapshot is serialized at garbage=0, which keeps the
         # xref numbering: reinstate the epoch it was captured under so page
@@ -4879,10 +6815,51 @@ class PDFModel:
         incremental writes when changing encryption"). KEEP is a no-op for
         unencrypted docs and preserves the source encryption otherwise. Sibling to
         ``_roundtrip_live_doc`` (the funnel for the serialize-and-replace variant).
+
+        A whole write that would damage an encrypted document is refused first
+        (``EncryptedRewriteError``, OA-20261225-01); an append leaves its bytes alone.
         """
+        if not incremental:
+            doc_bytes.refuse_lossy_rewrite(doc)
         doc.save(
             target, garbage=garbage, incremental=incremental, encryption=fitz.PDF_ENCRYPT_KEEP
         )
+
+    def _save_doc_packed(self, doc: fitz.Document, target: str | Path, *, garbage: int) -> None:
+        """Full save of ``doc`` to ``target`` with object streams (``use_objstms=1``).
+
+        A full save without object streams writes every object as a top-level
+        ``N 0 obj``: a file that came in with object streams grew by half.  Two
+        writes, never one: MuPDF's ``garbage>=1`` + ``use_objstms=1`` in one
+        write packs the UNREACHABLE objects into the object stream too (their
+        xref entry reads free, their bytes -- a deleted note's ``/Contents`` --
+        are in the file), and it adds the containers to the document it
+        writes.  So ``doc`` is written once through ``_save_doc`` with
+        ``garbage`` (its only write: what is pruned / renumbered is exactly what
+        the plain full save did), that copy is reopened, and the copy is
+        written with ``garbage=0`` + ``use_objstms=1``: every object keeps its
+        number, the containers take numbers past the table, and ``doc`` itself
+        never gains them.  Encryption is kept (KEEP; the copy is
+        re-authenticated).  No ``deflate`` change: streams keep their filters.
+        """
+        pruned = self.private_temp_file("prune")
+        try:
+            def write() -> None:
+                self._save_doc(doc, str(pruned), garbage=garbage)
+                # A live write at garbage >= 2 has already renumbered, even if packing fails.
+                self._note_live_doc_serialized(doc, garbage)
+
+            packed = doc_bytes.pack_written_copy(
+                doc, write, pruned, lambda: self._reauthenticate_if_needed(fitz.open(str(pruned))),
+            )
+            try:
+                packed.save(
+                    str(target), garbage=0, encryption=fitz.PDF_ENCRYPT_KEEP, use_objstms=1
+                )
+            finally:
+                packed.close()
+        finally:
+            self._discard_staged_file(pruned)
 
     def _save_doc_to_user_path(self, doc: fitz.Document, path: str | Path, *, garbage: int = 0) -> None:
         """``_save_doc`` for a destination the user chose (it may hold their last good file).
@@ -4906,8 +6883,13 @@ class PDFModel:
         *,
         garbage: int = 4,
         replace_live_handle: bool = False,
+        use_objstms: bool = False,
     ) -> None:
         """Validate a same-directory full rewrite before atomically installing it.
+
+        ``use_objstms`` writes the stage through ``_save_doc_packed`` (object
+        streams; ``doc`` is still written once, at ``garbage``, so it is
+        renumbered exactly as before).  Export and merge leave it off.
 
         Keeping the staging file beside the destination preserves the atomicity
         guarantee of ``os.replace``.  Nothing touches the live handle until the
@@ -4923,10 +6905,14 @@ class PDFModel:
         """
         target = resolve_as_requested(path)
         stage = staging_sibling(target, "tmp")
-        garbage = max(4, int(garbage))
+        # Floor at the chokepoint: no caller can write a latched-level-0 stage.
+        garbage = max(SECURE_SAVE_GARBAGE_LEVEL, int(garbage))
         try:
-            self._save_doc(doc, str(stage), garbage=garbage, incremental=False)
-            self._note_live_doc_serialized(doc, garbage)
+            if use_objstms:
+                self._save_doc_packed(doc, stage, garbage=garbage)
+            else:
+                self._save_doc(doc, str(stage), garbage=garbage, incremental=False)
+                self._note_live_doc_serialized(doc, garbage)
             probe = fitz.open(str(stage))
             try:
                 if probe.needs_pass:
@@ -4944,21 +6930,26 @@ class PDFModel:
                 recovery = self.private_temp_file("recover")
                 try:
                     if doc is live_doc:
-                        # The stage is the live doc's own garbage>=2 serialization
-                        # (the live doc was renumbered to match it): a byte copy
-                        # is the recovery copy.
+                        # The stage is the live doc's own serialization (at
+                        # garbage>=2 the live doc was renumbered to match it): a
+                        # byte copy is the recovery copy.
                         shutil.copy2(str(stage), str(recovery))
                     else:
                         # ``doc`` is a prepared clone (watermark overlay): the
                         # session must keep the LIVE doc, not the clone.
-                        self._save_doc(live_doc, str(recovery), garbage=4)
-                        self._note_live_doc_serialized(live_doc, 4)
+                        self._save_doc(live_doc, str(recovery), garbage=garbage)
+                        self._note_live_doc_serialized(live_doc, garbage)
                 except BaseException:
                     self._discard_staged_file(recovery)
                     raise
+                epoch_before = self.xref_epoch
                 self._install_stage_over_open_file(
                     stage, str(target), recovery=recovery, keep_live_content=doc is not live_doc
                 )
+                if doc is live_doc and garbage < 2:
+                    # garbage 0/1 keeps the numbering: the reopen's fresh epoch
+                    # would needlessly invalidate retained page snapshots.
+                    self._set_xref_epoch(epoch_before)
                 self._note_persisted_baseline()
             else:
                 replace_file(stage, target)
@@ -4986,7 +6977,7 @@ class PDFModel:
         self._refuse_write_over_damaged_original(path, message=DAMAGED_SESSION_WRITE_MESSAGE)
         must_sanitize = self.secure_save_required if sanitize is None else bool(sanitize)
         if must_sanitize:
-            self._atomic_full_save(doc, path, garbage=4)
+            self._atomic_full_save(doc, path, garbage=SECURE_SAVE_GARBAGE_LEVEL)
         else:
             self._save_doc_to_user_path(doc, path)
 
@@ -5040,7 +7031,10 @@ class PDFModel:
             raise TypeError("page restore requires a PageSnapshot")
         # typed bind; callers guarantee an open doc here (undo/rollback path)
         doc: fitz.Document = self.doc
-        restore_page_graph(doc, page_num_0based, snapshot, xref_epoch=self.xref_epoch)
+        epoch = self.xref_epoch
+        ocr_history.restore_page(
+            self, page_num_0based, lambda: restore_page_graph(doc, page_num_0based, snapshot, xref_epoch=epoch)
+        )
 
     def _build_insert_css(
         self,
@@ -5091,6 +7085,13 @@ class PDFModel:
             .cjk {{ font-family: cjk; }}
         """
 
+    def save_maintenance_pages(self) -> set[int]:
+        """0-based pages whose content stream the next save rewrites (``apply_pending_redactions``)."""
+        if not self.doc:
+            return set()
+        queued = {int(e["page_idx"]) for e in self.pending_edits} - set(self.fidelity_protected_pages)
+        return {page_idx for page_idx in queued if 0 <= page_idx < len(self.doc)}
+
     def apply_pending_redactions(self, pages: Iterable[int] | None = None) -> None:
         """
         批次清理已修改頁面的 content stream（Phase 6 效能優化）。
@@ -5127,11 +7128,12 @@ class PDFModel:
         cleaned = 0
         for page_idx in sorted(unique_pages - skipped):
             if 0 <= page_idx < len(self.doc):
-                try:
-                    self.doc[page_idx].clean_contents()
-                    cleaned += 1
-                except Exception as e:
-                    logger.warning(f"clean_contents 失敗（頁面 {page_idx + 1}）: {e}")
+                with ocr_history.rewriting(self, page_idx):
+                    try:
+                        self.doc[page_idx].clean_contents()
+                        cleaned += 1
+                    except Exception as e:
+                        logger.warning(f"clean_contents 失敗（頁面 {page_idx + 1}）: {e}")
         logger.debug(
             f"apply_pending_redactions: 已清理 {cleaned}/{len(unique_pages)} 頁的 content stream"
         )
@@ -5250,6 +7252,20 @@ class PDFModel:
     def _resolve_effective_target_mode(self, *args, **kwargs):
         return pdf_text_edit._resolve_effective_target_mode(self, *args, **kwargs)
 
+    def paragraph_line_spacing(self, page_num: int, run_id: str) -> LineSpacing | None:
+        """Line spacing of the visual paragraph of ``run_id`` (read-only)."""
+        with self.block_manager.without_ocr():
+            return line_spacing(self, page_num, run_id)
+
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num])
+    def set_paragraph_line_spacing(
+        self, page_num: int, run_id: str, multiple: float, *, connected: bool = False
+    ) -> EditTextResult:
+        """Move the lines of a paragraph apart or together; the text, its fonts
+        and its line breaks stay (Tier 2R, plan part E)."""
+        return set_line_spacing(self, page_num, run_id, multiple, connected=connected)
+
+    @ocr_history.on_base_page(lambda page_num, *_a, **_k: [page_num])
     def edit_text(self, page_num: int, rect: fitz.Rect, new_text: str,
                   font: str = "helv", size: float = 12.0,
                   color: tuple = (0.0, 0.0, 0.0),
@@ -5311,23 +7327,32 @@ class PDFModel:
                         RejectReason.SIGNED_OR_WIDGET_TARGET,
                     )
                     return EditTextResult.REJECTED_UNSUPPORTED
-        return pdf_text_edit.edit_text(
-            self, page_num, rect, new_text,
-            font=font, size=size, color=color,
-            original_text=original_text,
-            vertical_shift_left=vertical_shift_left,
-            new_rect=new_rect,
-            target_span_id=target_span_id,
-            target_mode=target_mode,
-            style_overrides=style_overrides,
-            plan_token=plan_token,
-            confirm_fallback=confirm_fallback,
-            source_ref=source_ref,
-            requires_preview_token=requires_preview_token,
-            allow_rebuild=allow_rebuild,
-            place_anyway=place_anyway,
-            moving_off_page=moving_off_page,
-        )
+        result: EditTextResult | None = None
+        try:
+            result = pdf_text_edit.edit_text(
+                self, page_num, rect, new_text,
+                font=font, size=size, color=color,
+                original_text=original_text,
+                vertical_shift_left=vertical_shift_left,
+                new_rect=new_rect,
+                target_span_id=target_span_id,
+                target_mode=target_mode,
+                style_overrides=style_overrides,
+                plan_token=plan_token,
+                confirm_fallback=confirm_fallback,
+                source_ref=source_ref,
+                requires_preview_token=requires_preview_token,
+                allow_rebuild=allow_rebuild,
+                place_anyway=place_anyway,
+                moving_off_page=moving_off_page,
+            )
+            return result
+        finally:
+            # A commit replaces text the page's on-disk streams hold (CF17).
+            # Every result but the zero-mutation refusals counts, and so does
+            # an exception (it may have mutated before it was raised).
+            if result not in _EDIT_RESULTS_WITHOUT_MUTATION:
+                self.note_saved_content_replaced()
 
     def _reauthenticate_if_needed(self, doc: fitz.Document) -> fitz.Document:
         """Re-authenticate a freshly (re)opened encrypted handle in place.
@@ -5467,6 +7492,36 @@ class PDFModel:
             logger.warning("model temp dir %s is unavailable: %s", root, exc)
         return Path(extended_length_path(root / f"{stem}_{uuid.uuid4().hex}.pdf"))
 
+    def reserve_attempt_file(self, stem: str) -> Path:
+        """A fresh :meth:`private_temp_file` for a storage-ladder attempt still in progress (B7 drafts 6b, ``hist_`` /
+        ``live_`` stems), registered BEFORE anything is written: until :meth:`release_attempt_file`, the history sweep
+        keeps it and its ``.part`` whatever pumps meanwhile (D47 (1) (a): an ``on_yield`` sweep during the attempt)."""
+        path = self.private_temp_file(stem)
+        names = self.__dict__.setdefault("_in_flight_temp_names", set())
+        names.update(self._attempt_file_names(path))
+        return path
+
+    def release_attempt_file(self, path: Path, *, retire: bool) -> None:
+        """End the attempt's hold on ``path`` (and its ``.part``).  ``retire``: the attempt was refused, so its files are
+        queued to the retire queue now (design 2.5.6 / 2.6: no wait for the next publication); the outermost step entry
+        sweeps the queue with ``collect=True`` once the attempt's frame has returned.  Without ``retire`` reachability
+        decides from now on (a published handle keeps its own copy by name).  Never raises."""
+        names = getattr(self, "_in_flight_temp_names", None)
+        if names is not None:
+            names.difference_update(self._attempt_file_names(path))
+        if not retire:
+            return
+        retired = getattr(self, "_retired_live_copies", None)
+        if retired is None:
+            retired = self._retired_live_copies = []
+        for candidate in (path, path.with_suffix(".part")):
+            if candidate not in retired:
+                retired.append(candidate)
+
+    @staticmethod
+    def _attempt_file_names(path: Path) -> set[str]:
+        return {os.path.normcase(path.name), os.path.normcase(path.with_suffix(".part").name)}
+
     @staticmethod
     def _remove_detached_copy(path: Path) -> None:
         """Best-effort delete of a private live copy.
@@ -5537,6 +7592,101 @@ class PDFModel:
                 break
         retired[:] = remaining
 
+    # B7 drafts 6b (design 2.2): the history files the reachability sweep owns.  ``hist_`` = a FILE revision (step iv),
+    # ``live_`` = a private copy a draft or a published handle opens; ``.part`` = a write or hash that never finished.
+    _HISTORY_FILE_PREFIXES = ("hist_", "live_")
+    _HISTORY_FILE_SUFFIXES = (".pdf", ".part")
+
+    def _reachable_temp_file_names(self) -> set[str]:
+        """``os.path.normcase`` names of the temp-dir files something live still holds: every FILE boundary the live
+        stacks (undo, redo, saved marker) of every open session's manager AND of the session-less legacy manager
+        reach (B-8), and the file every open handle reads (a published handle's own ``live_`` copy, design 2.5.3;
+        ``_retire_replaced_handle`` retires it when the handle is replaced).  Names, not paths: one directory, so a name
+        identifies a file whatever spelling (extended-length or not) the path has.  Nothing here touches the
+        disk."""
+        names: set[str] = set()
+        sessions = list(getattr(self, "_sessions_by_id", {}).values())
+        managers = [session.command_manager for session in sessions]
+        legacy = getattr(self, "_legacy_command_manager", None)
+        if legacy is not None:
+            managers.append(legacy)
+        for manager in managers:
+            for path in manager.stored_file_paths():
+                names.add(os.path.normcase(path.name))
+        # D47 (1), the invariant: a sweep never deletes (a) a file an attempt still in progress reserved (written or
+        # opened, not yet published: ``reserve_attempt_file``), nor (b) a file the live lease's pending restore reaches
+        # (``CommandManager.record`` under a lease: ``lease.undo_record`` would put those commands back)
+        names.update(getattr(self, "_in_flight_temp_names", ()))
+        lease = getattr(getattr(self, "write_gate", None), "lease", None)
+        if lease is not None and getattr(lease, "undo_record", None) is not None:
+            for path in stored_file_paths_of(getattr(lease, "pending_restore", ())):
+                names.add(os.path.normcase(path.name))
+        for doc in [session.doc for session in sessions] + [getattr(self, "_legacy_doc", None)]:
+            # By the handle's NAME only, no stat or resolve: this runs after every legacy edit, and a tab on an
+            # unreachable share would block it.  A user file that happens to carry such a name is only over-kept.
+            try:
+                name = doc.name if doc is not None else None
+            except Exception:  # noqa: BLE001 - a closed or broken handle reads nothing
+                logger.debug("history files sweep: a handle's name could not be read", exc_info=True)
+                continue
+            if name:
+                key = os.path.normcase(os.path.basename(str(name)))
+                if key.startswith(self._HISTORY_FILE_PREFIXES):
+                    names.add(key)
+        return names
+
+    def _sweep_history_files(self, *, collect: bool = False) -> None:
+        """The ONE place a history file is deleted (B7 drafts 6b, design 2.2; never raises, logs).
+
+        Lists the model's private temp dir once and queues every ``hist_*`` / ``live_*`` file (``.pdf`` or
+        ``.part``) nothing live reaches (``_reachable_temp_file_names``) to the retire queue, then sweeps the queue;
+        a file a closed-but-uncollected handle still holds stays queued (Windows), and ``collect`` (or a newly queued
+        file) runs one garbage collection for it.  No refcounts, nothing deleted by eviction or dedup: a scratch
+        manager (``prepare_record`` / ``prepare_step``) evicts before admission, and a refused publication must leave
+        every live file intact.  Called after each history publication (``_publish_candidate``), after a legacy
+        record / execute / undo / redo and ``clear`` (``CommandManager.on_mutated``), by the ``command_manager``
+        setter, by ``close_session`` after the session is gone, and by ``close``."""
+        fresh = 0
+        try:
+            temp_dir = getattr(self, "temp_dir", None)
+            if temp_dir is None:
+                return
+            keep = self._reachable_temp_file_names()
+            retired = getattr(self, "_retired_live_copies", None)
+            if retired is None:
+                retired = self._retired_live_copies = []
+            queued = {os.path.normcase(path.name) for path in retired}
+            try:
+                listing = os.scandir(extended_length_path(Path(temp_dir.name)))
+            except FileNotFoundError:
+                # A temp cleaner removed the idle folder (``private_temp_file`` recreates it), or the interpreter's
+                # finalizer did before a model's ``__del__`` closes: no file of it is left to sweep.
+                logger.debug("history files sweep: the temp dir %s is gone", temp_dir.name)
+                listing = None  # its queued entries are gone with it: the queue sweep below drops them
+            with listing if listing is not None else nullcontext(()) as entries:
+                for entry in entries:
+                    key = os.path.normcase(entry.name)
+                    if (
+                        not key.startswith(self._HISTORY_FILE_PREFIXES)
+                        or not key.endswith(self._HISTORY_FILE_SUFFIXES)
+                        or key in keep
+                        or key in queued
+                        or not entry.is_file()
+                    ):
+                        continue
+                    retired.append(Path(entry.path))
+                    queued.add(key)
+                    fresh += 1
+        except Exception:  # noqa: BLE001 - a sweep only frees disk; the next one retries
+            logger.warning("the sweep of the history files failed", exc_info=True)
+        # The retire queue is swept on EVERY path (a listing error or a gone temp dir included): close_session, close
+        # and the publication duty ran this sweep unconditionally before the history sweep existed (review 12-20).
+        try:
+            if getattr(self, "temp_dir", None) is not None or getattr(self, "_retired_live_copies", None):
+                self._sweep_retired_live_copies(collect=collect or fresh > 0)
+        except Exception:  # noqa: BLE001
+            logger.warning("the sweep of the retired live copies failed", exc_info=True)
+
     def _session_reading_path(
         self, path: str | Path, *, exclude_session_id: str | None = None
     ) -> str | None:
@@ -5586,9 +7736,9 @@ class PDFModel:
         if backing == Path(new_path).resolve() or self._model_temp_file_of(doc) is not None:
             return  # already on the saved file, or already on a private copy
         # A secure session never writes an unsanitised serialization: the copy
-        # takes the same garbage=4 rewrite (which renumbers the live doc in
-        # place and bumps the epoch); otherwise garbage=0 keeps the numbering.
-        garbage = 4 if self.secure_save_required else 0
+        # takes the same SECURE_SAVE_GARBAGE_LEVEL rewrite (level 1 keeps the
+        # numbering, so the epoch stays); otherwise garbage=0 keeps it too.
+        garbage = SECURE_SAVE_GARBAGE_LEVEL if self.secure_save_required else 0
         private = self.private_temp_file("live")
         try:
             self._save_doc(doc, str(private), garbage=garbage)
@@ -5753,12 +7903,15 @@ class PDFModel:
         doc_name_resolved = Path(doc.name).resolve() if doc.name else None
         saving_over_open_file = doc_name_resolved is not None and path_resolved == doc_name_resolved
 
+        # Every branch writes object streams (``_save_doc_packed``): the full
+        # save of a file that came in with them no longer grows by half.
         if self.secure_save_required:
             self._atomic_full_save(
                 doc,
                 path,
-                garbage=4,
+                garbage=SECURE_SAVE_GARBAGE_LEVEL,
                 replace_live_handle=saving_over_open_file,
+                use_objstms=True,
             )
             return
 
@@ -5766,14 +7919,16 @@ class PDFModel:
             # 先寫入暫存檔，關閉 doc 後再覆蓋原檔，最後重新開啟
             temp_save = self.private_temp_file("save")
             # garbage=1: free the unreachable objects (undo leaves a command's
-            # objects in the live doc) without renumbering or touching it.
+            # objects in the live doc) without renumbering or touching it; the
+            # packed copy adds its containers past the table.
             try:
-                self._save_doc(doc, str(temp_save), garbage=1)
+                self._save_doc_packed(doc, temp_save, garbage=1)
             except BaseException:
                 self._discard_staged_file(temp_save)
                 raise
             # The pruned serialization doubles as the recovery copy: same
-            # objects and numbering as the live doc, so it can stand in for the
+            # objects and numbering as the live doc (plus the object / xref
+            # stream containers past its table), so it can stand in for the
             # handle if the install fails after the handle was closed.
             epoch_before = self.xref_epoch
             self._install_stage_over_open_file(temp_save, path, recovery=temp_save)
@@ -5786,7 +7941,7 @@ class PDFModel:
             # The target is not the file the live handle reads (another path, or the
             # live doc is in memory after a snapshot undo): still stage + replace so a
             # failed write never truncates an existing file (LS-2).
-            self._save_doc_to_user_path(self.doc, path, garbage=1)
+            write_via_staging(path, lambda stage: self._save_doc_packed(doc, stage, garbage=1), "save")
 
     def _render_page_gray_array(self, page_num: int, max_dim: int = 1000):
         """Render a page to a downscaled grayscale numpy array for skew analysis."""
@@ -5877,6 +8032,11 @@ class PDFModel:
         # dangle (F16-NAV-1a).
         page_refs.repoint_page_references(self.doc, {self.doc.page_xref(idx + 1): self.doc.page_xref(idx)})
         self.doc.delete_page(idx + 1)
+        # The old page (vector text, its notes) leaves the document: an
+        # unsigned save-back must not append and keep it in an earlier
+        # revision (CF17).  No secure latch: garbage=1 keeps the numbering.
+        self.note_saved_content_replaced()
+        ocr_history.page_replaced(self, idx)  # the raster is drawn at another angle: its OCR text no longer fits
         try:
             self.block_manager.rebuild_page(idx, self.doc)
         except Exception:
@@ -5920,6 +8080,28 @@ class PDFModel:
             logger.warning("session orphan scan failed; taking the full save", exc_info=True)
             return True
         return orphan_bytes >= save_compaction.ORPHAN_FALLBACK_MIN_BYTES
+
+    def _saved_content_blocks_incremental(self) -> bool:
+        """True when an append would keep content the user replaced or removed (CF17).
+
+        An incremental save writes the changed objects as a new revision after
+        the old bytes, so a note's old text, the text a true-text edit replaced
+        or an old textbox payload stays readable in the earlier revision.  After
+        such an edit (``saved_content_replaced``, or an undo/redo since the last
+        save, which rewrites objects in place) an unsigned document takes the
+        ``garbage=1`` full save: it keeps every xref number and the epoch, so
+        nothing the session holds goes stale, and it writes one revision.
+        A digitally signed document keeps appending, as in
+        ``_session_orphans_block_incremental`` (owner decision: its old bytes
+        are signed content; the residual is accepted).  Fail-closed probe.
+        """
+        doc = self.doc
+        if doc is None:
+            return False
+        rewound = getattr(self.command_manager, "rewound_since_saved", False) is True
+        if not (self.saved_content_replaced or rewound):
+            return False
+        return not document_has_a_signed_signature(doc)
 
     def _save_signed_by_appending(
         self, new_path: str, new_path_resolved: Path, doc_name_resolved: Path | None
@@ -6108,6 +8290,22 @@ class PDFModel:
         self._refuse_save_on_lost_session()
         if not self.doc:
             return
+        # Unknown is not proof of a signed document: silently appending could
+        # retain replaced content. Refuse before any save side effects.
+        # The way out is the user's consent (``allow_signature_loss``): the
+        # save is then forced to ONE full revision, never an append, so no
+        # replaced content survives; a signature, if there is one, breaks.
+        force_full_rewrite = False
+        try:
+            document_has_a_signed_signature(self.doc, require_known=True)
+        except SignatureStateUnknown as exc:
+            doc_bytes.refuse_lossy_rewrite(self.doc)  # consent forces a whole write: do not ask for one that is refused
+            if not allow_signature_loss:
+                raise
+            force_full_rewrite = True
+            logger.warning(
+                "signature state unknown; full rewrite with the user's consent: %s", str(exc)
+            )
         canonical_new = self._canonicalize_path(new_path)
         active_sid = self.get_active_session_id()
         session = self._active_session()
@@ -6127,7 +8325,11 @@ class PDFModel:
             # document is serialized: only the in-place incremental append and
             # ``replace_file`` (every staged install) suspend it, for the write.
             self._save_as_unchecked(
-                new_path, canonical_new, active_sid, allow_signature_loss=allow_signature_loss
+                new_path,
+                canonical_new,
+                active_sid,
+                allow_signature_loss=allow_signature_loss,
+                force_full_rewrite=force_full_rewrite,
             )
         except SignatureWouldBreakError as exc:
             # Every other refusal is raised before any write: the file is still
@@ -6304,10 +8506,16 @@ class PDFModel:
         active_sid: str | None,
         *,
         allow_signature_loss: bool = False,
+        force_full_rewrite: bool = False,
     ) -> None:
-        """``save_as`` after its target / foreign-rewrite checks passed."""
+        """``save_as`` after its target / foreign-rewrite checks passed.
+
+        ``force_full_rewrite`` (unknown signature state + consent): neither the
+        in-place append nor the signed append is tried."""
         if self.doc is None:
             return
+        if self._rewrite_loss() == "content" or self.edits_need_a_refused_write():
+            doc_bytes.refuse_loss(self._rewrite_loss())  # before the cleaning below changes the session
         # Phase 6: 儲存前批次清理已修改頁面的 content stream，壓縮 PDF 大小
         self.apply_pending_redactions()
         new_path_resolved = Path(new_path).resolve()
@@ -6324,6 +8532,10 @@ class PDFModel:
             # install over the typed spelling can (F10-FS-3).
             and resolve_as_requested(new_path).name == new_path_resolved.name
         )
+        if is_save_back_to_original:
+            # An append on a table MuPDF rebuilds on the way fails, and the full save after it then cannot replace the
+            # file.  A save to another path needs no walk: it writes, and so loads, every object itself.
+            self.write_gate.prepare_write()
         can_incr = getattr(self.doc, "can_save_incrementally", None)
         use_incremental = (
             self.use_incremental_save
@@ -6333,6 +8545,7 @@ class PDFModel:
             and self.doc.can_save_incrementally()
             # A handle that already appended once must not append again (EXT-1).
             and not self._handle_is_spent_for_incremental(self.doc)
+            and not force_full_rewrite
         )
 
         prepared_doc = self.tools.prepare_doc_for_save(active_sid) if active_sid else None
@@ -6340,13 +8553,14 @@ class PDFModel:
         try:
             if doc_to_save is self.doc and use_incremental:
                 # 增量更新時使用與 doc.name 一致的路徑格式，避免 PyMuPDF 判定為非原檔
-                if self._session_orphans_block_incremental():
-                    # An incremental save would append the session's
+                if self._saved_content_blocks_incremental() or self._session_orphans_block_incremental():
+                    # An incremental save would keep replaced content in the
+                    # earlier revision (CF17), or append the session's
                     # unreachable objects permanently: write the pruned full
                     # save instead.  Outside the retry below on purpose: a
                     # failed full save surfaces its own error instead of being
                     # re-run on a handle it may already have closed.
-                    logger.debug("工作階段殘留未參照物件，改為完整儲存: %s", new_path)
+                    logger.debug("已取代磁碟上的內容或殘留未參照物件，改為完整儲存: %s", new_path)
                     self._full_save_to_path(new_path)
                 else:
                     save_target = self.doc.name if self.doc.name else new_path
@@ -6372,14 +8586,20 @@ class PDFModel:
                             )
                         self._full_save_to_path(new_path)
             elif doc_to_save is self.doc:
-                declined = self._save_signed_by_appending(new_path, new_path_resolved, doc_name_resolved)
+                declined = (
+                    "signature_state_unknown"
+                    if force_full_rewrite
+                    else self._save_signed_by_appending(new_path, new_path_resolved, doc_name_resolved)
+                )
                 if declined is not None:
+                    doc_bytes.refuse_lossy_rewrite(self.doc)  # before the user is asked to give up a signature for it
                     if declined != SIGNED_APPEND_UNSIGNED:
                         self._signature_loss_gate(declined, new_path, allow_signature_loss)
                     self._full_save_to_path(new_path)
             else:
                 # The prepared clone (a watermark baked in) is always a full
                 # rewrite: a signed document asks first (SIG-DIALOG).
+                doc_bytes.refuse_lossy_rewrite(self.doc)
                 if document_has_a_signed_signature(self.doc):
                     self._signature_loss_gate("watermark_rewrite", new_path, allow_signature_loss)
                 # 若目標路徑為目前開啟的檔案，先寫暫存再覆蓋，避免 Windows Permission denied
@@ -6387,7 +8607,7 @@ class PDFModel:
                     self._atomic_full_save(
                         doc_to_save,
                         new_path,
-                        garbage=4,
+                        garbage=SECURE_SAVE_GARBAGE_LEVEL,
                         replace_live_handle=(
                             doc_name_resolved is not None and new_path_resolved == doc_name_resolved
                         ),
@@ -6432,6 +8652,10 @@ class PDFModel:
             session.display_name = Path(session.original_path).name
             self._path_to_session_id[canonical_new] = active_sid
         self.command_manager.mark_saved()
+        # Every save that got here wrote one revision for an unsigned document
+        # whenever the flag was set (full save), or appended to a signed one,
+        # which ignores it (CF17).
+        self.saved_content_replaced = False
         self.edit_count = 0
         if active_sid:
             self._sessions_by_id[active_sid].transferred_dirty = False
@@ -6446,3 +8670,6 @@ class PDFModel:
         return self.session_has_unsaved_changes(sid)
 
     # undo() / redo() 已於 Phase 6 移除，改由 Controller 呼叫 model.command_manager.undo/redo()。
+
+
+_install_write_gate(PDFModel)

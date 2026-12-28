@@ -17,8 +17,8 @@ copy is content-only as well: the rectangle reader
 boxes; the drag reader (``get_text_selection_snapshot_from_run``) reads the
 index alone and returns nothing on such a page.  Extractions that deliberately
 describe what is VISIBLE read the whole page: ``text_commit.verify`` through
-:func:`visible_text`, and the search tool through :func:`visible_search` for
-its hits and ``page.get_text("text", clip=)`` for each hit's context snippet.
+:func:`visible_text`, and the search tool through
+:func:`visible_search_contexts` for its hits and each hit's context snippet.
 
 Upside-down glyph boxes (GATE16-1): text that reads upright on a ``/Rotate 180``
 page is drawn upside down in unrotated space, so its stext line direction is
@@ -41,12 +41,17 @@ multi-page document).
 """
 from __future__ import annotations
 
+import logging
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import fitz
+
+from model.unrotated_page import unrotated
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_FLAGS: dict[str, int] = {
     "text": fitz.TEXTFLAGS_TEXT,
@@ -70,11 +75,10 @@ def content_textpage(
     widgets.  A display list is NOT used: replaying one regroups text objects
     and changes line/space segmentation on real documents (probe: three pages
     of ``hvac-dwg.pdf`` extract differently), so index geometry would drift.
+    A rotated page is read without touching its ``/Rotate``
+    (:mod:`model.unrotated_page`).
     """
-    old_rotation = page.rotation
-    if old_rotation != 0:
-        page.set_rotation(0)
-    try:
+    with unrotated(page):
         fz_page = page.this
         if isinstance(fz_page, fitz.mupdf.PdfPage):
             fz_page = fz_page.super()
@@ -87,9 +91,6 @@ def content_textpage(
             )
         finally:
             fitz.mupdf.fz_close_device(device)
-    finally:
-        if old_rotation != 0:
-            page.set_rotation(old_rotation)
     textpage = fitz.TextPage(raw_page)
     textpage.parent = weakref.proxy(page)
     return textpage
@@ -132,8 +133,15 @@ def visible_text(page: fitz.Page, option: str) -> Any:
     option = option.lower()
     if option not in _DEFAULT_FLAGS:
         raise ValueError(f"unsupported visible text option: {option!r}")
-    textpage = page.get_textpage(flags=_DEFAULT_FLAGS[option])
+    with unrotated(page):
+        textpage = page.get_textpage(flags=_DEFAULT_FLAGS[option])
     return upright_glyph_boxes(option, page.get_text(option, textpage=textpage), textpage)
+
+
+def visible_clip_text(page: fitz.Page, clip: fitz.Rect | tuple[float, float, float, float]) -> str:
+    """``page.get_text("text", clip=clip, sort=True)`` that never writes a rotated page."""
+    with unrotated(page):
+        return page.get_text("text", clip=clip, sort=True)
 
 
 _SEARCH_FLAGS = (
@@ -144,16 +152,129 @@ _SEARCH_FLAGS = (
 )
 
 
-def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
-    """``page.search_for(needle)`` with hit rects on the ink of upside-down text."""
-    textpage = page.get_textpage(flags=_SEARCH_FLAGS)
-    hits = [fitz.Rect(hit) for hit in page.search_for(needle, textpage=textpage)]
+def _raw_search(page: fitz.Page, needle: str) -> tuple[fitz.TextPage, list[fitz.Rect]]:
+    """The search text page of ``page`` and the hits on it, both in PyMuPDF's own (uncorrected) boxes."""
+    with unrotated(page):
+        textpage = page.get_textpage(flags=_SEARCH_FLAGS)
+    return textpage, [fitz.Rect(hit) for hit in page.search_for(needle, textpage=textpage)]
+
+
+def _on_ink(hits: list[fitz.Rect], textpage: fitz.TextPage) -> list[fitz.Rect]:
     if not hits:
         return hits
     flipped = _flipped_glyphs(textpage)
     if not flipped.rects:
         return hits
     return [_upright_search_rect(hit, flipped) for hit in hits]
+
+
+def visible_search(page: fitz.Page, needle: str) -> list[fitz.Rect]:
+    """``page.search_for(needle)`` with hit rects on the ink of upside-down text."""
+    textpage, hits = _raw_search(page, needle)
+    return _on_ink(hits, textpage)
+
+
+def visible_search_contexts(page: fitz.Page, needle: str) -> list[tuple[fitz.Rect, str]]:
+    """The :func:`visible_search` hits, each with a one-line snippet of the text line it is on.
+
+    The snippet comes from the text page the search itself read, so the page is interpreted once.  It
+    holds whole words of that line only: a clip box around the hit cut letters off the words beside it
+    and mixed in slices of the lines above and below.  Hits and words are matched in the same
+    uncorrected boxes, before upside-down hits are moved onto their ink.
+    """
+    textpage, hits = _raw_search(page, needle)
+    if not hits:
+        return []
+    lines = _word_lines(page.get_text("words", textpage=textpage))
+    directions = _flipped_glyphs(textpage).directions
+    contexts = [_hit_context(hit, lines, needle, directions) for hit in hits]
+    return list(zip(_on_ink(hits, textpage), contexts, strict=True))
+
+
+_CONTEXT_CHARS = 80  # of the line, without the ellipses
+_CONTEXT_LEAD = 20  # of those at most, before the match: the results list is narrow and must show the match
+
+_WordLine = tuple[fitz.Rect, list[tuple[Any, ...]]]
+_LineDirections = dict[tuple[int, int], tuple[float, float]]
+
+
+def _word_lines(words: list[tuple[Any, ...]]) -> list[_WordLine]:
+    """``get_text("words")`` grouped by text line: the line's box and its words in reading order."""
+    grouped: dict[tuple[int, int], list[tuple[Any, ...]]] = {}
+    for word in words:
+        grouped.setdefault((word[5], word[6]), []).append(word)
+    return [
+        (fitz.Rect(min(w[0] for w in line), min(w[1] for w in line), max(w[2] for w in line), max(w[3] for w in line)), line)
+        for line in grouped.values()
+    ]
+
+
+def _shared_area(a: Sequence[float], b: Sequence[float]) -> float:
+    width = min(a[2], b[2]) - max(a[0], b[0])
+    height = min(a[3], b[3]) - max(a[1], b[1])
+    return width * height if width > 0 and height > 0 else 0.0
+
+
+def _hit_context(hit: fitz.Rect, lines: list[_WordLine], needle: str, directions: _LineDirections) -> str:
+    box = tuple(hit)
+    best: tuple[float, list[tuple[Any, ...]], list[int]] | None = None
+    for line_box, line in lines:
+        if not _shared_area(box, tuple(line_box)):
+            continue
+        shared = [_shared_area(box, word) for word in line]
+        total = sum(shared)
+        if total and (best is None or total > best[0]):
+            # a sliver is the neighbour the match touches, not a word the match is in
+            best = (total, line, [i for i, area in enumerate(shared) if area > 0.05 * total])
+    if best is None:
+        return " ".join(needle.split())
+    _total, line, inside = best
+    texts = [str(word[4]) for word in line]
+    first, last = inside[0], inside[-1]
+    text = " ".join(texts)
+    start = sum(len(t) + 1 for t in texts[:first])
+    end = start + len(" ".join(texts[first:last + 1]))
+    # Measure from the leading edge in reading order, in the text page's unrotated coordinates.
+    dx, dy = directions.get((line[first][5], line[first][6]), (1.0, 0.0))
+    axis = 1 if abs(dy) > abs(dx) else 0
+    low = min(line[i][axis] for i in inside)
+    high = max(line[i][axis + 2] for i in inside)
+    offset = high - box[axis + 2] if (dx, dy)[axis] < 0 else box[axis] - low
+    guess = start + round((end - start) * offset / (high - low)) if high > low else start
+    return _window(text, *_match_in(text, needle, start, end, guess))
+
+
+def _match_in(text: str, needle: str, start: int, end: int, guess: int) -> tuple[int, int]:
+    """Where in ``text[start:end]`` (the words of the hit) the match is: the occurrence nearest ``guess``.
+
+    A word can be a whole line (CJK), so the words alone do not say where to centre the snippet."""
+    wanted = " ".join(needle.split()).lower()
+    folded = text.lower()
+    found = []
+    if wanted and len(folded) == len(text):
+        at = folded.find(wanted, start, end)
+        while at >= 0:
+            found.append(at)
+            at = folded.find(wanted, at + 1, end)
+    if found:
+        at = min(found, key=lambda i: abs(i - guess))
+        return at, at + len(wanted)
+    # part of a match that goes on in another line, or text the search folds (ligatures)
+    at = min(max(guess, start), max(start, end - 1))
+    return at, min(end, at + max(1, len(wanted)))
+
+
+def _window(text: str, start: int, end: int) -> str:
+    """At most ``_CONTEXT_CHARS`` of ``text`` around ``[start:end)``, cut between words where there are any."""
+    left = max(0, start - _CONTEXT_LEAD)
+    if left:
+        space = text.find(" ", left - 1, start)
+        left = space + 1 if space >= 0 else left
+    right = min(len(text), max(end, left + _CONTEXT_CHARS))
+    if right < len(text):
+        space = text.rfind(" ", end, right + 1)
+        right = space if space >= 0 else right
+    return ("…" if left else "") + text[left:right] + ("…" if right < len(text) else "")
 
 
 # --- upside-down glyph boxes (GATE16-1) ---------------------------------------
@@ -169,9 +290,9 @@ class _FlippedGlyphs:
     by_origin: dict[tuple[float, float], float]  # char origin -> baseline y
     by_line: dict[tuple[int, int], float]  # (block_no, line_no) -> baseline y
     rects: tuple[tuple[float, float, float, float, float], ...]  # mirrored box + baseline
+    directions: _LineDirections  # non-default directions collected during the same line walk
 
 
-_NO_FLIPS = _FlippedGlyphs({}, {}, ())
 _CACHE_ATTR = "_pdf_editor_flipped_glyphs"
 
 
@@ -200,11 +321,14 @@ def _flipped_glyphs(textpage: fitz.TextPage) -> _FlippedGlyphs:
     by_origin: dict[tuple[float, float], float] = {}
     by_line: dict[tuple[int, int], float] = {}
     rects: list[tuple[float, float, float, float, float]] = []
+    directions: _LineDirections = {}
     for block_no, block in enumerate(textpage.this):
         if block.m_internal.type != fitz.mupdf.FZ_STEXT_BLOCK_TEXT:
             continue
         for line_no, line in enumerate(block):
             raw_line = line.m_internal
+            if raw_line.dir.x != 1:
+                directions[block_no, line_no] = (raw_line.dir.x, raw_line.dir.y)
             if raw_line.wmode or raw_line.dir.x != -1:
                 continue
             for char in line:
@@ -220,7 +344,7 @@ def _flipped_glyphs(textpage: fitz.TextPage) -> _FlippedGlyphs:
                 by_line.setdefault((block_no, line_no), baseline)
                 box = fitz.mupdf.fz_rect_from_quad(shown)
                 rects.append((float(box.x0), float(box.y0), float(box.x1), float(box.y1), baseline))
-    flipped = _FlippedGlyphs(by_origin, by_line, tuple(rects)) if by_origin else _NO_FLIPS
+    flipped = _FlippedGlyphs(by_origin, by_line, tuple(rects), directions)
     setattr(textpage, _CACHE_ATTR, (small, flipped))
     return flipped
 

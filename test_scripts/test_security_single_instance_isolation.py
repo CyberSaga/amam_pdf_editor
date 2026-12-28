@@ -12,6 +12,7 @@ Two hardening measures:
 from __future__ import annotations
 
 import json
+import uuid
 
 from PySide6.QtNetwork import QLocalServer
 
@@ -19,7 +20,8 @@ from utils import single_instance as si
 
 
 def test_listen_server_enables_user_access_option(qapp) -> None:
-    server = si._listen_server("pdf_editor_test_useraccess")
+    name = f"pdf_editor_test_useraccess_{uuid.uuid4().hex}"  # never shared with a concurrent run of this file
+    server = si._listen_server(name)
     try:
         assert server is not None
         options = server.socketOptions()
@@ -28,7 +30,7 @@ def test_listen_server_enables_user_access_option(qapp) -> None:
         if server is not None:
             server.close()
             server.deleteLater()
-        QLocalServer.removeServer("pdf_editor_test_useraccess")
+        QLocalServer.removeServer(name)
 
 
 class _FakeSocket:

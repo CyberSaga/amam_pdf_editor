@@ -172,7 +172,7 @@ MIXED_KINDS = b"BT /F1 9 Tf 1 0 0 1 2 2 Tm (K7Q) Tj <4B3751> Tj [ (K) -50 (7Q) ]
 
 INLINE_IMAGE = (
     b"BT /F1 9 Tf 1 0 0 1 12 12 Tm (before7Q) Tj ET "
-    b"BI /W 1 /H 1 /BPC 8 /CS /G ID \xde\xad q Q (fake7Q) Tj \xbe EI "
+    b"BI /W 20 /H 1 /BPC 8 /CS /G ID \xde\xad q Q (fake7Q) Tj \xbe EI "
     b"BT /F1 9 Tf 1 0 0 1 13 13 Tm (after7Q) Tj ET"
 )
 

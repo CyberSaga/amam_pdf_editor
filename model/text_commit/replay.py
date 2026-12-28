@@ -218,6 +218,9 @@ class McWrapper:
     open_op_end: int = 0
     close_stream_xref: int | None = None
     close_op_start: int | None = None
+    # The inline dict's /MCID when it is one integer (structure lookup needs
+    # it); None otherwise.  The only property VALUE this record keeps.
+    props_mcid: int | None = None
 
 
 @dataclass
@@ -237,6 +240,7 @@ class _McRecord:
     open_op_end: int = 0
     close_stream_xref: int | None = None
     close_op_start: int | None = None
+    props_mcid: int | None = None
 
     def freeze(self) -> McWrapper:
         return McWrapper(
@@ -253,6 +257,7 @@ class _McRecord:
             open_op_end=self.open_op_end,
             close_stream_xref=self.close_stream_xref,
             close_op_start=self.close_op_start,
+            props_mcid=self.props_mcid,
         )
 
 
@@ -368,43 +373,57 @@ class _State:
         ) = snap
 
 
-def _inline_dict_keys(
+def _inline_dict_entries(
     items: list[_Operand], data: bytes
-) -> tuple[str, ...] | None:
-    """Top-level keys of a flat-lexed inline dict body, or None when the
-    shape is not a well-formed key/value alternation.  Nested dicts and
-    arrays are skipped as single values; their contents are never read."""
-    keys: list[str] = []
+) -> list[tuple[str, _Operand | None]] | None:
+    """Top-level entries of a flat-lexed inline dict body, or None when the
+    shape is not a well-formed key/value alternation.  Nested dicts (value
+    ``None``) and arrays count as single values; their contents are never
+    read."""
+    entries: list[tuple[str, _Operand | None]] = []
     depth = 1
-    expecting_key = True
+    key: str | None = None  # the key whose value comes next
     for item in items:
         if item.kind == "other":
             raw = data[item.start : item.end]
             if raw == b"<<":
-                if depth == 1 and expecting_key:
-                    return None
+                if depth == 1:
+                    if key is None:
+                        return None
+                    entries.append((key, None))
+                    key = None
                 depth += 1
                 continue
             if raw == b">>":
                 depth -= 1
                 if depth < 1:
                     return None
-                if depth == 1:
-                    expecting_key = True
                 continue
             return None  # brace tokens etc.
         if depth > 1:
             continue
-        if expecting_key:
+        if key is None:
             if item.kind != "name":
                 return None
-            keys.append(str(item.value))
-            expecting_key = False
+            key = str(item.value)
         else:
-            expecting_key = True
-    if not expecting_key:
-        return None  # dangling key with no value
-    return tuple(keys)
+            entries.append((key, item))
+            key = None
+    if key is not None or depth > 1:
+        return None  # a key without a value, or a nested dict left open
+    return entries
+
+
+def _inline_mcid(
+    entries: list[tuple[str, _Operand | None]], data: bytes
+) -> int | None:
+    """The top-level ``/MCID`` integer; ``None`` when it is absent, repeated
+    or not an integer."""
+    values = [value for key, value in entries if key == "MCID"]
+    if len(values) != 1 or values[0] is None or values[0].kind != "number":
+        return None
+    raw = data[values[0].start : values[0].end]
+    return int(raw) if raw.isdigit() else None
 
 
 def _parse_mc_operands(
@@ -456,12 +475,13 @@ def _parse_mc_operands(
                     break
         if open_index != 1:
             return  # the dict does not span the whole properties operand
-        keys = _inline_dict_keys(operands[2:-1], data)
-        if keys is None:
+        entries = _inline_dict_entries(operands[2:-1], data)
+        if entries is None:
             return
         record.tag = str(operands[0].value)
         record.props_kind = "dict"
-        record.props_dict_keys = keys
+        record.props_dict_keys = tuple(key for key, _value in entries)
+        record.props_mcid = _inline_mcid(entries, data)
 
 
 def _decode_operand_string(op: _Operand) -> bytes:

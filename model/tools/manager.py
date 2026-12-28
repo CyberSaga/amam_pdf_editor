@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING
 
 import fitz
 
+from model.doc_bytes import refuse_lossy_rewrite
 from model.text_commit.inspect import StreamStorage, restore_stream_storage
-from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
+from model.write_gate import install_tools as _install_write_gate_on_tools
+from utils.pdf_object_source import note_written_text, xref_object_exact, xref_set_key_exact
 
 from .annotation_tool import AnnotationTool
 from .base import ToolExtension
@@ -159,6 +161,7 @@ class _ProtectedPageGuard:
         # The original content could not be re-decoded: put the exact storage
         # back without the decoded self-check (never a lossy decoded rewrite).
         doc.update_stream(record.xref, record.raw, compress=False)
+        note_written_text(doc, record.obj)
         doc.update_object(record.xref, record.obj)
 
     def roll_back(self, doc: fitz.Document, pages: list[int]) -> bool:
@@ -273,7 +276,11 @@ class ToolManager:
 
         tmp_doc = fitz.open()
         try:
-            tmp_doc.insert_pdf(self._model.doc, from_page=page_num - 1, to_page=page_num - 1)
+            # A full insert_pdf strips the SOURCE's widget /P and dirties it (D15):
+            # graft from a private copy, never from the live handle.  The copy is
+            # shared by every page render of this document revision (1b).
+            with self._model.cached_isolated_copy() as source:
+                tmp_doc.insert_pdf(source, from_page=page_num - 1, to_page=page_num - 1)
             tmp_page = tmp_doc[0]
             for ext in self._extensions:
                 if ext.needs_page_overlay(session_id, page_num, purpose):
@@ -288,6 +295,7 @@ class ToolManager:
         """Write the print-input snapshot to ``dest`` (no in-memory copy unless a secure prune needs a clone)."""
         if not self._model.doc:
             raise RuntimeError("沒有開啟的 PDF 文件")
+        refuse_lossy_rewrite(self._model.doc)
 
         session_id = self._active_session_id()
         page_count = len(self._model.doc)
@@ -308,7 +316,8 @@ class ToolManager:
 
         tmp_doc = fitz.open()
         try:
-            tmp_doc.insert_pdf(self._model.doc)
+            with self._model.cached_isolated_copy() as source:
+                tmp_doc.insert_pdf(source)  # never the live handle (D15)
             for page_idx in range(page_count):
                 page_num = page_idx + 1
                 for ext in self._extensions:
@@ -438,3 +447,6 @@ class ToolManager:
             f"已拒絕儲存：{hook} 會改寫受保護的第 {page_list} 頁{restored}，"
             "尚未寫入任何檔案"
         )
+
+
+_install_write_gate_on_tools({"AnnotationTool": AnnotationTool, "WatermarkTool": WatermarkTool})

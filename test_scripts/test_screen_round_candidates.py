@@ -192,13 +192,13 @@ def test_a_palindrome_and_a_one_byte_target_are_bucketed_not_probed():
     assert f30n["skipped"] == {"palindrome": 1, "short_or_unprintable": 1}
 
 
-def test_f2k_show_verdict_is_the_tier1_fence_and_the_kern_is_recorded():
+def test_f2k_show_verdict_is_a_tier1_plan_and_the_kern_is_recorded():
     doc = _f2k_doc(TARGET, -250.0)
     rec = src.screen_document(doc, page_cap=5, probe_cap=4, reach_cap=2)
     f2k = rec["classes"]["F2K"]
     assert f2k["qualifying"] == 1 and f2k["probed"] == 1 and f2k["reach"] == 1
     ex = f2k["examples"][0]
-    assert ex["t1"] == RejectReason.TJ_KERN_IN_TIER1_RANGE
+    assert ex["t1"] == "PREPARED"
     assert ex["t0"] == RejectReason.ADVANCE_MISMATCH
     assert ex["kern"] == -250.0 and ex["kern_pt"] == pytest.approx(3.0)
     assert ex["gz_glyphs"] == 0
@@ -213,13 +213,13 @@ def test_f2k_one_glyph_target_qualifies_and_records_n_1():
 
 
 def test_f2k_zero_kern_show_is_probed_flagged_and_never_clean():
-    """The product reaches the fence on a zero kern (the refuter re-ran issue17784: 6/6), so the screen must say so;
+    """The product treats a zero kern as a kern (the refuter re-ran issue17784: 6/6), so the screen must say so;
     the zero kern can show no compensation of a border kern, so it is never ``reach_clean``."""
     rec = src.screen_document(_f2k_doc(TARGET, 0.0), page_cap=5, probe_cap=4, reach_cap=2)
     f2k = rec["classes"]["F2K"]
     assert f2k["probed"] == 1 and f2k["reach"] == 1 and f2k["reach_clean"] == 0 and f2k["skipped"] == {}
     ex = f2k["examples"][0]
-    assert ex["t1"] == RejectReason.TJ_KERN_IN_TIER1_RANGE and ex["zero_kern"] is True and ex["gz_glyphs"] == 0
+    assert ex["t1"] == "PREPARED" and ex["zero_kern"] is True and ex["gz_glyphs"] == 0
 
 
 def test_f2k_shape_on_an_unsampled_page_is_still_found_but_f30_shapes_there_are_not():
@@ -360,7 +360,7 @@ def test_reaching_examples_replace_the_refusals_kept_while_the_file_looked_dead(
     rec = src.screen_document(doc, page_cap=1, probe_cap=12, reach_cap=12)
     f2k = rec["classes"]["F2K"]
     assert f2k["probed"] == 4 and f2k["reach"] == 2
-    assert all(e["t1"] == RejectReason.TJ_KERN_IN_TIER1_RANGE for e in f2k["examples"]) and len(f2k["examples"]) == 2
+    assert all(e["t1"] == "PREPARED" for e in f2k["examples"]) and len(f2k["examples"]) == 2
 
 
 def test_summary_text_lists_only_sha8_path_family_and_counts():

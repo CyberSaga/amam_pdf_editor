@@ -133,16 +133,35 @@ class PrintSubprocessRunner(QObject):
         project_root = self._detect_project_root()
         helper_env = self._build_helper_env(project_root)
         self._configure_process_context(self._process, project_root=project_root, env=helper_env)
+        from utils.native_handle_inheritance import prepare_owned_qprocess_start
+
+        try:
+            prepare_owned_qprocess_start()
+        except (OSError, RuntimeError) as exc:
+            self.failed.emit(PrintJobSubmissionError(f'Native reader inheritance guard failed: {exc}'))
+            self._finalize_runner_lifecycle()
+            return
         self._last_activity = self._monotonic()
         self._watchdog.start()
-        self._process.start(
-            self._python_executable,
-            ["-m", "src.printing.helper_main", str(job_path)],
-        )
+        from src.render_worker.launch import child_launch
+
+        program, args = child_launch("print", [str(job_path)], python_executable=self._python_executable)
+        self._process.start(program, args)
         # R5-05: the QProcess now owns the environment (incl. PDF_EDITOR_PRINT_PASSWORD);
         # drop our copy immediately so the credential does not live as long as the runner.
         self._helper_password = None
-        self._begin_stdin_stream()
+        try:
+            self._begin_stdin_stream()
+        except Exception as exc:
+            # The child IS running now: an exception escaping ``start()`` would make the owner drop
+            # its registration while the process lives.  Keep owning it, stop it, report the failure;
+            # the normal finished handling releases everything once it exited.
+            logger.exception("Print helper stdin streaming failed after launch")
+            self._pdf_bytes = None
+            if not self._terminal_event_seen:
+                self._terminal_event_seen = True
+                self.failed.emit(PrintJobSubmissionError(f"Print helper could not receive the document: {exc}"))
+            self.terminate()
 
     def _begin_stdin_stream(self) -> None:
         """Stream the document into the child's stdin, chunk by chunk (R5-01).
@@ -268,6 +287,10 @@ class PrintSubprocessRunner(QObject):
 
     def _on_error(self, error) -> None:
         if self._terminal_event_seen:
+            return
+        if self._termination_requested and error == QProcess.ProcessError.Crashed:
+            # A child that WE killed reports ``Crashed`` (Windows): that is the cancellation outcome,
+            # reported by ``_on_finished`` as ``PrintHelperTerminatedError``, not a submission failure.
             return
         detail = self._stderr_buffer.strip()
         if self._process is not None:

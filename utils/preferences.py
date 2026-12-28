@@ -3,8 +3,9 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, Protocol
+from typing import Protocol
 
 from utils.app_identity import APP as _APP, LEGACY_APP as _LEGACY_APP, LEGACY_ORG as _LEGACY_ORG, ORG as _ORG
 from utils.ocr_types import OcrDevice, OcrLanguage
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 class _SettingsLike(Protocol):
     def value(self, key: str, default=None, type=None): ...  # noqa: A002
-    def setValue(self, key: str, value) -> None: ...
+    def setValue(self, key: str, value) -> None: ...  # noqa: N802 - QSettings protocol
 
 
 _OCR_DEVICE_KEY = "ocr/device"
@@ -40,21 +41,16 @@ _MIGRATE_KEYS = (_OCR_DEVICE_KEY, _OCR_LANGS_KEY, _THEME_KEY)
 
 
 def _safe_resolve_path(candidate: str) -> str:
-    """Canonicalize a filesystem path without letting an unreachable target abort.
+    """Normalize recent-menu spelling without filesystem or network access.
 
-    On Python 3.10 / Windows, ``Path.resolve(strict=False)`` STILL raises
-    ``OSError`` (WinError 53) for an unreachable UNC share, because
-    ``ERROR_BAD_NETPATH`` is missing from ntpath's non-strict allow-list (later
-    CPython added it). A stale recent-files entry pointing at a now-dead share
-    must not crash activation, so we fall back to a pure-string canonical form.
-    ``os.path.abspath``/``expanduser`` touch no filesystem and cannot raise here,
-    and they preserve the dedup identity (normcase+normpath) so stale entries
-    still deduplicate consistently against their live originals.
+    Even non-strict Path.resolve contacts Windows mapped drives and UNC hosts.
+    Catching OSError prevents a crash but cannot prevent a network timeout on
+    the GUI thread. Recent entries are display/history paths, not document
+    ownership identities: normalize spelling here, and leave actual target
+    validation to opening the document. Symlink aliases may remain separate
+    history entries; resolving them is not worth blocking App activation.
     """
-    try:
-        return str(Path(candidate).expanduser().resolve(strict=False))
-    except OSError:
-        return os.path.abspath(os.path.expanduser(candidate))
+    return os.path.abspath(os.path.expanduser(candidate))
 
 
 def _make_default_store() -> _SettingsLike:
@@ -63,13 +59,19 @@ def _make_default_store() -> _SettingsLike:
     return QSettings(_ORG, _APP)
 
 
-def _migrate_legacy_settings(store: _SettingsLike) -> None:
+def _make_legacy_store() -> _SettingsLike:
+    """The store older builds wrote; only read, by the one-time migration.  A factory of its own so the test
+    suite can point it away from the user's real settings, as it does the default store (test_scripts/conftest.py)."""
     from PySide6.QtCore import QSettings
 
+    return QSettings(_LEGACY_ORG, _LEGACY_APP)
+
+
+def _migrate_legacy_settings(store: _SettingsLike) -> None:
     missing = [k for k in _MIGRATE_KEYS if store.value(k) is None]
     if not missing:
         return
-    legacy = QSettings(_LEGACY_ORG, _LEGACY_APP)
+    legacy = _make_legacy_store()
     migrated = False
     for key in missing:
         val = legacy.value(key)

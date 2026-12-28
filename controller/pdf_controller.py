@@ -5,14 +5,17 @@ import dataclasses
 import difflib
 import inspect
 import logging
+import json
+import math
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import fitz
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,9 +28,18 @@ from PySide6.QtWidgets import (
 )
 
 from model.color_profile import ColorProfile, safe_to_fitz_colorspace
-from model.edit_commands import AddTextboxCommand, EditTextCommand, EditTextResult, SnapshotCommand
+from model.edit_commands import (
+    AddTextboxCommand,
+    EditTextCommand,
+    EditTextResult,
+    LineSpacingCommand,
+    SnapshotCommand,
+)
 from model.edit_requests import RebuildConsent, StyleOverrides, UnkeepableGlyph
+from model.doc_bytes import UNSAVABLE_EDIT_MESSAGE, EncryptedRewriteError, refuse_lossy_rewrite
+from model.ocr_layer import OcrTextNotWritable
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
+from model.write_gate import WriteGateBusy
 from model.text_edit_refusal import TextEditRefusal, TextEditRefused
 from model.object_requests import (
     BatchDeleteObjectsRequest,
@@ -35,36 +47,52 @@ from model.object_requests import (
     DeleteObjectRequest,
     InsertImageObjectRequest,
     MoveObjectRequest,
+    ObjectLookupPending,
+    OcrTextHit,
+    TEXT_LOOKUP_PENDING,
     ResizeObjectRequest,
     RotateObjectRequest,
 )
-from model import pdf_optimizer
+from model import ocr_history, pdf_optimizer, table_objects, text_index_jobs, watermark_history
+from model.content_scan import INLINE_REFUSED
 from model.pdf_model import (
     DamagedSessionSaveError,
     PDFModel,
     PdfPasswordError,
     PdfPasswordRejectedError,
     PdfPasswordRequiredError,
+    PublishedSnapshot,
     SaveRecoveryError,
     SignatureWouldBreakError,
     SourceChangedOnDiskError,
 )
-from model.pdf_text_edit import _Tier0Target, derive_tier0_preview_target
+from model.pdf_text_edit import (
+    _Tier0Target,
+    derive_paragraph_preview_target,
+    derive_tier0_preview_target,
+)
+from model.text_commit.inspect import SignatureStateUnknown
 from model.text_commit.dto import (
     CommitOutcome,
     TextCommitSettings,
     is_real_fallback_commit,
 )
+from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.preview import PlanPreviewResult, open_preview_session
 from model.text_normalization import strip_unrenderable_controls
 from model.tools.ocr_tool import is_device_available
+from utils import object_probe_platform, timeline
+from utils.feature_flags import region_first_enabled
 from utils.file_reveal import reveal_in_file_manager
 from utils.helpers import pixmap_to_qimage, pixmap_to_qpixmap
 from utils.preferences import UserPreferences
+from utils.qt_deferred import call_later
+from utils.qt_workers import retire_worker_with
 from view.message_boxes import (
     confirm_degraded_fallback,
     confirm_place_anyway,
     confirm_signature_loss,
+    plain_text,
     show_error,
 )
 from view.text_edit_reasons import (
@@ -103,6 +131,7 @@ VISIBLE_PREFETCH_PAGES = 1
 SAVE_READER_JOIN_TIMEOUT_MS = 5000
 VISIBLE_RENDER_BATCH_SIZE = 2
 LOW_RES_RENDER_SCALE = 0.5
+REGION_MARGIN_PX = 64  # device px around the visible part (PDF_EDITOR_REGION_FIRST)
 RENDER_CACHE_BUDGET_BYTES = 96 * 1024 * 1024
 OPEN_BACKGROUND_FALLBACK_MS = 250
 # How often a forwarded open / worker-completion tab activation that arrived
@@ -110,6 +139,14 @@ OPEN_BACKGROUND_FALLBACK_MS = 250
 DEFERRED_SESSION_ACTIVATION_RETRY_MS = 150
 
 logger = logging.getLogger(__name__)
+
+# a vector click that picked nothing for a reason (VectorSelectionInfo.no_pick_reason); the selection stays
+_VECTOR_NO_PICK_MESSAGES = {
+    "timed_out": "這裡線條太密，請放大後再點",  # D9: the walk passed limits.CLICK_DEADLINE_S
+    "unresolved": "無法判定這裡點到哪條線，請換個位置點選",  # D11: a clipped dot the index cannot resolve
+}
+
+BUSY_SENTENCE = "文件正在處理另一項編輯，請稍後再試。"
 
 PRINT_STATUS_MESSAGE = "列印中..."
 PRINT_PREPARING_MESSAGE = "正在準備列印工作，請稍候..."
@@ -149,6 +186,7 @@ class FullscreenSessionSnapshot:
 # + stall/terminate state) lives in controller/print_coordinator.py. The worker/bridge/
 # request are re-exported here so existing `from controller.pdf_controller import ...` stays valid.
 from controller.session_transfer import SessionTransferPayload  # noqa: E402
+from controller.worker_registry import get_registry  # noqa: E402
 from controller.page_render_coordinator import (  # noqa: E402
     PageRenderCoordinator,
     PageRenderIdentity,
@@ -252,6 +290,7 @@ from controller.search_coordinator import (  # noqa: E402
     _SearchBridge,  # noqa: F401  (re-export for backward compatibility)
     _SearchWorker,  # noqa: F401  (re-export for backward compatibility)
 )
+from controller.object_probe_coordinator import ObjectProbeCoordinator  # noqa: E402
 
 
 # UI step 7: the reason code of a cross-page move refused for want of the
@@ -260,6 +299,36 @@ _CROSS_PAGE_MOVE_REASON = "cross_page_move_requires_rebuild"
 # UI step 9: a request/preview made in another document session than the
 # active one (never committed or previewed; code only).
 _DOCUMENT_SESSION_MISMATCH_REASON = "document_session_mismatch"
+
+# Object-probe status texts (A3, A5, D12).  A "pending" text is cleared when its job's answer is
+# dropped as stale (``_on_object_probe_dropped``); failure and ready texts are never cleared that way.
+_SCAN_LOOKUP_TEXT = "正在背景分析此頁的影像，完成後會自動選取…"
+_SCAN_REFUSED_TEXT = "正在分析此頁的影像（此頁內容較多），完成後請再操作一次"
+_SCAN_LIMITED_TEXT = "此頁內容過多，影像分析超出上限而未完成；此頁的影像目前無法編輯，較長內容中的影像也無法選取（其他物件不受影響）"
+_SCAN_HEADROOM_TEXT = "目前可用記憶體不足，暫時無法分析此頁的影像，請稍後再操作一次"
+_TABLES_LOOKUP_TEXT = "正在背景分析此頁的表格，完成後會自動選取…"
+_TABLES_REFUSED_TEXT = "正在分析此頁的表格，完成後請再操作一次"
+_TABLES_LIMITED_TEXT = "此頁圖形過多，表格分析超出記憶體上限而未完成；此頁的表格目前無法選取或刪除（線條等其他物件不受影響）"
+_TABLES_HEADROOM_TEXT = "目前可用記憶體不足，暫時無法分析此頁的表格，請稍後再操作一次"
+# Not transient: no contained child exists on this platform, so there is nothing to retry.
+_OBJECT_UNSUPPORTED_TEXT = "此平台尚未支援受記憶體限制保護的物件分析，此功能目前無法使用。"
+
+
+def _scan_failed_text(page_num: int) -> str:
+    """The neutral failure text: it names the page, never a cause (D2)."""
+    return f"此頁的物件分析未完成（第 {int(page_num)} 頁）"
+
+
+# Text index (A6): the build runs in the child, or in the foreground when the page is small, the
+# platform has no contained child, or the child failed for this page's bytes.
+_TEXT_PENDING_TEXT = "正在分析此頁文字…"
+_TEXT_FOREGROUND_TEXT = "正在分析此頁文字（前景）…"
+
+_PENDING_TEXTS = {
+    "scan": frozenset({_SCAN_LOOKUP_TEXT, _SCAN_REFUSED_TEXT}),
+    "tables": frozenset({_TABLES_LOOKUP_TEXT, _TABLES_REFUSED_TEXT}),
+    "text": frozenset({_TEXT_PENDING_TEXT, _TEXT_FOREGROUND_TEXT}),
+}
 
 
 def _move_consent_already_given(_chain: tuple[str, ...]) -> bool:
@@ -274,15 +343,31 @@ def _normalize_run_text(text: str) -> str:
     return "".join((text or "").split()).casefold()
 
 
+def _later_while_view_lives(view: object, delay_ms: int, callback: Callable[[], object]) -> None:
+    """Run ``callback()`` after ``delay_ms`` unless ``view`` is destroyed first (a bare ``QTimer.singleShot`` fires into
+    the deleted view; TODOS 12-10, B7 6b leftover 1).  Every delayed timer of the controller goes through here
+    (``test_vector_reentrancy_sites.py``).  A stand-in view that is no ``QObject`` owns no timer: plain single shot."""
+    if isinstance(view, QObject):
+        call_later(view, delay_ms, callback)
+    else:
+        QTimer.singleShot(delay_ms, QCoreApplication.instance(), callback)
+
+
 class PDFController:
     _VALID_MODES = {"browse", "edit_text", "add_text", "rect", "highlight", "markup_line", "add_annotation"}
     # F11-1 drain flags: class-level defaults so a ``PDFController.__new__``
     # test double that skips ``__init__`` reads them too.
     _deferred_session_activation_draining = False
     _deferred_session_activation_retry_armed = False
-    def __init__(self, model: PDFModel, view: PDFView):
+    # (session id, xref epoch) the annotation list was read under (CF5).
+    _annotations_numbering: tuple[str | None, int] | None = None
+    def __init__(self, model: PDFModel, view: PDFView, *, render_client=None):
         self.model = model
         self.view = view
+        self._render_client = render_client
+        self._render_owner = render_client.register_owner() if render_client else None
+        self._raster_quarantine: set[tuple[str, int]] = set()
+        self._render_skips: set[tuple] = set()
         self._prefs = UserPreferences()
         self._session_handoff_callback = None
         self.annotations = []
@@ -292,29 +377,47 @@ class PDFController:
         self._optimize_worker: _OptimizePdfCopyWorker | None = None
         self._optimize_worker_bridge: _OptimizeWorkerBridge | None = None
         self._optimize_paused_session_id: str | None = None
+        self._unsavable_warned: set[str | None] = set()  # sessions told that their edits cannot be saved
         self._optimize_close_pending = False
         # F11-1: tab activations from outside the user's flow (forwarded
         # opens, worker completions) queued until no modal is up.
         self._deferred_session_activations: list = []
         self._ocr_coordinator = OcrCoordinator(self)
         self._search_coordinator = SearchCoordinator(self)
+        # Cheap: the App-wide runner (and its child) is fetched on the first cold table analysis.
+        self._object_probe = ObjectProbeCoordinator(self.model)
+        # (page, PageInput) of the delivery being resolved; set only around that resolve call (A6.2)
+        self._resolving_input: tuple[int, table_objects.PageInput, object] | None = None
+        # page -> bytes key of the text job its pending gesture (click) waits on (A6.4)
+        self._text_clicks: dict[int, tuple | None] = {}
         self._thumbnail_coordinator = ThumbnailCoordinator(
             source_resolver=self._resolve_thumbnail_file_source,
             live_renderer=self._render_live_thumbnail,
             batch_consumer=self._consume_thumbnail_images,
             identity_matches=self._thumbnail_identity_matches,
             parent=self.view,
+            backend=render_client,
+            owner=self._render_owner,
+            process_source_resolver=self._thumbnail_process_source,
+            process_failure_consumer=self._thumbnail_process_failed,
+            process_page_allowed=lambda sid, page: not self._raster_quarantined(sid, page),
         )
         self._page_render_coordinator = PageRenderCoordinator(
             result_consumer=self._consume_page_render_image,
             failure_consumer=self._on_page_render_failed,
             identity_matches=self._page_render_identity_matches,
             parent=self.view,
+            backend=render_client,
+            owner=self._render_owner,
+            refusal_consumer=self._on_page_render_refused,
+            stale_consumer=self._on_page_render_source_stale,
         )
         # V2 plan-backed preview (lazy: only built on the first preview request)
         self._text_commit_preview_coordinator: TextCommitPreviewCoordinator | None = None
         self._plan_preview_session_key: str | None = None
         self._plan_preview_target: _Tier0Target | None = None
+        # Tier 2R: the visual paragraph of the same session (flag on only).
+        self._plan_preview_paragraph: ParagraphBindTarget | None = None
         # Task 12 P0-C phase 1: whether the most recent edit_text call ended
         # in a DEGRADED_COMMITTED outcome. The View pulls-and-clears this via
         # consume_last_edit_degraded() so its mode-switch finalize path never
@@ -334,6 +437,12 @@ class PDFController:
         # editor and offers the explicit rebuild).  Reset with the result.
         self._last_edit_refusal_reason: str | None = None
         self._thumbnail_resume_pending_by_session: set[str] = set()
+        # (thumb generation, render revision, next row) of the thumbnail pass:
+        # rows below "next row" already hold this generation's icons, so a
+        # resumed pass starts there instead of row 0 (perf pass 2026-11-04).
+        self._thumb_progress_by_session: dict[str, tuple[int, int, int]] = {}
+        # Session whose thumbnails the shared sidebar list was last reset for.
+        self._thumbnail_list_session: str | None = None
         self._load_gen_by_session: dict[str, int] = {}
         self._thumb_gen_by_session: dict[str, int] = {}
         self._render_gen_by_session: dict[str, int] = {}
@@ -348,9 +457,9 @@ class PDFController:
         self._render_revision_by_session: dict[str, int] = {}
         self._render_cache: OrderedDict[tuple[str, str, int, int, str, int], tuple[QPixmap, int]] = OrderedDict()
         self._render_cache_total_bytes = 0
-        # R4.2: single-entry cache of the full-doc worker snapshot bytes, keyed by
-        # (active_session_id, render_revision). See capture_worker_snapshot_bytes().
-        self._worker_snapshot_cache: tuple[str, int, bytes] | None = None
+        # R4.2 / D17: single-entry cache of the full-doc worker snapshot, keyed by
+        # (active_session_id, the model's published revision). See capture_worker_snapshot().
+        self._worker_snapshot_cache: tuple[str, tuple | None, PublishedSnapshot] | None = None
         self._fullscreen_session_snapshots: dict[str, FullscreenSessionSnapshot] = {}
         self._global_mode = self._normalize_mode(getattr(self.view, "current_mode", "browse"))
         self._signals_connected = False
@@ -363,7 +472,6 @@ class PDFController:
     def activate(self) -> None:
         if self._activated:
             return
-        self._print_coordinator.connect_bridge()
         if self._optimize_worker_bridge is None:
             self._optimize_worker_bridge = _OptimizeWorkerBridge(self.view)
             self._optimize_worker_bridge.succeeded.connect(self._on_optimize_copy_succeeded)
@@ -371,12 +479,21 @@ class PDFController:
             self._optimize_worker_bridge.thread_finished.connect(self._on_optimize_thread_finished)
         self._ocr_coordinator.connect_bridge()
         self._search_coordinator.connect_bridge()
+        self._object_probe.tables_ready.connect(self._on_object_tables_ready)
+        self._object_probe.image_scan_ready.connect(self._on_object_image_scan_ready)
+        self._object_probe.text_index_ready.connect(self._on_text_index_ready)
+        self._object_probe.all_cancelled.connect(self._on_text_cancelled)
+        self._object_probe.probe_failed.connect(self._on_object_probe_failed)
+        self._object_probe.probe_dropped.connect(self._on_object_probe_dropped)
         if not self._signals_connected:
             self._connect_signals()
             self._signals_connected = True
+        self._install_history_key_filter()
         self._activated = True
         self._refresh_ocr_availability()
-        self._refresh_recent_files()
+        # An argv/forwarded open usually follows and changes the history: its own refresh requests
+        # the child after add_recent_file. Without one, the deferred request still fires next turn.
+        self._refresh_recent_files(defer_probe=True)
 
     def _refresh_ocr_availability(self) -> None:
         updater = getattr(self.view, "update_ocr_availability", None)
@@ -423,6 +540,8 @@ class PDFController:
         self.view.sig_add_strikeout.connect(self._live_only(self.add_strikeout))
         self.view.sig_add_rect.connect(self._live_only(self.add_rect))
         self.view.sig_edit_text.connect(self._live_only(self.edit_text))
+        if hasattr(self.view, "sig_set_line_spacing"):
+            self.view.sig_set_line_spacing.connect(self._live_only(self.set_line_spacing))
         if hasattr(self.view, "sig_text_edit_plan_preview"):
             self.view.sig_text_edit_plan_preview.connect(
                 self._live_only(self.on_text_edit_plan_preview_request)
@@ -444,16 +563,32 @@ class PDFController:
         self.view.sig_rotate_object.connect(self._live_only(self.rotate_object))
         if hasattr(self.view, "sig_resize_object"):
             self.view.sig_resize_object.connect(self._live_only(self.resize_object))
+        if hasattr(self.view, "sig_vector_select"):  # vector delete (card B7); the slots do nothing when it is switched off
+            self.view.sig_vector_select.connect(self._live_only(self._on_vector_select))
+            self.view.sig_vector_delete.connect(self._live_only(self._on_vector_delete))
+            self.view.sig_vector_overlap.connect(self._live_only(self._on_vector_overlap))
+            self.view.sig_vector_clear.connect(self._live_only(self._on_vector_clear))
+        if hasattr(self.view, "sig_vector_move"):
+            self.view.sig_vector_move.connect(self._live_only(self._on_vector_move))
         self.view.sig_jump_to_result.connect(self._live_only(self.jump_to_result))
         self.view.sig_search.connect(self._live_only(self.search_text))
         if hasattr(self.view, "sig_start_ocr"):
             self.view.sig_start_ocr.connect(self._live_only(self.start_ocr))
+        if hasattr(self.view, "sig_clear_page_ocr"):
+            self.view.sig_clear_page_ocr.connect(self._live_only(self.clear_page_ocr))
+            self.view.sig_rewrite_ocr_text.connect(self._live_only(self.rewrite_ocr_text))
         self.view.sig_undo.connect(self._live_only(self.undo))
         self.view.sig_redo.connect(self._live_only(self.redo))
         self.view.sig_mode_changed.connect(self._live_only(self._update_mode))
         self.view.sig_page_changed.connect(self._live_only(self.change_page))
         self.view.sig_scale_changed.connect(self._live_only(self.change_scale))
         self.view.sig_viewport_changed.connect(self._live_only(self._on_viewport_changed))
+        ratio_changed = getattr(getattr(self.view, 'graphics_view', None), 'pixel_ratio_changed', None)
+        if ratio_changed is not None:
+            ratio_changed.connect(self._live_only(self._on_render_pixel_ratio_changed))
+        canvas_painted = getattr(getattr(self.view, 'graphics_view', None), 'painted', None)
+        if canvas_painted is not None:
+            canvas_painted.connect(self._live_only(self._on_canvas_painted))
         self.view.sig_toggle_fullscreen.connect(self._live_only(self.toggle_fullscreen))
         self.view.sig_text_target_mode_changed.connect(self._live_only(self.set_text_target_mode))
 
@@ -514,6 +649,35 @@ class PDFController:
         }
     )
 
+    # Slots that only read the published state: they keep running while a write transaction holds the document.
+    _READ_ONLY_SLOTS = frozenset(
+        {
+            "jump_to_result",
+            "change_page",
+            "_on_viewport_changed",
+            "_update_mode",
+            "toggle_fullscreen",
+            "_on_render_pixel_ratio_changed",
+            "_on_canvas_painted",
+            "reveal_document_in_folder",
+            "set_text_target_mode",
+        }
+    )
+
+    def _transaction_holds_document(self) -> bool:
+        """A write transaction holds the document: entries that change the active session or end the window wait,
+        and a second vector delete is refused.  Lifecycle and writer admission only: readers never ask (D17, D27);
+        they read the published revision, which a transaction does not change before its one swap."""
+        return getattr(getattr(getattr(self, "model", None), "write_gate", None), "active", False) is True
+
+    def _refuse_busy(self, name: str) -> None:
+        logger.info("%s refused: the document is busy with another edit", name)
+        try:
+            self.view.set_status_bar_override_message(BUSY_SENTENCE)
+            _later_while_view_lives(self.view, 3000, lambda: self.view.set_status_bar_override_message(None))
+        except Exception:  # noqa: BLE001
+            logger.debug("busy sentence not shown", exc_info=True)
+
     def _is_lost(self, session_id: str | None = None) -> bool:
         """True when ``session_id`` (default: the active session) was lost after a failed save.
 
@@ -544,8 +708,7 @@ class PDFController:
         for a bound method.
         """
         name = getattr(slot, "__name__", "")
-        if name in self._LOST_SESSION_SLOTS:
-            return slot
+        lost_exempt = name in self._LOST_SESSION_SLOTS
         accepted: int | None
         try:
             params = list(inspect.signature(slot).parameters.values())
@@ -557,13 +720,41 @@ class PDFController:
             accepted = None
 
         def guarded(*args: object) -> object:
-            if self._is_lost():
+            if not lost_exempt and self._is_lost():
                 logger.debug("%s ignored: the active session is lost", name)
                 return None
-            return slot(*(args if accepted is None else args[:accepted]))
+            # B7: a write transaction holds the document (a vector pass pumping events): refuse before the slot
+            # captures a snapshot or touches tool/UI state.  Read-only slots still run.
+            gate = getattr(self.model, "write_gate", None)
+            if name not in self._READ_ONLY_SLOTS and getattr(gate, "active", False) is True:
+                self._refuse_busy(name)
+                if name == "on_tab_changed":  # the tab bar already moved: put it back to the document the transaction holds
+                    self._refresh_document_tabs()
+                return None
+            try:
+                result = slot(*(args if accepted is None else args[:accepted]))
+                self._warn_of_an_unsavable_edit()
+                return result
+            except WriteGateBusy:
+                self._refuse_busy(name)
+                return None
+            except EncryptedRewriteError as exc:  # raised before the first write: the document is as it was
+                logger.warning("%s refused: a whole write would damage this encrypted document", name)
+                show_error(self.view, str(exc))
+                return None
 
         guarded.__name__ = name
         return guarded
+
+    def _warn_of_an_unsavable_edit(self) -> None:
+        """Once per session, right after the edit that did it: what is on screen can no longer be saved."""
+        needs = getattr(self.model, "edits_need_a_refused_write", None)
+        if self._is_lost() or needs is None or needs() is not True:
+            return
+        session_id = self.model.get_active_session_id()
+        if session_id not in self._unsavable_warned:
+            self._unsavable_warned.add(session_id)
+            show_error(self.view, UNSAVABLE_EDIT_MESSAGE)
 
     @staticmethod
     def _lost_session_texts(error: SaveRecoveryError) -> tuple[str, str]:
@@ -583,6 +774,7 @@ class PDFController:
             return
         message, status = self._lost_session_texts(error)
         self.annotations = []
+        self._thumbnail_list_session = None
         self.view.show_lost_session(message, status)
         self.view.populate_annotations_list([])
         self.view.populate_watermarks_list([])
@@ -645,8 +837,10 @@ class PDFController:
         QMessageBox.information(
             self.view,
             "已另存暫存副本",
-            f"已將尚未儲存的編輯複製到：{written}\n請開啟該檔案繼續編輯。\n\n"
-            f"此分頁已中斷，無法再儲存。暫存副本保留到結束程式為止：{recovery}",
+            plain_text(
+                f"已將尚未儲存的編輯複製到：{written}\n請開啟該檔案繼續編輯。\n\n"
+                f"此分頁已中斷，無法再儲存。暫存副本保留到結束程式為止：{recovery}"
+            ),
         )
         return True
 
@@ -696,6 +890,31 @@ class PDFController:
         coordinator = getattr(self, "_page_render_coordinator", None)
         if coordinator is not None:
             coordinator.cancel(session_id)
+        single_target = getattr(self, '_single_page_render_target', None)
+        if single_target and single_target[0] == session_id:
+            self._single_page_render_target = None
+        self._release_thumbnail_pause(session_id)
+
+    def _release_thumbnail_pause(self, session_id: str) -> None:
+        """A cancelled render batch never reaches its own resume (to_Update line 6).
+
+        The batch paused the thumbnail pass; left set, the pause made every
+        later ``_schedule_thumbnail_batch`` return early, so a placeholder reset
+        kept bare "頁N" rows until some later scroll finished another batch.
+        A render batch started before the queued call runs pauses again and
+        the call then returns early, as before.
+        """
+        resume_pending = getattr(self, "_thumbnail_resume_pending_by_session", None)
+        if not resume_pending or session_id not in resume_pending:
+            return
+        resume_pending.discard(session_id)
+        thumb_gen = self._thumb_gen_by_session.get(session_id)
+        if thumb_gen is None or self.model.get_active_session_id() != session_id:
+            return
+        QTimer.singleShot(
+            0,
+            lambda sid=session_id, g=thumb_gen: self._schedule_thumbnail_batch(0, sid, g),
+        )
 
     def _next_stale_index_gen(self, session_id: str) -> int:
         gen = self._stale_index_gen_by_session.get(session_id, 0) + 1
@@ -862,27 +1081,55 @@ class PDFController:
             )
         self.view.set_save_as_default_path(default_save_as_path)
 
-    def _refresh_recent_files(self) -> None:
+    def _refresh_recent_files(self, *, defer_probe: bool = False) -> None:
         updater = getattr(self.view, "set_recent_files", None)
         if not callable(updater):
             return
+        probe = getattr(self, '_recent_probe', None)
+        if probe is None:
+            from PySide6.QtWidgets import QApplication
+            from controller.recent_file_probe import RecentFileProbe
+
+            probe = self._recent_probe = RecentFileProbe.for_app(QApplication.instance())
+            self._recent_availability = dict(probe._cache)
+            probe.result.connect(self._recent_probe_result)
+        paths = self._prefs.get_recent_files()
         entries = []
-        for path in self._prefs.get_recent_files():
-            try:
-                available = Path(path).is_file()
-            except OSError:
-                # Defense in depth: one poisoned entry (e.g. an unreachable UNC
-                # whose probe raises rather than returning False) must degrade to
-                # unavailable, never abort activate() and take down the app.
-                available = False
+        for path in paths:
             entries.append(
                 {
                     "path": path,
                     "display_name": Path(path).name or path,
-                    "available": available,
+                    "available": self._recent_availability.get(path),
                 }
             )
         updater(entries)
+        if defer_probe:
+            if not getattr(self, '_recent_probe_deferred', False):
+                self._recent_probe_deferred = True
+                QTimer.singleShot(0, self._request_deferred_recent_probe)
+            return
+        # This request supersedes a deferred one (one child per history change).
+        self._recent_probe_deferred = False
+        probe.request(paths)
+
+    def _request_deferred_recent_probe(self) -> None:
+        if not getattr(self, '_recent_probe_deferred', False):
+            return  # an open's own refresh already requested the child
+        self._recent_probe_deferred = False
+        probe = getattr(self, '_recent_probe', None)
+        if probe is not None:  # None once the controller released its render owner
+            probe.request(self._prefs.get_recent_files())
+
+    def _recent_probe_result(self, path: str, available: bool) -> None:
+        if getattr(self, '_recent_probe', None) is None:
+            return
+        self._recent_availability[path] = available
+        updater = getattr(self.view, 'set_recent_files', None)
+        if callable(updater) and path in self._prefs.get_recent_files():
+            updater([{'path': p, 'display_name': Path(p).name or p,
+                      'available': self._recent_availability.get(p)}
+                     for p in self._prefs.get_recent_files()])
 
     def reveal_document_in_folder(self, session_id: str) -> None:
         meta = self.model.get_session_meta(session_id) or {}
@@ -968,7 +1215,10 @@ class PDFController:
         if anchor is None:
             return
         QTimer.singleShot(0, lambda sid=session_id, g=gen, a=anchor: self._restore_viewport_anchor_if_current(sid, g, a))
-        QTimer.singleShot(180, lambda sid=session_id, g=gen, a=anchor: self._restore_viewport_anchor_if_current(sid, g, a))
+        _later_while_view_lives(
+            self.view, 180,
+            lambda sid=session_id, g=gen, a=anchor: self._restore_viewport_anchor_if_current(sid, g, a),
+        )
 
     def _session_page_sizes(self, session_id: str) -> list[tuple[float, float]]:
         cached = self._page_sizes_by_session.get(session_id)
@@ -1017,30 +1267,30 @@ class PDFController:
             notify()
 
     def capture_worker_snapshot_bytes(self) -> bytes:
-        """Revision-keyed cache over ``model.capture_worker_snapshot_bytes()``.
+        """The bytes of ``capture_worker_snapshot()`` (search, OCR and print hand them to a worker)."""
+        return self.capture_worker_snapshot().data
 
-        The snapshot is a full ``doc.tobytes()``; search, OCR and print each capture it
-        independently on the GUI thread before ``QThread.start()``, so overlapping jobs
-        on an unedited doc re-serialize identical bytes. Cache on
-        ``(active_session_id, render_revision)`` — the same token the page-render cache
-        trusts: any mutation that changes a rendered page bumps ``_render_revision`` via
-        ``_invalidate_active_render_state``. The one doc mutation that changes
-        ``doc.tobytes()`` WITHOUT a render bump is OCR invisible-text injection
-        (``apply_ocr_spans``, ``render_mode=3`` — searchable but pixel-identical); the
-        OCR coordinator drops this cache after applying spans so a later search never
-        reads stale bytes. A session with no active id is never cached. The cached
-        ``bytes`` are immutable, so handing them to a worker thread is safe.
+    def capture_worker_snapshot(self) -> PublishedSnapshot:
+        """Published-revision-keyed cache over ``model.capture_published_snapshot()`` (D17).
+
+        The snapshot is a full serialization; search, OCR, print and the render process each
+        capture it on the GUI thread, so overlapping jobs on an unedited doc would re-serialize
+        identical bytes. The cache key is the model's published revision stamp, read together
+        with the bytes, so every write the model publishes -- including OCR invisible text,
+        which changes no pixel and bumps no render revision, and a history-free vector publish
+        -- misses the cache. A session with no active id is never cached. The cached ``bytes``
+        are immutable, so handing them to a worker thread is safe.
         """
         sid = self.model.get_active_session_id()
         if not sid:
-            return self.model.capture_worker_snapshot_bytes()
-        revision = self._render_revision(sid)
+            return self.model.capture_published_snapshot()
+        revision = self.model.published_revision()
         cached = self._worker_snapshot_cache
         if cached is not None and cached[0] == sid and cached[1] == revision:
             return cached[2]
-        data = self.model.capture_worker_snapshot_bytes()
-        self._worker_snapshot_cache = (sid, revision, data)
-        return data
+        snapshot = self.model.capture_published_snapshot()
+        self._worker_snapshot_cache = (sid, snapshot.revision, snapshot)
+        return snapshot
 
     def _invalidate_worker_snapshot_cache(self) -> None:
         """Drop the cached worker snapshot bytes (frees a full-document copy)."""
@@ -1116,6 +1366,15 @@ class PDFController:
             return target
         return min(target, LOW_RES_RENDER_SCALE)
 
+    def _page_is_on_screen(self, page_idx: int) -> bool:
+        if not self.view.continuous_pages:
+            return True
+        try:  # a measurement aid must never break painting: unknown counts as on screen
+            first, last = self.view.visible_page_range(prefetch=0)
+            return int(first) <= page_idx <= int(last)
+        except Exception:
+            return True
+
     def _apply_page_render_pixmap(
         self,
         session_id: str,
@@ -1136,16 +1395,25 @@ class PDFController:
             pixmap,
             effective_dpr,
         )
-        self.view.update_page_in_scene_scaled(
-            page_idx,
-            pixmap,
-            rendered_scale,
-            target_scale,
-        )
+        if self.view.continuous_pages:
+            self.view.update_page_in_scene_scaled(
+                page_idx, pixmap, rendered_scale, target_scale,
+            )
+        else:
+            target = getattr(self, '_single_page_render_target', None)
+            highlight = target[3] if target and target[0] == session_id and target[2] == page_idx else None
+            self.view.present_single_page_render(page_idx, pixmap, highlight_rect=highlight)
         self._page_quality_map(session_id, profile)[page_idx] = quality
+        # "Paint" here is the moment the pixmap is handed to the scene/view, not the screen repaint.
+        # Only a page the user can see counts: in continuous mode a prefetched page may paint first.
+        if self._page_is_on_screen(page_idx):
+            timeline.mark("first_sharp_paint" if quality == "high" else "first_low_paint")
         self._maybe_start_background_loading_after_render(session_id, page_idx, quality)
 
-    def _render_page_into_scene(self, session_id: str, page_idx: int, quality: str) -> bool:
+    def _render_page_into_scene(self, session_id: str, page_idx: int, quality: str,
+                                *, allow_raster: bool = True) -> bool:
+        if self._raster_quarantined(session_id, page_idx):
+            return False
         if (
             self.model.get_active_session_id() != session_id
             or not self.model.doc
@@ -1166,6 +1434,8 @@ class PDFController:
             effective_dpr,
         )
         if cached is None:
+            if not allow_raster:
+                return False
             pix = self.model.get_page_pixmap(
                 page_idx + 1,
                 rendered_scale * effective_dpr,
@@ -1200,6 +1470,10 @@ class PDFController:
             return False
         if self._render_revision(identity.session_id) != identity.revision:
             return False
+        if not self.view.continuous_pages:
+            target = getattr(self, '_single_page_render_target', None)
+            if not target or target[:3] != (identity.session_id, identity.generation, identity.page_index):
+                return False
         if identity.page_index < 0 or identity.page_index >= len(self.model.doc):
             return False
         if self._color_profile_for_session(identity.session_id) != identity.color_profile:
@@ -1215,6 +1489,76 @@ class PDFController:
             and abs(identity.device_pixel_ratio - effective_dpr) <= 1e-6
         )
 
+    def release_render_owner(self) -> None:
+        self._object_probe.cancel_all()
+        recent_probe = getattr(self, '_recent_probe', None)
+        if recent_probe is not None:
+            recent_probe.result.disconnect(self._recent_probe_result)
+            self._recent_probe = None
+        client = getattr(self, '_render_client', None)
+        owner = getattr(self, '_render_owner', None)
+        if client is not None and owner:
+            self._page_render_coordinator.cancel()
+            client.release_owner(owner)
+            self._render_owner = None
+
+    def _raster_quarantined(self, sid, page_idx) -> bool:
+        quarantined = getattr(self, '_raster_quarantine', set())
+        if not quarantined or not self.model.doc or not sid:
+            return False
+        if page_idx < 0 or page_idx >= len(self.model.doc):
+            return False
+        return (sid, self.model.doc.page_xref(page_idx)) in quarantined
+
+    def _release_render_session(self, sid) -> None:
+        client = getattr(self, '_render_client', None)
+        if client is not None:
+            client.release_document(self._render_owner, sid)
+        self._raster_quarantine = {key for key in getattr(self, '_raster_quarantine', set()) if key[0] != sid}
+        self._render_skips = {key for key in getattr(self, '_render_skips', set()) if key[0] != sid}
+
+    def _render_skip_key(self, sid, page_idx, quality):
+        return (sid, self._render_revision(sid), page_idx, quality,
+                self._render_scale_for_quality(float(self.view.scale), quality))
+
+    def _render_document_source(self, sid):
+        from src.render_worker.process_client import DocSource, FileRef
+
+        revision = self._render_revision(sid)
+        # D17: the source names one published revision; key, currency and bytes all come from it, so a later
+        # publication (also one that bumps no render revision) makes this source stale instead of serving the
+        # successor's bytes under this key.
+        published = self.model.published_revision()
+        watermark_source = getattr(self.model, 'get_print_watermarks', None)
+        watermarks = watermark_source() if callable(watermark_source) else []
+        frozen_overlays = json.dumps(watermarks, ensure_ascii=False, allow_nan=False,
+                                     separators=(',', ':')).encode('utf-8')
+
+        def is_current():
+            return bool(self.model.doc and self.model.get_active_session_id() == sid
+                        and self._render_revision(sid) == revision
+                        and self.model.published_revision() == published)
+
+        def snapshot():
+            if not is_current():
+                return None
+            read = self.capture_worker_snapshot()
+            return read.data if read.revision == published else None
+
+        file = None
+        if not watermarks and not self.model.session_has_unsaved_changes(sid):
+            meta = self.model.get_session_meta(sid) or {}
+            path = meta.get('saved_path') or meta.get('path')
+            if path:
+                try:
+                    stat = Path(path).stat()
+                    file = FileRef(str(path), stat.st_size, stat.st_mtime_ns, self.model.password)
+                except OSError:
+                    pass
+        # the child caches a loaded document by this key: it changes with the published revision
+        return DocSource(f'{sid}@{revision}#{published!r}', file, snapshot, is_current,
+                         watermarks_json=frozen_overlays)
+
     def _dispatch_page_render_request(
         self,
         session_id: str,
@@ -1222,6 +1566,8 @@ class PDFController:
         quality: str,
         gen: int,
     ) -> bool:
+        if self._raster_quarantined(session_id, page_idx):
+            return False
         if (
             self.model.get_active_session_id() != session_id
             or not self.model.doc
@@ -1229,7 +1575,7 @@ class PDFController:
             or page_idx >= len(self.model.doc)
         ):
             return False
-        if self.get_watermarks():
+        if self.get_watermarks() and getattr(self, '_render_client', None) is None:
             return False
         target_scale = max(0.1, float(self.view.scale))
         rendered_scale = self._render_scale_for_quality(target_scale, quality)
@@ -1248,10 +1594,17 @@ class PDFController:
         ):
             return False
         try:
-            snapshot_bytes = self.capture_worker_snapshot_bytes()
+            document = self._render_document_source(session_id) if getattr(self, '_render_client', None) else None
+            snapshot_bytes = None if document else self.capture_worker_snapshot_bytes()
         except Exception as exc:
             logger.warning("Unable to capture page-render snapshot: %s", exc)
             return False
+        view = None
+        if (quality == "high" and document is not None and document.watermarks_json == b'[]' and region_first_enabled()
+                and page_idx not in self._regions_asked(session_id, gen)):
+            view = self._first_region_box(session_id, page_idx, rendered_scale * effective_dpr)
+            if view is not None:
+                self._first_regions_asked = ((session_id, gen), self._regions_asked(session_id, gen) | {page_idx})
         self._page_render_coordinator.request(
             session_id=session_id,
             generation=gen,
@@ -1263,8 +1616,76 @@ class PDFController:
             color_profile=profile,
             device_pixel_ratio=effective_dpr,
             snapshot_bytes=snapshot_bytes,
+            document=document,
+            view=view,
         )
+        # A refusal (token None) already released the batch through ``_on_page_render_refused``;
+        # the caller sees the dispatch as handled.
         return True
+
+    def _regions_asked(self, session_id: str, gen: int) -> frozenset[int]:
+        """The pages whose visible part this render generation has asked for: once each, the full page comes next."""
+        key, pages = getattr(self, "_first_regions_asked", (None, frozenset()))
+        return pages if key == (session_id, gen) else frozenset()
+
+    def _region_first_order(self, session_id: str, gen: int, candidates: list[tuple[int, str]]) -> list[tuple[int, str]]:
+        """Page by page the preview and the visible part, then the full pages; the page with the most on screen leads,
+        so one slow page with a strip on screen does not hold back the page being read.  Prefetch stays last."""
+        asked = self._regions_asked(session_id, gen)
+        sizes = self._session_page_sizes(session_id)
+
+        def rank(candidate: tuple[int, str]) -> tuple[bool, bool, float]:
+            page_idx = candidate[0]
+            shown = self.view.visible_page_box(page_idx)
+            area = 0.0
+            if shown is not None and page_idx < len(sizes):
+                width, height = (side * float(self.view.scale) for side in sizes[page_idx])
+                area = max(0.0, min(width, shown[2]) - max(0.0, shown[0])) * max(0.0, min(height, shown[3]) - max(0.0, shown[1]))
+            return (area == 0.0, page_idx in asked, -area)
+
+        return sorted(candidates, key=rank)
+
+    def _page_raster_size(self, session_id: str, page_idx: int, scale: float) -> tuple[int, int]:
+        """Device pixels of the full page raster: MuPDF rounds outwards, a thousandth of a pixel aside."""
+        width, height = self._session_page_sizes(session_id)[page_idx]
+        return max(1, math.ceil(width * scale - 0.001)), max(1, math.ceil(height * scale - 0.001))
+
+    def _first_region_box(self, session_id: str, page_idx: int, scale: float) -> tuple[int, int, int, int] | None:
+        """Device pixels of the page's visible part and a margin; ``None`` = render the full page at once."""
+        if not self.view.continuous_pages:
+            return None
+        shown = self.view.visible_page_box(page_idx)
+        sizes = self._session_page_sizes(session_id)
+        if shown is None or page_idx >= len(sizes):
+            return None
+        dpr = self._render_device_pixel_ratio()
+        width, height = self._page_raster_size(session_id, page_idx, scale)
+        box = (max(0, math.floor(shown[0] * dpr) - REGION_MARGIN_PX), max(0, math.floor(shown[1] * dpr) - REGION_MARGIN_PX),
+               min(width, math.ceil(shown[2] * dpr) + REGION_MARGIN_PX),
+               min(height, math.ceil(shown[3] * dpr) + REGION_MARGIN_PX))
+        if box[0] >= box[2] or box[1] >= box[3] or 2 * (box[2] - box[0]) * (box[3] - box[1]) >= width * height:
+            return None
+        return box
+
+    def _on_page_render_refused(self, identity: PageRenderIdentity) -> None:
+        """Shutdown refused this request (from any dispatch path): no completion will ever arrive, so
+        release the visible-render batch and the paused thumbnails.  Idempotent."""
+        self._render_batch_pending_by_session[identity.session_id] = False
+        self._resume_thumbnails_after_visible_render(identity.session_id, identity.generation)
+
+    def _on_page_render_source_stale(self, identity: PageRenderIdentity) -> None:
+        """D29: the request is still wanted but its document source names an older published revision (a write the
+        render revision does not track: OCR text, a save).  Dispatch the same work again; the new source carries the
+        current stamp.  Continuous mode continues its batch (the page is still a candidate); single-page mode
+        re-dispatches its target page.  A repeat needs another publication, so this cannot spin."""
+        sid, gen = identity.session_id, identity.generation
+        if getattr(self.view, 'continuous_pages', True):
+            QTimer.singleShot(0, lambda: self._process_visible_render_batch(sid, gen))
+            return
+        target = getattr(self, '_single_page_render_target', None)
+        if target and target[:3] == (sid, gen, identity.page_index):
+            if not self._dispatch_page_render_request(sid, identity.page_index, identity.quality, gen):
+                self._on_page_render_refused(identity)
 
     def _consume_page_render_image(
         self,
@@ -1276,16 +1697,22 @@ class PDFController:
         pixmap = QPixmap.fromImage(image)
         if identity.device_pixel_ratio != 1.0:
             pixmap.setDevicePixelRatio(identity.device_pixel_ratio)
-        self._apply_page_render_pixmap(
-            identity.session_id,
-            identity.page_index,
-            identity.quality,
-            identity.color_profile,
-            identity.rendered_scale,
-            identity.target_scale,
-            identity.device_pixel_ratio,
-            pixmap,
-        )
+        if identity.view is not None:  # not the page's quality, not cached: the full page follows
+            dpr = identity.device_pixel_ratio
+            width, height = self._page_raster_size(identity.session_id, identity.page_index, identity.rendered_scale * dpr)
+            self.view.show_page_region(identity.page_index, pixmap, identity.view[0] / dpr, identity.view[1] / dpr,
+                                       (width / dpr, height / dpr))
+        else:
+            self._apply_page_render_pixmap(
+                identity.session_id,
+                identity.page_index,
+                identity.quality,
+                identity.color_profile,
+                identity.rendered_scale,
+                identity.target_scale,
+                identity.device_pixel_ratio,
+                pixmap,
+            )
         if self._render_batch_pending_by_session.get(identity.session_id):
             QTimer.singleShot(
                 0,
@@ -1302,17 +1729,48 @@ class PDFController:
     ) -> None:
         if not self._page_render_identity_matches(identity):
             return
+        from src.render_worker.outcomes import RenderTimedOut, RenderTransportLost
+
+        if isinstance(exc, (RenderTransportLost, RenderTimedOut)):
+            if isinstance(exc, RenderTransportLost):
+                key = (identity.session_id, self.model.doc.page_xref(identity.page_index))
+                first_failure = key not in self._raster_quarantine
+                self._raster_quarantine.add(key)
+                logger.warning('Raster worker lost; page quarantined: %d', identity.page_index + 1)
+                if first_failure:
+                    self._show_notice_feedback(f'第 {identity.page_index + 1} 頁渲染異常，已暫停此頁以保護程式；其他頁仍可使用。')
+            else:
+                skip = self._render_skip_key(identity.session_id, identity.page_index, identity.quality)
+                first_failure = skip not in self._render_skips
+                self._render_skips.add(skip)
+                if first_failure:
+                    self._notify_single_page_render_failure(identity, '渲染逾時')
+            QTimer.singleShot(0, lambda: self._process_visible_render_batch(identity.session_id, identity.generation))
+            return
         logger.warning(
             "Background page render failed for session=%s page=%s: %s",
             identity.session_id,
             identity.page_index + 1,
             exc,
         )
+        skip = self._render_skip_key(identity.session_id, identity.page_index, identity.quality)
+        if skip not in self._render_skips:
+            self._render_skips.add(skip)
+            self._notify_single_page_render_failure(identity, '渲染失敗')
         self._render_batch_pending_by_session[identity.session_id] = False
         self._resume_thumbnails_after_visible_render(
             identity.session_id,
             identity.generation,
         )
+
+    def _notify_single_page_render_failure(self, identity: PageRenderIdentity, reason: str) -> None:
+        # Single-page mode has no batch retry: without a message the page stays blank.
+        target = getattr(self, '_single_page_render_target', None)
+        if (getattr(self.view, 'continuous_pages', True) or not target or target[0] != identity.session_id
+                or target[2] != identity.page_index):
+            return
+        self._single_page_render_target = None
+        self._show_notice_feedback(f'第 {identity.page_index + 1} 頁{reason}，請稍後重試或切換頁面。')
 
     def _pause_thumbnails_for_visible_render(self, session_id: str) -> None:
         self._thumbnail_resume_pending_by_session.add(session_id)
@@ -1334,6 +1792,30 @@ class PDFController:
             return
         self._thumbnail_resume_pending_by_session.discard(session_id)
         self._schedule_thumbnail_batch(0, session_id, thumb_gen)
+
+    def _on_canvas_painted(self) -> None:
+        backend = getattr(self, '_render_client', None)
+        presented = getattr(backend, 'foreground_presented', None)
+        owner = getattr(self, '_render_owner', None)
+        if presented is None or owner is None or not self.model.doc:
+            return
+        session = self.model.get_active_session_id()
+        quality = self._page_quality_map(session, self._color_profile_for_session(session))
+        if not getattr(self.view, 'continuous_pages', True):
+            page = self.view.current_page
+            item = self.view._current_single_page_item(page)
+            if (quality.get(page) != 'high' or item is None or item.pixmap().isNull()
+                    or abs(self.view._single_page_render_scale - self.view.scale) > 1e-6
+                    or abs(item.pixmap().devicePixelRatio() - self._render_device_pixel_ratio()) > 1e-6):
+                return
+            presented(owner, f'{session}@{self._render_revision(session)}')
+            return
+        visible, _ = self._visible_render_targets()
+        if not visible or any(
+                quality.get(page) != 'high' or page >= len(self.view.page_items)
+                or self.view.page_items[page].pixmap().isNull() for page in visible):
+            return
+        presented(owner, f'{session}@{self._render_revision(session)}')
 
     def _visible_render_targets(self) -> tuple[list[int], list[int]]:
         if not self.view.page_items:
@@ -1367,7 +1849,9 @@ class PDFController:
                 immediate_page_idx
             )
             if current_quality not in {"low", "high"}:
-                self._render_page_into_scene(session_id, immediate_page_idx, "low")
+                allow_raster = getattr(self, '_render_client', None) is None
+                self._render_page_into_scene(session_id, immediate_page_idx, "low",
+                                             allow_raster=allow_raster)
         if self._render_batch_pending_by_session.get(session_id):
             return
         gen = self._next_render_gen(session_id)
@@ -1382,9 +1866,11 @@ class PDFController:
         if (
             self.model.get_active_session_id() != session_id
             or self._render_gen_by_session.get(session_id) != gen
-            or not self.model.doc
-            or not self.view.continuous_pages
         ):
+            # An obsolete timer must not clear the current generation's pending
+            # flag: that strands both prefetch and paused thumbnail resumption.
+            return
+        if not self.model.doc or not self.view.continuous_pages:
             self._render_batch_pending_by_session[session_id] = False
             return
         visible_pages, prefetch_pages = self._visible_render_targets()
@@ -1408,11 +1894,18 @@ class PDFController:
             if page_quality.get(page_idx) is None:
                 candidates.append((page_idx, "low"))
 
+        candidates = [(page, quality) for page, quality in candidates
+                      if not self._raster_quarantined(session_id, page)
+                      and self._render_skip_key(session_id, page, quality)
+                      not in getattr(self, '_render_skips', set())]
         if not candidates:
             self._render_batch_pending_by_session[session_id] = False
             self._resume_thumbnails_after_visible_render(session_id, gen)
             return
 
+        if (region_first_enabled() and getattr(self, '_render_client', None) is not None
+                and not self.get_watermarks()):
+            candidates = self._region_first_order(session_id, gen, candidates)
         page_idx, quality = candidates[0]
         if self._dispatch_page_render_request(session_id, page_idx, quality, gen):
             return
@@ -1496,7 +1989,9 @@ class PDFController:
             snapshot = snapshots[active_session_id]
             self._render_active_session(initial_page_idx=snapshot.current_page)
             QTimer.singleShot(0, lambda snap=snapshot: self._restore_active_fullscreen_anchor(snap))
-            QTimer.singleShot(180, lambda snap=snapshot: self._restore_active_fullscreen_anchor(snap))
+            _later_while_view_lives(
+                self.view, 180, lambda snap=snapshot: self._restore_active_fullscreen_anchor(snap)
+            )
         self._fullscreen_session_snapshots.clear()
 
     def toggle_fullscreen(self) -> None:
@@ -1515,8 +2010,23 @@ class PDFController:
             return
         self._schedule_visible_render(session_id)
 
+    def _on_render_pixel_ratio_changed(self) -> None:
+        if not self.model.doc:
+            return
+        sid = self.model.get_active_session_id()
+        self._cancel_page_render_for_session(sid)
+        qualities = self._page_quality_map(sid, self._color_profile_for_session(sid))
+        for page, quality in tuple(qualities.items()):
+            if quality == 'high':
+                qualities[page] = 'low'  # Keep pixels as preview, not current DPR high.
+        if self.view.continuous_pages:
+            self._schedule_visible_render(sid)
+        elif getattr(self, '_render_client', None) is not None:
+            self.show_page(self.view.current_page)
+
     def _reset_empty_ui(self) -> None:
         self.annotations = []
+        self._thumbnail_list_session = None
         self._clear_lost_session_notice()
         self.view.clear_document_tabs()
         self.view.reset_document_view()
@@ -1538,6 +2048,9 @@ class PDFController:
             return
         self._clear_lost_session_notice()
         self.view.ensure_heavy_panels_initialized()
+        # B7 drafts 5 (D32): the scene is rebuilt for the session that is active now; a vector selection it held
+        # (kept per session in the model) is not redrawn, so it is dropped in model and view.
+        self._invalidate_vector_selection()
 
         state = self._get_ui_state(sid)
         profile = self._resolve_session_profile(sid)
@@ -1556,15 +2069,31 @@ class PDFController:
         self._page_quality_map(sid, profile).clear()
         self._session_page_sizes(sid)
         self.view.initialize_continuous_placeholders(self._page_sizes_by_session[sid], state.scale, initial_page_idx)
-        self.view.set_thumbnail_placeholders(len(self.model.doc))
+        # Same session re-rendered (leaving F5, closing a background tab) with
+        # its thumbnail pass finished: keep the list instead of re-rendering
+        # every thumbnail (PITFALLS "Same-session re-render reset the finished
+        # thumbnails").  A tab switch always repopulates the shared list.
+        keep_thumbnails = self._thumbnail_list_complete_for(sid)
+        if not keep_thumbnails:
+            self.view.set_thumbnail_placeholders(len(self.model.doc))
+            self._thumbnail_list_session = sid
         self.view.apply_search_ui_state(state.search_state)
         self._apply_session_mode(self._global_mode)
         self._update_undo_redo_tooltips()
         self.load_toc()
 
         gen = self._next_load_gen(sid)
+        if keep_thumbnails:
+            # The new thumbnail generation starts out complete.
+            self._thumbnail_progress()[sid] = (
+                self._thumb_gen_by_session[sid],
+                self._render_revision(sid),
+                len(self.model.doc),
+                len(self.model.doc),
+            )
         self._schedule_visible_render(sid, immediate_page_idx=initial_page_idx)
-        QTimer.singleShot(
+        _later_while_view_lives(
+            self.view,
             OPEN_BACKGROUND_FALLBACK_MS,
             lambda sid=sid, load_gen=gen: self._start_open_background_loading_if_current(sid, load_gen),
         )
@@ -1641,11 +2170,18 @@ class PDFController:
         return bool(finalize(save=save))
 
     def _switch_to_session_id(self, session_id: str) -> None:
+        if self._transaction_holds_document():  # G1: never change the active session inside a transaction (the tab bar may already show B)
+            self._refuse_busy("switch_session")
+            self._refresh_document_tabs()
+            return
         active = self.model.get_active_session_id()
         if active == session_id:
             self._refresh_document_tabs()
             return
         self._finalize_inline_editor_before_session_change()
+        # B7 drafts 5 (D32): a session switch is a vector intent (the pending scan is cancelled) and drops the
+        # departing session's selection; the arriving one's is dropped by _render_active_session.
+        self._invalidate_vector_selection()
         # In-flight readers are bound to the departing session.
         self._thumbnail_coordinator.cancel(active)
         self._cancel_page_render_for_session(active)
@@ -1657,6 +2193,10 @@ class PDFController:
         self._render_active_session(initial_page_idx=state.current_page)
 
     def open_pdf(self, path: str):
+        if self._transaction_holds_document():
+            self._refuse_busy("open_pdf")
+            return None
+        timeline.mark("open_pdf_begin")
         self.activate()
         existing_sid = self.model.find_session_by_path(path)
         if existing_sid:
@@ -1816,7 +2356,9 @@ class PDFController:
         self._deferred_session_activation_draining = True
         try:
             while queue:
-                if self._session_activation_blocked():
+                if self._session_activation_blocked() or self._transaction_holds_document():
+                    # A modal, or a write transaction in flight: keep the head of the FIFO and let one shared
+                    # retry come back, so a later arrival can never overtake an earlier one.
                     self._schedule_deferred_session_activation_retry()
                     return
                 callback = queue.pop(0)
@@ -1836,7 +2378,7 @@ class PDFController:
             self._deferred_session_activation_retry_armed = False
             self._drain_deferred_session_activations()
 
-        QTimer.singleShot(DEFERRED_SESSION_ACTIVATION_RETRY_MS, _retry)
+        _later_while_view_lives(self.view, DEFERRED_SESSION_ACTIVATION_RETRY_MS, _retry)
 
     def start_merge_pdfs(self) -> None:
         active_sid = self.model.get_active_session_id()
@@ -1930,9 +2472,17 @@ class PDFController:
         # The result becomes the live (unbaked) document: the watermark list follows
         # its pages through ``page_origins`` instead of being drawn into the copy
         # (F17-COH-3 / F17-COH-4).
+        encrypted_sources: list[bool] = []
         merged_doc, page_origins = self.model.compose_merged_document_with_origins(
-            ordered_sources, keep_encryption=keep, bake_watermarks=False
+            ordered_sources,
+            keep_encryption=keep,
+            bake_watermarks=False,
+            on_encrypted_source=lambda: encrypted_sources.append(True),
         )
+        if encrypted_sources:
+            # B7 drafts 6b (design 2.4, B-3): this merge MUTATES the session, so the session is tainted before the
+            # result is installed (the compose itself only reports: save_ordered_sources_as_new shares it).
+            self.model.note_encrypted_content()
         try:
             # Through the model's native-sink serializer (H10-2 Part B), and in
             # memory: the merge may hold pages decrypted from encrypted sources.
@@ -2002,6 +2552,7 @@ class PDFController:
         if self._has_active_optimize_submission():
             self._show_optimize_progress_dialog("正在最佳化 PDF 副本...")
             return
+        refuse_lossy_rewrite(self.model.doc)  # before the dialogs
 
         meta = self.model.get_session_meta(active_sid) or {}
         source_path = meta.get("path") or "optimized.pdf"
@@ -2112,9 +2663,13 @@ class PDFController:
         # Background scene/index batches for the active tab can dominate large-PDF optimize latency.
         # The worker calls `PDFModel.save_optimized_copy(...)` (facade); optimizer internals live in `model/pdf_optimizer.py`.
         self._optimize_paused_session_id = session_id or self.model.get_active_session_id()
-        source = pdf_optimizer.capture_optimize_source(
-            self.model, self._optimize_paused_session_id
-        )
+        try:
+            source = pdf_optimizer.capture_optimize_source(
+                self.model, self._optimize_paused_session_id
+            )
+        except EncryptedRewriteError:
+            self._optimize_paused_session_id = None
+            raise
         accepted, credentials = self._prompt_optimize_output_credentials(source)
         if not accepted:
             self._optimize_paused_session_id = None
@@ -2127,21 +2682,27 @@ class PDFController:
             source=source,
             credentials=credentials,
         )
-        thread = QThread(self.view)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _OptimizePdfCopyWorker(self.model, request)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.succeeded.connect(bridge.forward_succeeded)
         worker.failed.connect(bridge.forward_failed)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
+        retirement = retire_worker_with(thread, worker)
         thread.finished.connect(bridge.notify_thread_finished)
-        thread.finished.connect(thread.deleteLater)
+        # The copy worker has no cooperative cancel (a close is vetoed while it runs); the quit
+        # gate waits for it within its ceiling.  ``dispose=True``: the registry deletes the exited
+        # thread (no ``finished -> deleteLater``).
+        if not get_registry().start_owned(thread, None, dispose=True):
+            retirement.release()
+            # Shutdown began: nothing started, no busy UI or dialog was set up.
+            self._optimize_paused_session_id = None
+            return
         self._optimize_thread = thread
         self._optimize_worker = worker
         self._set_optimize_ui_busy(True)
         self._show_optimize_progress_dialog("正在最佳化 PDF 副本...")
-        thread.start()
 
     @staticmethod
     def _format_size_units(size_bytes: int) -> str:
@@ -2175,7 +2736,7 @@ class PDFController:
         QMessageBox.information(
             self.view,
             "最佳化完成",
-            (
+            plain_text(
                 f"已建立最佳化副本:\n{result.output_path}\n\n"
                 f"原始大小: {original_size}\n"
                 f"最佳大小: {optimized_size}\n"
@@ -2202,6 +2763,7 @@ class PDFController:
             self.view.close()
 
     def on_tab_changed(self, index: int):
+        self._object_probe.cancel_all()
         sid = self.model.get_session_id_by_index(index)
         if not sid:
             return
@@ -2232,7 +2794,9 @@ class PDFController:
         if not coordinator.wait_for_done(SAVE_READER_JOIN_TIMEOUT_MS):
             logger.warning("thumbnail worker still running at save time; saving anyway")
         try:
-            yield
+            client = getattr(self, '_render_client', None)
+            with client.path_loads_held(SAVE_READER_JOIN_TIMEOUT_MS) if client else contextlib.nullcontext():
+                yield
         finally:
             if interrupted and resume_thumbnails:
                 sid = self.model.get_active_session_id()
@@ -2297,8 +2861,8 @@ class PDFController:
         editor with CLOSE_DISCARD."""
         msg_box = QMessageBox(self.view)
         msg_box.setWindowTitle("無法套用的文字編輯")
-        msg_box.setText(f"編輯框內的文字無法套用（{reason_text}）；關閉將捨棄這段輸入。")
-        msg_box.setInformativeText(f"{scope_text}取消將保留編輯框不關閉。快捷鍵：N=捨棄，Esc=取消。")
+        msg_box.setText(plain_text(f"編輯框內的文字無法套用（{reason_text}）；關閉將捨棄這段輸入。"))
+        msg_box.setInformativeText(plain_text(f"{scope_text}取消將保留編輯框不關閉。快捷鍵：N=捨棄，Esc=取消。"))
         discard_btn = msg_box.addButton("捨棄並關閉", QMessageBox.DestructiveRole)
         cancel_btn = msg_box.addButton("取消", QMessageBox.RejectRole)
         msg_box.setDefaultButton(cancel_btn)
@@ -2317,8 +2881,10 @@ class PDFController:
         name = self._session_display_name(session_id)
         msg_box = QMessageBox(self.view)
         msg_box.setWindowTitle("分頁已中斷")
-        msg_box.setText(f"分頁「{name}」已中斷，無法再儲存。")
-        msg_box.setInformativeText(f"{error}\n\n取消將保留分頁不關閉。" if error else "取消將保留分頁不關閉。")
+        msg_box.setText(plain_text(f"分頁「{name}」已中斷，無法再儲存。"))
+        msg_box.setInformativeText(
+            plain_text(f"{error}\n\n取消將保留分頁不關閉。" if error else "取消將保留分頁不關閉。")
+        )
         save_btn = msg_box.addButton("另存暫存副本", QMessageBox.AcceptRole)
         discard_btn = msg_box.addButton("放棄並關閉", QMessageBox.DestructiveRole)
         cancel_btn = msg_box.addButton("取消", QMessageBox.RejectRole)
@@ -2364,7 +2930,7 @@ class PDFController:
             text = f"已放棄此分頁。尚未儲存的編輯仍保留於暫存副本，結束程式後才會刪除：{lost[0][1].recovery_path}"
         else:
             text = f"已放棄這些分頁。尚未儲存的編輯仍保留於暫存副本，結束程式後才會刪除：\n{self._recovery_path_lines(lost)}"
-        QMessageBox.information(self.view, "暫存副本仍保留", text)
+        QMessageBox.information(self.view, "暫存副本仍保留", plain_text(text))
 
     @staticmethod
     def _recovery_path_lines(lost: list[tuple[str, SaveRecoveryError]]) -> str:
@@ -2391,13 +2957,13 @@ class PDFController:
         msg_box = QMessageBox(self.view)
         msg_box.setWindowTitle("未儲存的變更")
         if editor_input:
-            msg_box.setText(f"分頁「{name}」有尚未套用的文字編輯或未儲存的變更，是否要儲存？")
+            msg_box.setText(plain_text(f"分頁「{name}」有尚未套用的文字編輯或未儲存的變更，是否要儲存？"))
         else:
-            msg_box.setText(f"分頁「{name}」有未儲存的變更，是否要儲存？")
+            msg_box.setText(plain_text(f"分頁「{name}」有未儲存的變更，是否要儲存？"))
         informative = "取消將保留分頁不關閉。快捷鍵：Y=儲存，N=放棄，Esc=取消。"
         if refusal_text is not None:
             informative = f"「儲存後關閉」會先捨棄編輯框內無法套用的文字，再儲存文件。{informative}"
-        msg_box.setInformativeText(informative)
+        msg_box.setInformativeText(plain_text(informative))
         save_btn = msg_box.addButton("儲存後關閉", QMessageBox.AcceptRole)
         discard_btn = msg_box.addButton("放棄變更", QMessageBox.DestructiveRole)
         cancel_btn = msg_box.addButton("取消", QMessageBox.RejectRole)
@@ -2430,7 +2996,49 @@ class PDFController:
     def set_session_handoff_callback(self, callback) -> None:
         self._session_handoff_callback = callback
 
+    def adopt_transferred_session(self, payload: SessionTransferPayload) -> bool:
+        """Take a tab dragged in from another window as this window's active tab.
+
+        ``False`` leaves this window unchanged and the sender keeps its tab: a
+        file already open here is refused (two sessions would share one path
+        lock and one path entry), as is a snapshot the model cannot import.
+        """
+        if self._transaction_holds_document():  # before the editor or the readers of this window are touched
+            self._refuse_busy("adopt_transferred_session")
+            return False
+        source_path = str(payload.source_path or "")
+        if source_path and self.model.find_session_by_path(source_path):
+            show_error(self.view, "這份文件已在此視窗開啟，無法再移入一份。")
+            return False
+        active = self.model.get_active_session_id()
+        if active:
+            # The same teardown as a tab switch: the departing session's
+            # editor and in-flight readers end before the new tab activates.
+            self._finalize_inline_editor_before_session_change()
+            self._thumbnail_coordinator.cancel(active)
+            self._cancel_page_render_for_session(active)
+            self._cancel_search()
+            self._capture_current_ui_state()
+        try:
+            session_id = self.model.import_session_transfer(payload)
+        except Exception as exc:
+            logger.error("Moving the tab into this window failed: %s", exc)
+            show_error(self.view, f"無法把分頁移入此視窗：{exc}")
+            if active:
+                self._render_active_session(initial_page_idx=self._get_ui_state(active).current_page)
+            return False
+        state = self._get_ui_state(session_id)
+        state.current_page = max(0, min(int(payload.current_page), len(self.model.doc) - 1))
+        state.scale = payload.scale
+        state.color_profile = payload.color_profile
+        self._refresh_document_tabs()
+        self._render_active_session(initial_page_idx=state.current_page)
+        return True
+
     def detach_document_session(self, session_id: str, global_pos: object) -> None:
+        if self._transaction_holds_document():
+            self._refuse_busy("detach_document_session")
+            return
         callback = self._session_handoff_callback
         if not callable(callback) or session_id not in self.model.session_ids:
             return
@@ -2462,6 +3070,7 @@ class PDFController:
         self._cancel_page_render_for_session(session_id)
         self.cancel_ocr()
         self._cancel_search()
+        self._release_render_session(session_id)
         self.model.close_session(session_id)
         if self._worker_snapshot_cache and self._worker_snapshot_cache[0] == session_id:
             self._invalidate_worker_snapshot_cache()
@@ -2478,6 +3087,7 @@ class PDFController:
             "_open_priority_page_by_session",
             "_background_loading_started_by_session",
             "_render_batch_pending_by_session",
+            "_thumb_progress_by_session",
         ):
             getattr(self, mapping_name, {}).pop(session_id, None)
         self._thumbnail_resume_pending_by_session.discard(session_id)
@@ -2489,7 +3099,21 @@ class PDFController:
         else:
             self._reset_empty_ui()
 
+    def retire_background(self) -> None:
+        """Non-blocking: this controller's window is going away (accepted close, promotion).  Its
+        stream-verification, search and OCR workers are cancelled (a cancelled search or OCR is also
+        dropped before the model closes); every started thread is in the worker registry, which the
+        application quit gate waits on until it has finished."""
+        self._object_probe.retire()
+        for cancel in (self._cancel_search, self.cancel_ocr):
+            try:
+                cancel()
+            except Exception:
+                logger.warning("retire_background: %s failed", getattr(cancel, "__name__", cancel),
+                               exc_info=True)
+
     def on_tab_close_requested(self, index: int):
+        self._object_probe.cancel_all()
         sid = self.model.get_session_id_by_index(index)
         if not sid:
             return
@@ -2512,6 +3136,7 @@ class PDFController:
         self._cancel_search()
         if sid == self.model.get_active_session_id():
             self._capture_current_ui_state()
+        self._release_render_session(sid)
         self.model.close_session(sid)
         # R4-03 fix: release the departing session's decrypted worker-snapshot bytes.
         # The cache holds a full doc.tobytes() (plaintext for an encrypted doc); leaving
@@ -2523,6 +3148,7 @@ class PDFController:
         self._fullscreen_session_snapshots.pop(sid, None)
         self._load_gen_by_session.pop(sid, None)
         self._thumb_gen_by_session.pop(sid, None)
+        getattr(self, "_thumb_progress_by_session", {}).pop(sid, None)
         getattr(self, "_render_gen_by_session", {}).pop(sid, None)
         getattr(self, "_render_revision_by_session", {}).pop(sid, None)
         getattr(self, "_page_render_quality_by_session", {}).pop(sid, None)
@@ -2621,8 +3247,13 @@ class PDFController:
             # 無路徑時改為另存，讓使用者選路徑
             self.view._save_as()
             return
+        level = self.model.save_garbage_level
         if self._save_active_document_to(path, "儲存失敗"):
-            QMessageBox.information(self.view, "儲存完成", f"已儲存至：{path}")
+            QMessageBox.information(
+                self.view,
+                "儲存完成",
+                plain_text(f"已儲存至：{path}\n(已使用 level {level} 清理；若要檔案更小，請使用最佳化功能)"),
+            )
 
     def _save_with_signature_consent(
         self, save: Callable[..., None], session_id: str | None = None
@@ -2641,16 +3272,58 @@ class PDFController:
         usually NOT the visible tab, and File > Save As acts on the active tab
         (F12-DLG-1).
         """
+        sid = session_id or self.model.get_active_session_id()
+        thumbnails_owed = self._thumbnail_rows_owed_after_save(sid)
+        saved = False
         try:
-            save()
+            try:
+                save()
+                saved = True
+                return True
+            except SignatureWouldBreakError as exc:
+                logger.warning("簽署文件無法以附加方式儲存，詢問使用者: %s", exc)
+                if not self._confirm_signature_loss(exc, session_id):
+                    logger.info("使用者取消儲存以保留數位簽章: %s", exc.path)
+                    return False
+            except SignatureStateUnknown as exc:
+                # Refused before any write (F16).  The way out is the same
+                # consent: one full revision, no replaced content kept, and a
+                # signature -- if the document has one -- stops verifying.
+                logger.warning("無法判定簽章狀態，詢問使用者: %s", exc)
+                if not self._confirm_unknown_signature_state(session_id):
+                    logger.info("使用者取消儲存（簽章狀態不明）")
+                    return False
+            save(allow_signature_loss=True)
+            saved = True
             return True
-        except SignatureWouldBreakError as exc:
-            logger.warning("簽署文件無法以附加方式儲存，詢問使用者: %s", exc)
-            if not self._confirm_signature_loss(exc, session_id):
-                logger.info("使用者取消儲存以保留數位簽章: %s", exc.path)
-                return False
-        save(allow_signature_loss=True)
-        return True
+        finally:
+            # A secure save may renumber the live document: no xref held from
+            # before it may outlive it (CF5).  Also after a failure, which may
+            # already have installed the rewritten handle.
+            self._refresh_annotations_if_renumbered()
+            # Save maintenance may change the live source even if writing fails.
+            # Invalidate monotonically before the enclosing reader guard resumes
+            # thumbnails. A consent refusal is conservatively invalidated too.
+            if sid:
+                self._bump_render_revision(sid)
+                if saved:
+                    self._keep_thumbnails_over_save(sid, thumbnails_owed)
+                if (sid == self.model.get_active_session_id() and self.model.doc
+                        and getattr(self, '_page_render_coordinator', None) is not None):
+                    # Cancellation cleared the pending batch. Queue current
+                    # pixels even after failed writes or declined consent;
+                    # do not wait for another scroll/zoom to repair the view.
+                    if self.view.continuous_pages:
+                        self._schedule_visible_render(sid)
+                    elif getattr(self, '_render_client', None) is not None:
+                        gen = self._render_gen_by_session.get(sid)
+                        QTimer.singleShot(0, lambda sid=sid, gen=gen: self._resume_single_page_after_save(sid, gen))
+
+    def _resume_single_page_after_save(self, sid: str, generation: int) -> None:
+        if (self.model.get_active_session_id() == sid and self.model.doc
+                and self._render_gen_by_session.get(sid) == generation
+                and not self.view.continuous_pages):
+            self.show_page(self.view.current_page)
 
     _SIGNATURE_LOSS_REASON_TEXT: dict[str, str] = {
         "secure_latch": "本次的編輯（例如刪除頁面或物件、修改書籤或文件資訊）必須完整重寫檔案，以清除舊內容。",
@@ -2708,6 +3381,23 @@ class PDFController:
         text, informative = self._signature_loss_texts(exc, name, other_tab)
         return confirm_signature_loss(self.view, text, informative)
 
+    def _confirm_unknown_signature_state(self, session_id: str | None = None) -> bool:
+        """``True`` when the user chose the full rewrite of a document whose
+        signature state cannot be determined (default and Esc: cancel)."""
+        name, other_tab = self._signature_document_name(session_id)
+        subject = f"文件「{name}」" if name else "此文件"
+        text = (
+            f"無法判定{subject}是否含有數位簽章（表單欄位結構損毀或無法讀取）。\n"
+            "若繼續儲存，檔案會完整重寫：已取代或刪除的內容不會殘留在檔案中；"
+            "但文件若其實含有數位簽章，簽章將失效（無法再通過驗證）。"
+        )
+        switch = f"切換到「{name}」分頁，" if name and other_tab else ""
+        informative = (
+            f"如要保留原檔不變，請按「取消」。若需要保留簽章，請{switch}"
+            "用原本簽署的軟體檢查或修復此檔案後再編輯。"
+        )
+        return confirm_signature_loss(self.view, text, informative)
+
     @staticmethod
     def _save_failure_text(prefix: str, exc: Exception) -> str:
         """Modal text for a failed save.
@@ -2717,7 +3407,7 @@ class PDFController:
         unsaved edits were kept), so it is shown as written, without the
         generic prefix that would read like an ordinary failed save.
         """
-        if isinstance(exc, (SaveRecoveryError, SourceChangedOnDiskError, DamagedSessionSaveError)):
+        if isinstance(exc, (SaveRecoveryError, SourceChangedOnDiskError, DamagedSessionSaveError, EncryptedRewriteError)):
             # SourceChangedOnDiskError: the save was refused, nothing written;
             # the message says why and that Save As is the way out (F10-FS-1).
             # DamagedSessionSaveError: same, for a session whose failed edit
@@ -2935,6 +3625,556 @@ class PDFController:
     def get_object_info_at_point(self, page: int, point: fitz.Point):
         return self.model.get_object_info_at_point(page, point)
 
+    def lookup_object_at_point(self, page: int, point: fitz.Point, page_input=None):
+        """Non-blocking point lookup for the GUI (H14, H15): a cold table analysis answers
+        ``OBJECT_LOOKUP_PENDING`` and starts the background job.  ``page_input`` is a caller's
+        input for this page and moment; inside a tables delivery the coordinator's is used (A6.2)."""
+        # One lazy scratch copy of the page per click: the model's lookup and the job request share
+        # it, and an image hit never builds it.
+        resolving = self._resolving_input
+        if (
+            page_input is None
+            and resolving is not None
+            and resolving[0] == int(page)
+            and self.model.content_revision == resolving[2]  # recheck at use: a callback may have edited
+        ):
+            page_input = resolving[1]
+        page_input =table_objects.page_input_for(self.model, page, page_input)
+        # The same for the page's scan set: its walk decodes and hashes every content stream, so the
+        # lookup, the pending test and the job request share one.
+        scan_input = self._image_scan_input(page)
+        if self._object_status_message == _SCAN_LIMITED_TEXT:
+            self._set_object_status(None)  # the last click's limit text ends with that click
+        before = self._object_status_message
+        result = self._lookup_object_at_point(page, point, page_input, scan_input)
+        now = self._object_status_message
+        if self._image_scan_failure_reason(page, scan_input) == INLINE_REFUSED and (
+            now is None or now == before or now in (_TABLES_LOOKUP_TEXT, _SCAN_LOOKUP_TEXT, _TABLES_REFUSED_TEXT)
+        ) and (
+            result is None
+            or isinstance(result, ObjectLookupPending)
+            or getattr(result, "object_kind", None) in ("native_image", "image")
+        ):
+            # F3: the page's scan set was refused in-process, so no scanned image can be hit and
+            # every image edit is refused; say why at the click (after the pending text) instead of
+            # only when an edit is refused.
+            self._set_object_status(_SCAN_LIMITED_TEXT)
+        return result
+
+    def _lookup_object_at_point(self, page: int, point: fitz.Point, page_input, scan_input):
+        info = self.model.get_object_info_at_point(
+            page, point, blocking=False, page_input=page_input, scan_input=scan_input
+        )
+        if isinstance(info, ObjectLookupPending) and not object_probe_platform.contained_probe_supported():
+            # Tables need the contained child: say so, start nothing, and answer "no object" so the
+            # view stores no pending click (images never get here: their jobs are empty).
+            self._set_object_status(_OBJECT_UNSUPPORTED_TEXT)
+            return None
+        if isinstance(info, ObjectLookupPending):
+            if self._image_scan_jobs(page, scan_input):
+                waiting = self._request_with_status(
+                    "scan",
+                    _SCAN_LOOKUP_TEXT,
+                    lambda: self._object_probe.request_image_scan(page, scan_input),
+                )
+            else:
+                waiting = self._request_with_status(
+                    "tables", _TABLES_LOOKUP_TEXT, lambda: self._object_probe.request_tables(page, page_input=page_input)
+                )
+            if not waiting:
+                # The request was refused or answered inside itself (P2): no job of this click is
+                # left, so answer "no object" and the view stores no pending click.
+                return None
+        return info
+
+    def _request_with_status(self, kind: str, pending_text: str, request) -> bool:
+        """Set the pending text BEFORE the request: the runner may answer inside it (no headroom, a
+        refused start), and that failure text must not be overwritten.  When no job of ``kind`` is
+        left afterwards (nothing was started, or it already ended), no pending text stays.  Returns
+        whether a job of ``kind`` is still waiting."""
+        self._set_object_status(pending_text)
+        request()
+        if not self._object_probe.has_pending(kind) and self._object_status_message in _PENDING_TEXTS[kind]:
+            self._set_object_status(None)
+            self._drop_pending_object_click()
+        return self._object_probe.has_pending(kind)
+
+    def _image_scan_input(self, page_num: int):
+        """The model's one lazy scan set of the page for a single click or check (``None`` for a
+        model without the entry: its other scan calls then build their own)."""
+        make = getattr(self.model, "image_scan_input", None)
+        return make(page_num) if callable(make) else None
+
+    def _image_scan_jobs(self, page_num: int, scan_input=None) -> list:
+        """The model's pending image scans for the page (none for a model without the entry)."""
+        jobs = getattr(self.model, "image_scan_jobs", None)
+        return jobs(page_num, scan_input) if callable(jobs) else []
+
+    def _image_scan_failed(self, page_num: int, scan_input=None) -> bool:
+        """True when the page's image scan failed in the child (none for a model without the entry)."""
+        failed = getattr(self.model, "image_scan_failed", None)
+        return bool(failed(page_num, scan_input)) if callable(failed) else False
+
+    def _image_scan_failure_reason(self, page_num: int, scan_input=None) -> str | None:
+        """The status recorded with the page's scan failure (none for a model without the entry)."""
+        reason = getattr(self.model, "image_scan_failure_reason", None)
+        return reason(page_num, scan_input) if callable(reason) else None
+
+    def object_op_ready(self, page_nums, kinds) -> bool:
+        """False (and the job started) when an edit touches a table or an image on a page whose
+        analysis is cold: the edit is refused, never queued or replayed (H14)."""
+        inputs: dict[int, table_objects.PageInput] = {}  # one copy per page, not per table
+        scans: dict[int, object] = {}  # one scan set per page, not per image
+        for page, kind in zip(page_nums, kinds):
+            scan_input = None
+            if kind in ("native_image", "image"):
+                if int(page) not in scans:
+                    scans[int(page)] = self._image_scan_input(int(page))
+                scan_input = scans[int(page)]
+            if kind in ("native_image", "image") and self._image_scan_failed(int(page), scan_input):
+                # Only a recorded resource_limited may name the cause (D2); any other status is neutral.
+                resource_limited = self._image_scan_failure_reason(int(page), scan_input) in ("resource_limited", INLINE_REFUSED)
+                self._set_object_status(
+                    _SCAN_LIMITED_TEXT if resource_limited else _scan_failed_text(int(page))
+                )
+                return False
+            if kind in ("native_image", "image") and self._image_scan_jobs(int(page), scan_input):
+                self._request_with_status(
+                    "scan",
+                    _SCAN_REFUSED_TEXT,
+                    lambda page=page, scan_input=scan_input: self._object_probe.request_image_scan(
+                        int(page), scan_input
+                    ),
+                )
+                return False
+            if kind != table_objects.TABLE_OBJECT_KIND:
+                continue
+            page_input = inputs.setdefault(int(page), table_objects.PageInput(self.model, int(page)))
+            if table_objects.table_analysis_failed(self.model, int(page), page_input):
+                self._set_object_status("此頁的表格分析未完成，無法操作表格")
+                return False
+            if table_objects.cached_table_rects(self.model, int(page), page_input) is None:
+                if not object_probe_platform.contained_probe_supported():
+                    self._set_object_status(_OBJECT_UNSUPPORTED_TEXT)
+                    return False
+                self._request_with_status(
+                    "tables",
+                    _TABLES_REFUSED_TEXT,
+                    lambda page=page, page_input=page_input: self._object_probe.request_tables(
+                        int(page), page_input=page_input
+                    ),
+                )
+                return False
+        return True
+
+    _object_status_message: str | None = None
+
+    def _set_object_status(self, message: str | None) -> None:
+        """The one writer of the object status.  When the object status ends while a gesture still
+        waits for a text job, the text-pending message resumes (the bar has one owner at a time)."""
+        self._object_status_message = message
+        shown = message
+        if message is None and self._text_clicks:
+            self._text_status_message = _TEXT_PENDING_TEXT
+            shown = _TEXT_PENDING_TEXT
+        if hasattr(self.view, "set_status_bar_override_message"):
+            self.view.set_status_bar_override_message(shown)
+
+    def _on_object_tables_ready(self, page_num: int) -> None:
+        # First thing: take the delivery's input (one use) before anything else can see it.
+        delivered = self._object_probe.take_delivery_input(page_num)
+        if self._object_status_message in (_TABLES_LOOKUP_TEXT, _TABLES_REFUSED_TEXT) and not (
+            self._object_probe.has_pending("tables", other_than_page=int(page_num))
+        ):
+            self._set_object_status(None)  # not another text, nor the pending text of another page's job
+        resolve = getattr(self.view, "resolve_pending_object_click", None)
+        if callable(resolve):
+            outer = self._resolving_input
+            self._resolving_input = None if delivered is None else (int(page_num), delivered[0], delivered[1])
+            try:
+                resolve(int(page_num))
+            finally:
+                self._resolving_input = outer
+
+    def _on_object_image_scan_ready(self, page_num: int) -> None:
+        # READY first: the resolved click may set its own status (a tables pending text, a
+        # synchronous failure), which then replaces it.
+        message = "此頁影像分析完成，可以操作了"
+        self._set_object_status(message)
+        resolve = getattr(self.view, "resolve_pending_object_click", None)
+        if callable(resolve):
+            resolve(int(page_num))
+
+        def clear_if_unchanged() -> None:
+            if self._object_status_message == message:
+                try:
+                    self._set_object_status(None)
+                except RuntimeError:  # the view is gone
+                    pass
+
+        _later_while_view_lives(self.view, 4000, clear_if_unchanged)
+
+    def _on_object_probe_failed(self, kind: str, page_num: int, reason: str) -> None:
+        if kind == "text":
+            self._on_text_probe_failed(page_num)
+            return
+        scan = kind == "scan"
+        if reason == "resource_limited":
+            message = _SCAN_LIMITED_TEXT if scan else _TABLES_LIMITED_TEXT
+        elif reason == "no_headroom":
+            message = _SCAN_HEADROOM_TEXT if scan else _TABLES_HEADROOM_TEXT
+        elif reason == "unsupported_platform":
+            message = _OBJECT_UNSUPPORTED_TEXT
+        else:
+            message = _scan_failed_text(page_num)
+        self._set_object_status(message)
+        self._drop_pending_object_click(page_num)
+
+    def _drop_pending_object_click(self, page_num: int | None = None) -> None:
+        """Drop the view's pending click; with ``page_num`` only the click waiting on that page, so
+        the late end of one page's job never cancels the newer click of another page."""
+        drop = getattr(self.view, "drop_pending_object_click", None)
+        if callable(drop):
+            if page_num is None:
+                drop()
+            else:
+                drop(int(page_num))
+
+    def _on_object_probe_dropped(self, kind: str, page_num: int) -> None:
+        """A stale or superseded answer was dropped (CAD card D12, C): the pending status of that kind
+        must not stay when no job of the kind is left.  Failure and ready messages never clear."""
+        if kind == "text":
+            self._on_text_probe_dropped(page_num)
+            return
+        if self._object_probe.has_pending(kind):
+            return
+        if self._object_status_message in _PENDING_TEXTS.get(kind, frozenset()):
+            self._set_object_status(None)
+            self._drop_pending_object_click(page_num)
+
+    # ------------------------------------------------------------------ text index gate (A6.4)
+
+    _text_status_message: str | None = None
+    #: ``(handle generation, page, bytes key)`` armed by a failure that ended a gesture's job: the
+    #: next gesture on the same bytes builds in the foreground, once.  Prewarm never uses it.
+    _text_inline_routes: set[tuple[int, int, tuple]] | None = None
+
+    def _set_text_status(self, message: str | None) -> None:
+        """Show the text status unless an object status is showing (that one wins the bar)."""
+        if self._object_status_message is not None:
+            return
+        self._text_status_message = message
+        if hasattr(self.view, "set_status_bar_override_message"):
+            self.view.set_status_bar_override_message(message)
+
+    def _clear_text_status(self) -> None:
+        """Clear only the text status; the bar is written only when no object status owns it."""
+        if self._text_status_message is None:
+            return
+        self._text_status_message = None
+        if self._object_status_message is None and hasattr(self.view, "set_status_bar_override_message"):
+            with contextlib.suppress(RuntimeError):  # a cancelled close: the view may be gone
+                self.view.set_status_bar_override_message(None)
+
+    def _sync_text_status(self) -> None:
+        """The status text is shown exactly while a gesture waits for a text job."""
+        if self._text_clicks:
+            self._set_text_status(_TEXT_PENDING_TEXT)
+        else:
+            self._clear_text_status()
+
+    #: page -> owner key of the job a REPLAYING gesture (a press, the menu) waits on.  Only such a
+    #: gesture writes it, so a hover never takes over a press's ownership.
+    #: Value: ``(owner job key, document handle generation at the press)``.
+    _replay_owners: dict[int, tuple[tuple | None, int]] | None = None
+
+    def _register_text_click(self, page: int, owner_key: tuple | None, replay: bool = True) -> None:
+        """The gesture now waits on the job whose bytes are the page's now (``owner_key``, never
+        just the newest job of the page), replacing an older gesture.  A non-replaying gesture
+        (hover) only keeps the status and the job alive; it takes no replay ownership."""
+        self._text_clicks[int(page)] = owner_key
+        if replay:
+            if self._replay_owners is None:
+                self._replay_owners = {}
+            self._replay_owners[int(page)] = (owner_key, self.model.handle_generation)
+        self._sync_text_status()
+
+    def _add_inline_route(self, page_num: int, key: tuple) -> None:
+        generation = self.model.handle_generation
+        # a route of a retired handle is never used: drop it with the next one
+        routes = {route for route in (self._text_inline_routes or ()) if route[0] == generation}
+        routes.add((generation, int(page_num), key))
+        self._text_inline_routes = routes
+
+    def _discard_inline_route(self, page_num: int) -> None:
+        if self._text_inline_routes:
+            self._text_inline_routes = {r for r in self._text_inline_routes if r[1] != int(page_num)}
+
+    def _take_inline_route(self, page_num: int, page_input=None) -> bool:
+        """Consume the page's one-shot inline route (only a gesture does; prewarm never).  It is
+        valid only for the bytes it was armed for and the handle it was armed on."""
+        routes = self._text_inline_routes
+        if not routes:
+            return False
+        generation = self.model.handle_generation
+        mine = [r for r in routes if r[1] == int(page_num)]
+        self._text_inline_routes = {r for r in routes if r[0] == generation and r[1] != int(page_num)}
+        if not mine or page_input is None:
+            return False
+        try:
+            key = page_input.key
+        except Exception:  # no copy: not the same bytes
+            return False
+        return any(r[0] == generation and r[2] == key for r in mine)
+
+    def _drop_pending_text_click(self, page_num: int) -> None:
+        drop = getattr(self.view, "drop_pending_text_click", None)
+        if callable(drop):
+            with contextlib.suppress(RuntimeError):  # a cancelled close: the view may be gone
+                drop(int(page_num))
+
+    def _owns_text_click(self, page_num: int) -> bool:
+        """True when the event being emitted belongs to the job the page's gesture waits on."""
+        page_num = int(page_num)
+        if page_num not in self._text_clicks:
+            return False
+        owner = self._text_clicks[page_num]
+        return owner is None or owner == self._object_probe.terminal_key
+
+    def _on_text_probe_failed(self, page_num: int) -> None:
+        """A text job ended without an index (D-A6-10).  Matched by job identity: only the job a
+        gesture waits on ends that gesture (click dropped, its next gesture builds in the
+        foreground once, text is never refused).  The object status and the pending object click
+        are never touched.  An older or prewarm job's failure is nobody's."""
+        key = self._object_probe.terminal_key
+        if self._owns_text_click(page_num):
+            del self._text_clicks[int(page_num)]
+            if key is not None:
+                self._add_inline_route(page_num, key)
+        self._end_replay(page_num, drop=True)
+        self._sync_text_status()
+
+    def _on_text_probe_dropped(self, page_num: int) -> None:
+        if self._owns_text_click(page_num):
+            del self._text_clicks[int(page_num)]
+        self._end_replay(page_num, drop=True)
+        self._sync_text_status()
+
+    def _end_replay(self, page_num: int, *, drop: bool) -> bool:
+        """End the page's replay ownership when the event being emitted is its job's; returns True
+        when it was (``drop``: the view forgets its held press)."""
+        owners = self._replay_owners
+        page_num = int(page_num)
+        if not owners or page_num not in owners:
+            return False
+        owner = owners[page_num][0]
+        if owner is not None and owner != self._object_probe.terminal_key:
+            return False
+        del owners[page_num]
+        if drop:
+            self._drop_pending_text_click(page_num)
+        return True
+
+    def _on_text_index_ready(self, page_num: int) -> None:
+        """The page's index is installed.  A held press replays only when this event is the job the
+        press waited on AND the document handle is the one it was made on (a Save-As rebind with
+        identical bytes is not the same moment); the view adds its own epoch and editor checks.
+        An event of a job the page's gesture does not wait on (the page names another job) resolves
+        nothing and leaves that gesture's click and status alone."""
+        page_num = int(page_num)
+        redraw = getattr(self.view, "on_text_index_ready", None)  # outlines / prewarm of a visible page
+        if callable(redraw):
+            try:
+                redraw(page_num)
+            except Exception:
+                logger.debug("outline redraw after the text index of page %s failed", page_num, exc_info=True)
+        named = self._text_clicks.get(page_num)
+        if page_num in self._text_clicks and named is not None and named != self._object_probe.terminal_key:
+            return
+        self._text_clicks.pop(page_num, None)
+        owners = self._replay_owners
+        entry = owners.pop(page_num, None) if owners else None
+        self._sync_text_status()
+        if entry is None:
+            return
+        owner, generation = entry
+        if (owner is not None and owner != self._object_probe.terminal_key) or (
+            generation != self.model.handle_generation
+        ):
+            self._drop_pending_text_click(page_num)
+            return
+        resolve = getattr(self.view, "resolve_pending_text_click", None)
+        if callable(resolve):
+            resolve(page_num)
+
+    def _on_text_cancelled(self) -> None:
+        """``cancel_all``: no job will answer, so no gesture waits and no route is armed."""
+        pages = list(self._text_clicks)
+        self._text_clicks.clear()
+        self._replay_owners = None
+        self._text_inline_routes = None
+        for page in pages:
+            self._drop_pending_text_click(page)
+        self._sync_text_status()
+
+    def _build_text_index_inline(self, page: int, *, foreground: bool, measure_input=None) -> bool:
+        """Build in the foreground (busy cursor); the one inline path of gestures AND prewarm.  ``False`` when the
+        page has to wait for a vector transaction (``ensure_page_index_built``, D62): nothing was built.  With
+        ``measure_input`` (the page was routed inline by its size) a build over
+        ``SLOW_INLINE_BUILD_SECONDS`` marks the page's bytes key slow, so the estimate is wrong at
+        most once: the page goes to the child from then on."""
+        if foreground:
+            self._set_text_status(_TEXT_FOREGROUND_TEXT)
+        QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+        started = time.perf_counter()
+        try:
+            waits = self.model.ensure_page_index_built(page) is False
+        finally:
+            QApplication.restoreOverrideCursor()
+            if foreground:
+                self._sync_text_status()
+        if waits:
+            return False
+        if measure_input is not None and time.perf_counter() - started > text_index_jobs.SLOW_INLINE_BUILD_SECONDS:
+            try:
+                text_index_jobs.mark_slow(self.model, measure_input.key)
+            except Exception:  # no copy, no key: nothing to remember
+                logger.debug("slow text index build of page %s not remembered", page)
+        return True
+
+    def _prewarm_after_the_draft(self, page: int) -> None:
+        """A page whose build had to wait for a vector transaction is drawn once that is over: the ready redraw starts
+        a new prewarm pass, which asks for the page again (visible pages of Edit Text only, the view checks)."""
+        if self.model.write_gate.drafting:
+            _later_while_view_lives(self.view, 100, lambda: self._prewarm_after_the_draft(page))
+            return
+        ready = getattr(self.view, "on_text_index_ready", None)
+        if callable(ready):
+            ready(page)
+
+    def _text_index_gate(self, page: int, page_input=None, *, replay: bool = False) -> str:
+        """``"ready"`` (the page index is clean), ``"inline"`` (built now, busy cursor) or
+        ``"pending"`` (a child job is awaited; the caller answers ``TEXT_LOOKUP_PENDING``).  Off
+        Windows, for a small page and after a failure the build is inline: text is never refused.
+        A job already queued for the page (prewarm, an earlier gesture, a revision-only change) is
+        promoted and awaited, never duplicated by an inline build.  ``page_input`` is the gesture's
+        one scratch copy."""
+        model = self.model
+        if not model.doc or page < 1 or page > len(model.doc):
+            return "ready"
+        if model.block_manager.page_state(page - 1) == "clean":
+            self._discard_inline_route(page)  # nothing left to route
+            return "ready"
+        probe = self._object_probe
+        if probe.text_in_flight(page):
+            probe.promote_text(page)
+            self._register_text_click(page, probe.in_flight_text_key(page), replay)
+            return "pending"
+        page_input = table_objects.page_input_for(model, page, page_input)
+        forced = self._take_inline_route(page, page_input)
+        reason = "forced" if forced else text_index_jobs.route_reason(model, page, page_input)
+        if reason != "child":
+            self._build_text_index_inline(
+                page,
+                foreground=reason in ("forced", "failed"),
+                measure_input=page_input if reason == "under_limit" else None,
+            )
+            return "inline"
+        result = probe.request_text_index(page, page_input, front=True)
+        if result == "duplicate" or (result == "queued" and probe.has_pending_text(page)):
+            self._register_text_click(page, probe.last_request_key, replay)
+            return "pending"
+        # nothing is queued: not started, or already answered inside the request
+        self._build_text_index_inline(page, foreground=False)
+        return "inline"
+
+    def request_page_index(self, page: int) -> bool:
+        """True when the page's text index is ready now.  A small, failed or platform-inline page
+        is built here (the gesture's inline path, slow builds recorded); a page routed to the child
+        gets a background job (not at the front) and is NEVER built inline.  Prewarm neither uses
+        nor consumes a gesture's inline route, and starts no gesture."""
+        model = self.model
+        if not model.doc or page < 1 or page > len(model.doc):
+            return True
+        if model.block_manager.page_state(page - 1) == "clean":
+            return True
+        probe = self._object_probe
+        if probe.text_in_flight(page):
+            return False
+        page_input = table_objects.PageInput(model, page)
+        reason = text_index_jobs.route_reason(model, page, page_input)
+        if reason == "failed":
+            # Prewarm never builds a failed-key page inline (a ready redraw restarts prewarm, so
+            # that would be an inline build without a gesture): the page stays non-clean until a
+            # gesture's gate builds it with the busy cursor.
+            return False
+        if reason != "child":
+            built = self._build_text_index_inline(
+                page, foreground=False, measure_input=page_input if reason == "under_limit" else None
+            )
+            if not built:
+                self._prewarm_after_the_draft(page)
+            return built
+        probe.request_text_index(page, page_input, front=False)
+        return model.block_manager.page_state(page - 1) == "clean"
+
+    def lookup_text_at_point(
+        self, page: int, point: fitz.Point, *, allow_fallback: bool = True, page_input=None, replay: bool = True
+    ):
+        """Non-blocking ``get_text_info_at_point``: ``TEXT_LOOKUP_PENDING`` while the page is
+        analysed.  ``replay=False`` (a hover) never takes over a press's ownership of the page."""
+        if self._text_index_gate(page, page_input, replay=replay) == "pending":
+            return TEXT_LOOKUP_PENDING
+        return self.get_text_info_at_point(page, point, allow_fallback)
+
+    def lookup_char_context_at_point(self, page: int, point: fitz.Point, *, page_input=None):
+        if self._text_index_gate(page, page_input) == "pending":
+            return TEXT_LOOKUP_PENDING
+        return self.get_char_context_at_point(page, point)
+
+    def lookup_text_selection_lines(
+        self,
+        page: int,
+        start_span_id: str,
+        end_point: fitz.Point,
+        start_point: fitz.Point | None = None,
+        *,
+        page_input=None,
+    ):
+        if self._text_index_gate(page, page_input) == "pending":
+            return TEXT_LOOKUP_PENDING
+        return self.get_text_selection_lines(page, start_span_id, end_point, start_point)
+
+    def lookup_text_in_rect(self, page: int, rect: fitz.Rect, *, page_input=None):
+        if self._text_index_gate(page, page_input) == "pending":
+            return TEXT_LOOKUP_PENDING
+        return self.get_text_in_rect(page, rect)
+
+    def lookup_text_targets(self, page_idx: int, mode: str, *, blocks_fallback: bool = False, page_input=None):
+        if self._text_index_gate(page_idx + 1, page_input) == "pending":
+            return TEXT_LOOKUP_PENDING
+        return self.iter_text_targets(page_idx, mode, blocks_fallback=blocks_fallback)
+
+    def resolve_menu_hits(self, page: int, point: fitz.Point, mode: str):
+        """The context menu's two hits for ``point`` as ``(object_hit, text_hit)``, from ONE page
+        input (one scratch copy, D-A6-7), the text lookup first so its job queues first.  Either
+        may be its pending sentinel, ``None`` (a miss, or a lookup the mode does not make) or the
+        hit; no kind filtering here (the view's menu does that)."""
+        page_input = table_objects.PageInput(self.model, page)
+        text_hit = None
+        if mode == "browse":
+            try:
+                text_hit = self.lookup_text_at_point(page, point, allow_fallback=True, page_input=page_input)
+            except Exception:  # a failing lookup is a miss; the other hit still counts
+                logger.exception("menu text lookup failed")
+        object_hit = None
+        if mode in ("browse", "objects", "edit_text", "text_edit"):
+            try:
+                object_hit = self.lookup_object_at_point(page, point, page_input=page_input)
+            except Exception:
+                logger.exception("menu object lookup failed")
+        return object_hit, text_hit
+
     def add_rect(
         self,
         page: int,
@@ -2986,6 +4226,12 @@ class PDFController:
                 refusal.object_id,
                 refusal.reason.value,
             )
+        if any(refusal.reason is ObjectOpRefusal.ANALYSING for refusal in refusals):
+            # The edit was refused for want of a verified scan of a long stream: make sure its
+            # background lex is queued (or already running) so the retry succeeds.
+            probe = getattr(self, "_object_probe", None)
+            if probe is not None:
+                probe.request_pending_verifications()
         show_error(self.view, message)
 
     def _tell_view_object_op_refused(self, object_ids: list[str]) -> None:
@@ -3005,7 +4251,23 @@ class PDFController:
         refusal = self._object_refusal(object_kind, object_id)
         self._show_object_refusal(object_refusal_message(verb, refusal), [refusal])
 
+    def _object_edit_ready(self, requests: list[MoveObjectRequest]) -> bool:
+        """``object_op_ready`` for moves, source and destination pages of every member checked
+        before any is executed; on ``False`` the View keeps its selection frame (D-OBJ-FRAME)."""
+        pages: list[int] = []
+        kinds: list[str] = []
+        for move in requests:
+            pages.extend([int(move.source_page), int(move.destination_page)])
+            kinds.extend([move.object_kind, move.object_kind])
+        if self.object_op_ready(pages, kinds):
+            return True
+        self._tell_view_object_op_refused([move.object_id for move in requests])
+        return False
+
     def move_object(self, request: MoveObjectRequest) -> None:
+        moves = list(request.moves) if isinstance(request, BatchMoveObjectsRequest) else [request]
+        if not self._object_edit_ready(moves):
+            return
         if isinstance(request, BatchMoveObjectsRequest):
             before = self.model._capture_doc_snapshot()
             affected_pages: list[int] = []
@@ -3064,6 +4326,9 @@ class PDFController:
         self._show_object_refusal(batch_refusal_message("move", total, refused), refused)
 
     def rotate_object(self, request: RotateObjectRequest) -> None:
+        if not self.object_op_ready([request.page_num], [request.object_kind]):
+            self._tell_view_object_op_refused([request.object_id])
+            return
         before = self.model._capture_doc_snapshot()
         if not self.model.rotate_object(request):
             self._report_object_refusal("rotate", request.object_kind, request.object_id)
@@ -3083,6 +4348,12 @@ class PDFController:
         self._update_undo_redo_tooltips()
 
     def delete_object(self, request: DeleteObjectRequest) -> None:
+        if isinstance(request, BatchDeleteObjectsRequest):
+            targets = list(request.objects)
+        else:
+            targets = [request]
+        if not self.object_op_ready([t.page_num for t in targets], [t.object_kind for t in targets]):
+            return
         if isinstance(request, BatchDeleteObjectsRequest):
             before = self.model._capture_doc_snapshot()
             deletes = [
@@ -3143,6 +4414,9 @@ class PDFController:
         self._update_undo_redo_tooltips()
 
     def resize_object(self, request: ResizeObjectRequest) -> None:
+        if not self.object_op_ready([request.page_num], [request.object_kind]):
+            self._tell_view_object_op_refused([request.object_id])
+            return
         before = self.model._capture_doc_snapshot()
         if not self.model.resize_object(request):
             self._report_object_refusal("resize", request.object_kind, request.object_id)
@@ -3162,6 +4436,8 @@ class PDFController:
         self._update_undo_redo_tooltips()
 
     def add_image_object(self, request: InsertImageObjectRequest) -> None:
+        if not self.object_op_ready([int(request.page_num)], ["image"]):
+            return
         before = self.model._capture_doc_snapshot()
         self.model.add_image_object(
             int(request.page_num),
@@ -3631,7 +4907,7 @@ class PDFController:
                         v.restore_viewport_anchor(a)
 
                 QTimer.singleShot(0, _restore)
-                QTimer.singleShot(180, _restore)
+                _later_while_view_lives(self.view, 180, _restore)
         except Exception as e:
             # ZH-REFUSALS: one plain zh-TW sentence per refusal reason; the
             # technical detail goes to the log only.
@@ -3650,6 +4926,47 @@ class PDFController:
                 # stays None, so the View keeps the editor and the user's text.
                 return
             show_error(self.view, user_message_for_exception(e))
+
+    def line_spacing_at(self, page: int, run_id: str) -> tuple[float, int] | None:
+        """``(multiple, paragraphs of the same level)`` for the 行距 row; ``None``
+        when the paragraph's spacing cannot be set (Tier 2R off, one line)."""
+        ask = getattr(self.model, "paragraph_line_spacing", None)
+        if not callable(ask):
+            return None
+        try:
+            now = ask(page, run_id)
+            return None if now is None else (float(now.multiple), len(now.connected))
+        except (AttributeError, RuntimeError, TypeError, ValueError, fitz.mupdf.FzErrorBase):
+            logger.debug("line spacing not read page=%s", page, exc_info=True)
+            return None
+
+    def set_line_spacing(
+        self, page: int, run_id: str, multiple: float, connected: bool, session_id: object = None
+    ) -> None:
+        """行距: one undoable step, the text itself unchanged."""
+        if self._refuse_foreign_session(session_id if isinstance(session_id, str) else None):
+            return
+        if not self.model.doc or not 1 <= page <= len(self.model.doc):
+            return
+        self._end_text_edit_plan_preview_session()
+        try:
+            command = LineSpacingCommand(
+                self.model, page, run_id, multiple, connected=connected,
+                page_snapshot_bytes=self.model._capture_page_snapshot(page - 1),
+            )
+            self.model.command_manager.execute(command)
+        except Exception as exc:
+            log_edit_failure("調整行距失敗", exc)
+            show_error(self.view, user_message_for_exception(exc))
+            return
+        self._update_undo_redo_tooltips()
+        if command.result is EditTextResult.REJECTED:
+            self._record_edit_refusal(self._last_refusal_reason())
+        elif command.result is not EditTextResult.SUCCESS:
+            self._show_edit_result_feedback(command.result, reason=self._last_refusal_reason())
+        else:
+            self._invalidate_active_render_state()
+            self.show_page(page - 1)
 
     @staticmethod
     def _remembered_consent(
@@ -3826,12 +5143,13 @@ class PDFController:
             self.model.ensure_page_index_built(source_page)
             self.model.ensure_page_index_built(destination_page)
 
-            resolved_target_span_id = self._resolve_cross_page_move_source_span_id(
-                source_page=source_page,
-                source_rect=source_rect,
-                original_text=original_text,
-                target_span_id=target_span_id,
-            )
+            with self.model.block_manager.without_ocr():  # OCR text is no edit target
+                resolved_target_span_id = self._resolve_cross_page_move_source_span_id(
+                    source_page=source_page,
+                    source_rect=source_rect,
+                    original_text=original_text,
+                    target_span_id=target_span_id,
+                )
             if not resolved_target_span_id:
                 raise UserFacingEditError("找不到要移動的原始文字。")
 
@@ -3976,11 +5294,9 @@ class PDFController:
         """How many indexed runs on ``source_page`` carry exactly ``probe``."""
         if not probe:
             return 0
-        return sum(
-            1
-            for run in self.model.block_manager.get_runs(source_page - 1)
-            if _normalize_run_text(getattr(run, "text", "")) == probe
-        )
+        with self.model.block_manager.without_ocr():
+            runs = self.model.block_manager.get_runs(source_page - 1)
+        return sum(1 for run in runs if _normalize_run_text(getattr(run, "text", "")) == probe)
 
     def _resolve_cross_page_move_source_span_id(
         self,
@@ -4107,17 +5423,32 @@ class PDFController:
         self._search_coordinator.cancel()
 
     def jump_to_result(self, page_num: int, rect: fitz.Rect):
+        if type(page_num) is not int or not self.model.doc or not 1 <= page_num <= len(self.model.doc):
+            return
         scale = self.view.scale
-        matrix = fitz.Matrix(scale, scale)
-        scaled_rect = rect * matrix
         sid = self.model.get_active_session_id()
+        if self._raster_quarantined(sid, page_num - 1):
+            return
+        if self.view.continuous_pages and self.view.page_items:
+            # Reuse placeholders and the normal generation-checked scheduler.
+            # Highlighting is independent of the asynchronous pixel delivery.
+            self.show_page(page_num - 1)
+            self.view.show_search_highlight(page_num - 1, rect)
+            return
+        if self._queue_single_page_render(page_num - 1, rect):
+            return
+        # The synchronous paint reads the published document, also inside a vector delete's pump: the draft is
+        # private until its one swap (D17), so this reads the complete preceding revision.
         pix = self.model.get_page_pixmap(
             page_num,
             scale,
             colorspace=(self._fitz_colorspace_for_session(sid) if sid else fitz.csRGB),
         )
         qpix = pixmap_to_qpixmap(pix)
-        self.view.display_page(page_num - 1, qpix, highlight_rect=scaled_rect)
+        # highlight_rect stays in PDF points: the view maps it with the scale
+        # it actually rendered at (pre-scaling here double-scaled the box in
+        # continuous mode -- it landed zoom x further down, on blank space).
+        self.view.display_page(page_num - 1, qpix, highlight_rect=rect)
         sid = self.model.get_active_session_id()
         if sid:
             state = self._get_ui_state(sid)
@@ -4126,6 +5457,50 @@ class PDFController:
     def start_ocr(self, request) -> None:
         """Facade: delegate background Surya OCR to the OcrCoordinator."""
         self._ocr_coordinator.start_ocr(request)
+
+    def page_has_ocr_text(self, page_num: int) -> bool:
+        return not self._is_lost() and self.model.has_ocr_layer(page_num)
+
+    def ocr_text_at(self, page_num: int, point: fitz.Point) -> OcrTextHit | None:
+        return None if self._is_lost() else self.model.ocr_text_at(page_num, point)
+
+    def clear_page_ocr(self, page_num: int) -> None:
+        try:
+            cleared = self.model.clear_ocr_layer(page_num)
+        except (WriteGateBusy, EncryptedRewriteError):
+            raise
+        except Exception:  # all or nothing: the page is what it was
+            logger.exception("clearing the OCR text of page %s failed", page_num)
+            show_error(self.view, "無法清除此頁的 OCR 文字，文件沒有變更。")
+            return
+        self._after_ocr_text_change(f"已清除第 {page_num} 頁的 OCR 文字" if cleared else "此頁沒有可清除的 OCR 文字", cleared)
+
+    def rewrite_ocr_text(self, hit: OcrTextHit, new_text: str) -> None:
+        text = " ".join(strip_unrenderable_controls(new_text).split())
+        if text == " ".join(hit.text.split()):
+            return
+        try:
+            changed = self.model.rewrite_ocr_text(hit, text)
+        except (WriteGateBusy, EncryptedRewriteError):
+            raise
+        except OcrTextNotWritable as exc:
+            show_error(self.view, f"OCR 文字無法寫入這些字元：{exc.args[0]}\n文件沒有變更。")
+            return
+        except Exception:
+            logger.exception("rewriting OCR text on page %s failed", hit.page_num)
+            show_error(self.view, "無法改寫這一行 OCR 文字，文件沒有變更。")
+            return
+        done = "已改寫 OCR 文字" if text else "已移除這一行 OCR 文字"
+        self._after_ocr_text_change(done if changed else "此頁的 OCR 文字已經變更，請重新點選", changed)
+
+    def _after_ocr_text_change(self, message: str, changed: bool) -> None:
+        if changed:
+            self._ocr_coordinator._after_ocr_applied()
+            clear_selection = getattr(self.view, "_clear_text_selection", None)
+            if callable(clear_selection):
+                clear_selection()  # it may show text that is gone
+            self._refresh_document_tabs()
+        self.view._show_toast(message, duration_ms=3000)
 
     def cancel_ocr(self) -> None:
         """Facade: cancel any in-flight OCR run (delegates to the coordinator)."""
@@ -4141,12 +5516,19 @@ class PDFController:
         escape them.  A command's own undo/redo can still raise -- for
         example a coded ``TextEditRefused`` (a redo re-ran ``model.edit_text``
         under the legacy engine option, retired in 2026-11).  ``CommandManager``
-        moves a command between its stacks only AFTER the step returns, so a
-        raise leaves both stacks exactly as they were and the command stays
-        retryable.  Same contract as a refused first edit: the technical
-        detail goes to the log, the user gets one plain zh-TW dialog (modal on
-        purpose: ``ROLLBACK_FAILED`` tells the user not to save).  A
-        non-text-edit failure gets a neutral sentence, never the text-edit one."""
+        moves a command between its stacks only AFTER the step returns, so the
+        stacks are as they were and the command stays on its stack; but the
+        DOCUMENT is not guaranteed: a legacy snapshot restore that raised after
+        it closed the old handle (``_restore_doc_from_snapshot``, the setter's
+        retire calls, the book, ``refresh_structural_indexes``) may have left
+        the session on the restored or a half-restored document while history
+        still says the step is applied (B7 drafts 6a, F2).  A verified vector
+        step never lands here with a half state: it refuses before its swap
+        (``HistoryStepRefused``, a toast) and never raises after it.  Same
+        contract as a refused first edit: the technical detail goes to the log,
+        the user gets one plain zh-TW dialog (modal on purpose:
+        ``ROLLBACK_FAILED`` tells the user not to save).  A non-text-edit
+        failure gets a neutral sentence, never the text-edit one."""
         log_edit_failure(f"{verb}失敗", exc)
         show_error(self.view, user_message_for_history_failure(verb, exc))
         self._update_undo_redo_tooltips()
@@ -4169,55 +5551,470 @@ class PDFController:
         except Exception:
             logger.debug("object selection clear failed", exc_info=True)
 
+    # ------------------------------------------------------------------
+    # Vector select / delete (card B7).  On by default since OA-20261223-02 = A; PDF_EDITOR_VECTOR_EDIT=0 turns it
+    # off.  Every write entry takes the lease since 11-28.
+    # ------------------------------------------------------------------
+
+    def _vector_toast(self, message: str) -> None:
+        self.view._show_toast(message, duration_ms=2500, tone="warning")
+
+    def _vector_edit(self):
+        coordinator = getattr(self, "_vector_edit_coordinator", None)
+        if coordinator is None:
+            from controller.vector_edit_coordinator import VectorEditCoordinator
+
+            coordinator = self._vector_edit_coordinator = VectorEditCoordinator(self)
+        if not getattr(coordinator, "_b7_wired", False):
+            coordinator.index_done.connect(self._on_vector_index_done)
+            coordinator.index_refused.connect(self._on_vector_index_refused)
+            coordinator._b7_wired = True
+        return coordinator
+
+    def _advance_vector_intent(self) -> int:
+        """B7 drafts 5 (D18/D32): every vector intent (click, cache hit included; Clear; session and mode switch)
+        advances one sequence and cancels the pending scan, whose "analysing" message goes with it.  A scan answer
+        is accepted only for the latest intent (``_on_vector_index_done``)."""
+        seq = int(getattr(self, "_vector_intent_seq", 0)) + 1
+        self._vector_intent_seq = seq
+        pending = getattr(self, "_vector_pending", None)
+        self._vector_pending = None
+        if pending is not None:
+            coordinator = getattr(self, "_vector_edit_coordinator", None)  # never built just to cancel
+            if coordinator is not None:
+                coordinator.cancel()
+            self.view.set_status_bar_override_message(None)
+        return seq
+
+    def _invalidate_vector_selection(self) -> None:
+        """The scene render of a session and a session switch drop the vector selection in the model (active
+        session) and in the view, and are an intent boundary: the pending scan is cancelled with its "analysing"
+        message, so a click made before (in another tab, or before the round trip) is never applied after it (D32).
+        A zoom does NOT come here: it keeps and redraws the selection (``_redraw_vector_selection``)."""
+        self._advance_vector_intent()
+        self.model.clear_vector_selection()
+        clear_view = getattr(self.view, "clear_vector_selection", None)
+        if callable(clear_view):
+            clear_view()
+
+    def _redraw_vector_selection(self) -> None:
+        """After a zoom (OA-20261201-01 = A, owner 12-08): draw the model's live selection again in the rebuilt
+        scene at the new scale, or clear the view when none is live.  The pending scan is kept (a zoom is not an
+        intent).  The view's drawn-token gate stays the defence for every rebuild that does not redraw."""
+        show = getattr(self.view, "show_vector_selection", None)
+        clear = getattr(self.view, "clear_vector_selection", None)
+        if not callable(show) or not callable(clear):
+            return
+        presentation = self.model.vector_selection_presentation() if self.model.doc else None
+        if presentation is None or presentation.count == 0:
+            clear()
+            return
+        if not self._vector_page_on_screen(presentation.page_num):
+            clear()  # single page showing another page: nothing to draw it on (the drawn-token gate holds)
+            return
+        show(presentation.page_num, presentation.token, presentation.visual_bbox, presentation.count,
+             presentation.supports_delete, self._vector_drag_outline(presentation))
+
+    def _vector_drag_outline(self, presentation=None):
+        """What a drag of the live selection carries: its movable geometry (visual page coordinates), else ``None``
+        (nothing in it can move, or moving is switched off)."""
+        from utils.feature_flags import vector_move_enabled
+
+        if not vector_move_enabled():
+            return None
+        if presentation is None:
+            presentation = self.model.vector_selection_presentation()
+        return presentation.movable_geometry if presentation is not None and presentation.supports_move else None
+
+    def _vector_page_on_screen(self, page_num: int) -> bool:
+        """``page_num`` (1-based) can carry a drawn selection now: any page in continuous mode, only the shown page
+        in single-page mode (D32: a selection follows its page)."""
+        return bool(self.view.continuous_pages) or int(page_num) - 1 == int(self.view.current_page)
+
+    def _on_vector_select(
+        self, page_num: int, x: float, y: float, tolerance: float, combine: str, drawn_token: int = 0,
+    ) -> None:
+        """A vector click.  ``drawn_token`` is the token the view had DRAWN (0 = none): a combining click extends the
+        live selection only when it is that one, else it starts from nothing (D32: a lost highlight is never revived)."""
+        from utils.feature_flags import vector_edit_enabled
+
+        if not vector_edit_enabled():
+            return
+        intent = self._advance_vector_intent()
+        model = self.model
+        if not model.doc or not 1 <= int(page_num) <= len(model.doc):
+            return
+        if model.vector_editing_blocked:
+            self._vector_toast(str(model.vector_editing_blocked))
+            return
+        if model.vector_index_current(int(page_num)) is None:  # 6c: an ExtGState identity miss evicts, then rescans
+            # keep only the latest click; it is answered when the index of that page arrives for this intent and
+            # this published revision (a newer intent or any publication in between drops it)
+            self._vector_pending = (
+                intent, model.published_revision(), int(page_num), x, y, tolerance, combine, int(drawn_token),
+            )
+            self.view.set_status_bar_override_message("正在分析此頁向量物件…")
+            self._vector_edit().ensure_index(int(page_num))
+            return
+        self._vector_apply_query(int(page_num), x, y, tolerance, combine, int(drawn_token))
+
+    def _vector_apply_query(
+        self, page_num: int, x: float, y: float, tolerance: float, combine: str, drawn_token: int = 0,
+    ) -> None:
+        from model.object_requests import VectorSelectionQuery
+
+        query = VectorSelectionQuery(page_num, (x, y, x, y), tolerance, "click", combine, base_token=int(drawn_token))
+        info = self.model.vector_select(query)
+        if info is not None and info.no_pick_reason is not None:
+            # nothing picked for a reason (D9 / D11): unlike a blank click, the displayed selection stays
+            self._vector_toast(_VECTOR_NO_PICK_MESSAGES.get(info.no_pick_reason, "此處沒有可編輯的向量路徑"))
+            if info.token == 0:  # the selection died during this click (an index eviction): show none, Del has nothing
+                self.view.clear_vector_selection()
+            return
+        if info is None or info.count == 0:
+            self.view.clear_vector_selection()
+            self._vector_toast("此處沒有可編輯的向量路徑")
+            return
+        self.view.show_vector_selection(
+            info.page_num, info.token, info.bbox, info.count, info.supports_delete,
+            self._vector_drag_outline() if info.supports_move else None,
+        )
+
+        if info.count == 1:
+            exact, nearby = self.model.vector_line_overlaps(info.token)
+            if exact > 1 or nearby:
+                message = f"端點重合共 {exact} 條，按 O 全選" if exact > 1 else "已選取 1 條"
+                if nearby:
+                    message += f"｜另有 {nearby} 條鄰近平行線，按 Shift+O 一併選取"
+                self.view._show_toast(message, duration_ms=4500)
+
+    def _on_vector_overlap(self, token: int, with_nearby: bool = False) -> None:
+        """O: the lines coincident with the selected one.  Shift+O: the parallel lines within 0.5 pt too; pressed
+        again it goes on from the lines selected by then, for a wide line made of many strokes."""
+        if self._transaction_holds_document():
+            return
+        if with_nearby:
+            widened = self.model.widen_vector_line_selection(token)
+            if widened is None:
+                self._vector_toast("Shift+O 只適用於長度和方向相同的直線")
+                return
+            count, added = widened
+            if not added:
+                self._vector_toast(f"0.5 pt 內沒有其他平行線（已選取 {count} 條）")
+                return
+            self._redraw_vector_selection()
+            message = f"已選取 {count} 條重合或鄰近的平行線，按 Delete 刪除｜再按 Shift+O 可往外擴大"
+        else:
+            exact, nearby = self.model.select_coincident_vector_lines(token)
+            if exact <= 1:
+                hint = f"，按 Shift+O 可選取 {nearby} 條鄰近平行線" if nearby else ""
+                self._vector_toast("沒有端點重合的直線" + hint)
+                return
+            self._redraw_vector_selection()
+            message = f"已選取 {exact} 條端點重合的直線，按 Delete 刪除"
+            if nearby:
+                message += f"｜另有 {nearby} 條鄰近線，按 Shift+O 一併選取"
+        self.view._show_toast(message, duration_ms=4500)
+
+    def _latest_vector_request(self, page_num: int):
+        """The pending scan request when it is the latest intent's and asks for ``page_num``; else None."""
+        pending = getattr(self, "_vector_pending", None)
+        if pending is None or pending[0] != getattr(self, "_vector_intent_seq", 0) or pending[2] != int(page_num):
+            return None
+        return pending
+
+    def _on_vector_index_done(self, page_num: int, index) -> None:
+        pending = self._latest_vector_request(page_num)
+        if pending is None:
+            return  # an older intent's answer: never installed, never applied, the newer request's message stays
+        self._vector_pending = None
+        self.view.set_status_bar_override_message(None)
+        model = self.model
+        if pending[1] != model.published_revision():
+            return  # an edit, swap or session switch landed during the scan: the index describes a revision that is gone
+        if not model.install_vector_index(page_num, index, expected_revision=pending[1]):
+            return
+        if not self._vector_page_on_screen(page_num):
+            return  # single page turned to another page meanwhile: the index stays, the click is dropped (D32)
+        self._vector_apply_query(*pending[2:])
+
+    def _on_vector_index_refused(self, page_num: int, code: str) -> None:
+        if self._latest_vector_request(page_num) is None:
+            return  # an older intent's refusal: no toast, the newer request's message stays
+        self._vector_pending = None
+        self.view.set_status_bar_override_message(None)
+        if not self._vector_page_on_screen(page_num):
+            return  # about a page no longer shown (single page): no toast (D32)
+        self._vector_toast("此頁的向量物件無法編輯（" + str(code) + "）")
+
+    def _on_vector_clear(self, token: int = 0) -> None:
+        """Clear from the view: ``token`` is the displayed selection's (menu), 0 an unconditional Clear (mode
+        switch).  A Clear whose token is no longer the live one is ignored whole (D32): the newer selection stays
+        and its pending scan, if any, keeps running."""
+        model = self.model
+        token = int(token)
+        if token and not model.clear_vector_selection(token):
+            if model.live_vector_selection_token() is None:
+                self.view.clear_vector_selection()  # nothing live behind the shown box: hide it
+            return
+        if not token:
+            model.clear_vector_selection()
+        self._advance_vector_intent()
+        self.view.clear_vector_selection()
+
+    def _vector_pump(self, done: int, total: int) -> None:
+        """The only place a vector transaction lets the event loop run (a slow page): no user input, and every
+        entry that could touch the document waits behind the write gate."""
+        from PySide6.QtCore import QEventLoop
+
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+    def _on_vector_delete(self, token: int) -> None:
+        """Delete the selection that was displayed when the intent was made (Del, or the menu entry opened then)."""
+        from utils.feature_flags import vector_edit_enabled
+
+        if not vector_edit_enabled():
+            return
+        if self._transaction_holds_document():
+            self._refuse_busy("vector_delete")
+            return
+        self.view.vector_delete_progress(1)
+        try:
+            self._delete_vector_selection(int(token))
+        finally:
+            self.view.vector_delete_progress()
+
+    def _delete_vector_selection(self, token: int) -> None:
+        from model.vector_paths.edit import plan_delete
+        from model.vector_paths.index import summary
+
+        model = self.model
+        page_num = model.vector_selection_page(token)
+        inputs = model.vector_plan_inputs(token) if page_num is not None else None
+        if page_num is None or inputs is None:  # the selection was replaced or its index is gone: act on nothing
+            from controller.object_op_refusals import REASON_SENTENCES
+            from model.object_op_refusal import ObjectOpRefusal
+
+            self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
+            return
+        try:
+            count, _, _ = summary(inputs[0], inputs[1])
+            exact, nearby = model.vector_line_overlaps(token)
+            plan = plan_delete(*inputs)
+        except Exception:
+            logger.exception("planning a vector delete failed")
+            self._vector_toast("無法刪除這個選取")
+            return
+        self.view.vector_delete_progress(2)
+        if self._record_vector_plan(plan, token, page_num, "vector_delete", "無法刪除這個選取"):
+            message = f"已刪除 {count} 個向量物件"
+            if exact > 1:
+                message += f"｜仍有 {exact - 1} 條重合線"
+            if nearby:
+                message += f"｜另有 {nearby} 條鄰近線"
+            self.view._show_toast(message + "｜Ctrl+Z 復原", duration_ms=4000)
+
+    def _on_vector_move(self, token: int, dx: float, dy: float) -> None:
+        """Move the displayed selection's movable part by a visual delta (page points), when a drag was released."""
+        from controller.object_op_refusals import REASON_SENTENCES
+        from model.vector_paths.limits import VectorPageRefused
+        from utils.feature_flags import vector_move_enabled
+
+        if not vector_move_enabled():
+            return
+        if self._transaction_holds_document():
+            self._refuse_busy("vector_move")
+            return
+        model = self.model
+        token = int(token)
+        page_num = model.vector_selection_page(token)
+        if page_num is None:  # the selection was replaced: act on nothing
+            self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
+            return
+        mask = model.vector_selection_mask()
+        try:
+            plan = model.plan_vector_move(token, float(dx), float(dy))
+        except (ValueError, VectorPageRefused) as exc:
+            logger.info("vector move refused: %s", exc)
+            self._vector_toast("無法移動到這裡，選取的線條沒有變更")
+            return
+        except Exception:
+            logger.exception("planning a vector move failed")
+            self._vector_toast("無法移動這個選取")
+            return
+        if plan is None:
+            if model.vector_plan_inputs(token) is None:
+                self._vector_toast(REASON_SENTENCES[ObjectOpRefusal.VECTOR_SELECTION_STALE])
+            return  # else a move too small to write anything
+        if self._record_vector_plan(plan, token, page_num, "vector_move", "無法移動這個選取"):
+            if model.reselect_moved_vectors(page_num, mask, plan.derived):
+                self._redraw_vector_selection()
+
+    def _record_vector_plan(self, plan, token: int, page_num: int, name: str, failed: str) -> bool:
+        """Commit and record a vector plan and show the result; True when it was published."""
+        model = self.model
+
+        def notify_published(command) -> None:
+            if name == "vector_delete":
+                self.view.vector_delete_progress(3)
+            self.view.clear_vector_selection()
+            self._invalidate_active_render_state()
+            self._refresh_after_command(command)
+            self._update_undo_redo_tooltips()
+
+        def progress(done: int, total: int) -> None:
+            if name == "vector_delete":
+                self.view.vector_delete_progress(2, done, total)
+            self._vector_pump(done, total)
+
+        try:
+            # B7 drafts 3: the model edits a private draft and publishes document, history and index in one swap
+            cmd = model.record_vector_delete(plan, token, on_yield=progress, on_published=notify_published)
+        except WriteGateBusy:
+            self._refuse_busy(name)
+            return False
+        if cmd is not None:
+            model.prepare_vector_ink(page_num)  # after publication: the next click pays no list build (D8)
+        if cmd is None:
+            # The view mirrors the model: a STALE refusal at the swap keeps the user's newer selection there
+            # (B7 drafts 3), and a hidden model selection would be extended by the next Shift-click.
+            if model.vector_selection_presentation() is None:
+                self.view.clear_vector_selection()
+            # the recorded reason's sentence (acceptance row 加密檔: an encrypted PDF shows the VECTOR_PAGE_UNSUPPORTED
+            # sentence); no enum value in user text.  ObjectOpRefused.reason is typed ObjectOpRefusal.
+            from controller.object_op_refusals import vector_refusal_sentence
+
+            refusal = getattr(model, "last_object_op_refusal", None)
+            sentence = (
+                vector_refusal_sentence(refusal.reason, moving=name == "vector_move") if refusal is not None else None
+            )
+            if sentence is None:
+                logger.warning("%s refused without a known reason: %r", name, refusal)
+            self._vector_toast(sentence or failed)
+        return cmd is not None
+
     def undo(self):
         """
         Phase 6: 統一使用 CommandManager。
         SnapshotCommand（結構性操作，或 rotate/straighten 等改變頁面尺寸的操作，
         見 ``_command_changes_page_layout``）→ 丟棄頁面尺寸快取並重建縮圖與場景。
         EditTextCommand / 其餘 SnapshotCommand → 僅刷新受影響頁面。
+        A vector delete's undo is verified before publication (B7 drafts 6a): ``_history_step``.
         """
-        if not self.model.command_manager.can_undo():
-            return
-        self._cancel_search()
-        last_cmd = self.model.command_manager._undo_stack[-1]
-        try:
-            undone = self.model.command_manager.undo()
-        except Exception as e:
-            self._report_history_step_failure("復原", e)
-            return
-        if undone is False:
-            # Task 16 T16-3 review round 2: a refused undo (STALE_UNDO on a
-            # high-fidelity command) mutates nothing and stays on the stack,
-            # so there is nothing to refresh -- but the user pressed Ctrl+Z
-            # and must be told why the document did not move.
-            self._show_command_refusal_feedback(last_cmd, self._UNDO_REFUSED_FALLBACK)
-            self._update_undo_redo_tooltips()
-            return
-        self._invalidate_active_render_state(clear_page_sizes=self._command_changes_page_layout(last_cmd))
-        self._drop_object_selection()
-        self._refresh_after_command(last_cmd)
-        self._update_undo_redo_tooltips()
+        self._history_step("undo")
 
     def redo(self):
-        """Phase 6: 統一使用 CommandManager。"""
-        if not self.model.command_manager.can_redo():
+        """Phase 6: 統一使用 CommandManager。  See ``undo`` and ``_history_step``."""
+        self._history_step("redo")
+
+    def _install_history_key_filter(self) -> None:
+        """I-19 (B7 drafts 6a): the filter that drops Undo/Redo keys stamped before the last history step ended
+        (made in ``activate()``; it sits on the application only around a step, ``HistoryKeyFilter.arm``)."""
+        if getattr(self, "_history_key_filter", None) is not None:
             return
-        self._cancel_search()
-        next_cmd = self.model.command_manager._redo_stack[-1]
+        from PySide6.QtWidgets import QWidget
+
+        from controller.history_key_filter import HistoryKeyFilter
+
+        if QApplication.instance() is None or not isinstance(self.view, QWidget):
+            return
+        self._history_key_filter = HistoryKeyFilter(self.view)
+
+    def _history_step(self, direction: str) -> None:
+        """One Undo (``"undo"``) or Redo through the history (B7 drafts 6a, design 2.4).
+
+        Ignored while a step of this controller runs, and in the same event-loop turn after a step that pumped
+        (I-19: requests deferred during the pump are dropped, not replayed).  The success routine
+        (``_on_history_published``) runs exactly once, as the manager's ``on_published`` (inside the verified step's
+        transaction, or after a legacy step's stack move).  A busy gate says the busy sentence; a refused verified step
+        toasts its reason; anything else keeps the modal failure dialog.  Search is cancelled only by a step that
+        changed the document (I-20)."""
+        from controller.object_op_refusals import history_refusal_sentence
+        from model.edit_commands import HistoryStepRefused
+        from model.write_gate import WriteGateBusy
+
+        if getattr(self, "_history_step_running", False) or getattr(self, "_history_step_settling", False):
+            logger.info("%s ignored: a history step is running or has just ended (I-19)", direction)
+            return
+        undo = direction == "undo"
+        manager = self.model.command_manager
+        if not (manager.can_undo() if undo else manager.can_redo()):
+            return
+        cmd = (manager._undo_stack if undo else manager._redo_stack)[-1]
+        ran: list = []
+        pumped: list = []
+
+        def on_published(command) -> None:
+            ran.append(command)
+            self._on_history_published(command)
+
+        def on_yield(done: int, total: int) -> None:
+            pumped.append(done)
+            self._vector_pump(done, total)
+
+        self._history_step_running = True
         try:
-            redone = self.model.command_manager.redo()
-        except Exception as e:
-            self._report_history_step_failure("重做", e)
+            key_filter = getattr(self, "_history_key_filter", None)
+            if key_filter is not None:
+                try:  # a dead filter must never disable undo/redo (the flag above is reset in the finally)
+                    key_filter.arm()
+                except Exception:  # noqa: BLE001
+                    logger.warning("history key filter could not arm", exc_info=True)
+            step = manager.undo if undo else manager.redo
+            done = step(on_yield=on_yield, on_published=on_published)
+        except WriteGateBusy:
+            self._refuse_busy(direction)
             return
-        if redone is False:
-            # Same refusal contract as undo() above: STALE_PLAN keeps the
-            # command on the redo stack with zero mutation.
-            self._show_command_refusal_feedback(next_cmd, self._REDO_REFUSED_FALLBACK)
+        except HistoryStepRefused as exc:
+            logger.info("%s refused before publication: %s", direction, exc)
+            self._vector_toast(history_refusal_sentence(exc.reason, direction))
             self._update_undo_redo_tooltips()
             return
-        self._invalidate_active_render_state(clear_page_sizes=self._command_changes_page_layout(next_cmd))
+        except Exception as e:
+            self._cancel_search()  # a legacy restore that raised may have left a half-restored document (F2)
+            self._report_history_step_failure("復原" if undo else "重做", e)
+            return
+        finally:
+            self._history_step_running = False
+            self._end_history_step(bool(pumped))
+        if done is False:
+            # Task 16 T16-3 review round 2: a refused undo (STALE_UNDO / STALE_PLAN on a high-fidelity command)
+            # mutates nothing and stays on the stack, so there is nothing to refresh -- but the user pressed the key
+            # and must be told why the document did not move.
+            self._show_command_refusal_feedback(cmd, self._UNDO_REFUSED_FALLBACK if undo else self._REDO_REFUSED_FALLBACK)
+            self._update_undo_redo_tooltips()
+            return
+        if not ran:  # a history that did not call back (a test double): the routine still runs once
+            self._on_history_published(cmd)
+
+    def _end_history_step(self, pumped: bool) -> None:
+        key_filter = getattr(self, "_history_key_filter", None)
+        if key_filter is not None:
+            try:  # runs in the step's finally: a dead filter must not mask the step's result (6a Carbon review 3)
+                key_filter.note_step_end()
+            except Exception:  # noqa: BLE001
+                logger.warning("history key filter could not note the step end", exc_info=True)
+        if pumped:  # deferred input is delivered from the next turn on: requests of this turn are dropped (I-19)
+
+            def settle() -> None:
+                self._history_step_settling = False
+
+            try:
+                QTimer.singleShot(0, settle)
+            except Exception:  # noqa: BLE001 - no timer, no flag: it would never clear
+                logger.warning("history step settle timer failed", exc_info=True)
+                return
+            self._history_step_settling = True  # set after the timer exists; it fires on a later turn
+
+    def _on_history_published(self, cmd) -> None:
+        """The one success routine of every Undo/Redo (B7 drafts 6a, D32 (2)): every step is a publication, so the
+        search is cancelled, the vector selection is invalidated (model, view box, intent advance), then the render
+        state, object selection, refresh and tooltips as before."""
+        self._cancel_search()
+        self._invalidate_vector_selection()
+        self._invalidate_active_render_state(clear_page_sizes=self._command_changes_page_layout(cmd))
         self._drop_object_selection()
-        self._refresh_after_command(next_cmd)
+        self._refresh_after_command(cmd)
         self._update_undo_redo_tooltips()
 
     @staticmethod
@@ -4251,6 +6048,8 @@ class PDFController:
             if is_structural:
                 self.load_annotations()
                 self._schedule_stale_index_drain()
+        elif getattr(cmd, "changes_watermarks", False) is True:
+            self._redraw_watermarks()
         else:
             # 精準刷新：找出受影響的頁碼
             if hasattr(cmd, '_page_num'):
@@ -4268,11 +6067,13 @@ class PDFController:
                 'delete_annotation',
             }:
                 self.load_annotations()
+        # Undo/redo across a renumbering save reinstalls the other numbering (CF5).
+        self._refresh_annotations_if_renumbered()
         self.load_toc()
 
         # 還原 viewport anchor，避免 undo/redo 後捲軸跳位
         QTimer.singleShot(0, lambda a=anchor: self.view.restore_viewport_anchor(a))
-        QTimer.singleShot(180, lambda a=anchor: self.view.restore_viewport_anchor(a))
+        _later_while_view_lives(self.view, 180, lambda a=anchor: self.view.restore_viewport_anchor(a))
 
     def change_page(self, page_idx: int):
         if not self.model.doc or page_idx < 0 or page_idx >= len(self.model.doc):
@@ -4293,10 +6094,21 @@ class PDFController:
         sid = self.model.get_active_session_id()
         if sid:
             self._get_ui_state(sid).scale = scale
+        self._apply_scale(page_idx, scale)
+        # B7 drafts 5 (D32; OA-20261201-01 = A, owner 12-08): a zoom keeps the vector selection and redraws it at the
+        # new scale, whatever path the page took (continuous rebuild, single-page render or quarantine).
+        self._redraw_vector_selection()
+
+    def _apply_scale(self, page_idx: int, scale: float) -> None:
         if self.view.continuous_pages:
-            self._rebuild_continuous_scene(page_idx)
+            # A zoom cannot change the outline: skip the bookmark reload.
+            self._rebuild_continuous_scene(page_idx, reload_toc=False, keep_pending_object_click=True)
         else:
             sid = self.model.get_active_session_id()
+            if self._raster_quarantined(sid, page_idx):
+                return
+            if self._queue_single_page_render(page_idx):
+                return
             pix = self.model.get_page_pixmap(
                 page_idx + 1,
                 scale,
@@ -4315,16 +6127,24 @@ class PDFController:
         affected rows are re-rendered (prior thumbnail icons are preserved).
         When the count changed, ``set_thumbnail_placeholders`` resets the widget
         item count first.
+
+        Every caller has just bumped the render revision once for the change it
+        reports, so the icons outside ``affected`` are vouched for only when the
+        progress was recorded at the revision before that; an edit in between
+        that named no page leaves every row owed.
         """
         sid = self.model.get_active_session_id()
         if not sid or not self.model.doc:
             return
         n = len(self.model.doc)
         count_unchanged = affected and hasattr(self.view, "thumbnail_list") and self.view.thumbnail_list.count() == n
+        owed = self._thumbnail_rows_owed(sid, self._thumb_gen_by_session.get(sid), bumps=1) if count_unchanged else None
         gen = self._next_thumb_gen(sid)
         if count_unchanged:
-            start = max(0, min(affected) - 2)
-            end_limit = min(max(affected), n)
+            # The window is recorded, not only passed on: the scene rebuild that follows pauses this pass, and the
+            # resume asks for "whatever is still owed" (U3: one rotated page re-rendered the whole document).
+            start, end_limit = self._widen_rows(owed, max(0, min(affected) - 2), min(max(affected), n))
+            self._thumbnail_progress()[sid] = (gen, self._render_revision(sid), start, end_limit)
             QTimer.singleShot(0, lambda s=sid, g=gen, st=start, el=end_limit: self._schedule_thumbnail_batch(st, s, g, el))
         else:
             self.view.set_thumbnail_placeholders(n)
@@ -4343,6 +6163,13 @@ class PDFController:
         # The coordinator carries token + session + generation on every result, so a
         # cancelled session can never paint into the newly active tab.
         n = end_limit if end_limit is not None else len(self.model.doc)
+        # Every visible render pauses and resumes the pass; resuming at row 0
+        # re-rendered every thumbnail on each zoom / scroll / F5 (PITFALLS
+        # "Thumbnail pass restarted on every viewport change").
+        owed_start, owed_end = self._thumbnail_rows_owed(session_id, gen)
+        start, n = max(start, owed_start), min(n, owed_end)
+        if start >= n:
+            return
         self._thumbnail_coordinator.request(
             session_id,
             gen,
@@ -4364,6 +6191,15 @@ class PDFController:
     ) -> ThumbnailFileSource | None:
         if self.model.get_active_session_id() != request.session_id:
             return None
+        watermarks = getattr(self.model, 'get_print_watermarks', None)
+        if callable(watermarks) and watermarks():
+            # A rejected process recipe must use overlay-aware live rendering,
+            # not a disk-only worker which can omit or duplicate current ink.
+            return None
+        if any(sid == request.session_id for sid, _xref in getattr(self, '_raster_quarantine', set())):
+            # The live path checks every page. Never re-open a crashing page in
+            # the in-process file worker, even after a revision change.
+            return None
         if self.model.session_has_unsaved_changes(request.session_id):
             return None
         meta = self.model.get_session_meta(request.session_id) or {}
@@ -4382,14 +6218,125 @@ class PDFController:
         )
 
     def _render_live_thumbnail(self, page_index: int, color_profile: str) -> QImage:
+        if self._raster_quarantined(self.model.get_active_session_id(), page_index):
+            image = QImage(16, 16, QImage.Format_RGB888)
+            image.fill(Qt.GlobalColor.lightGray)
+            return image
         pixmap = self.model.get_thumbnail(
             page_index + 1,
             colorspace=self._fitz_colorspace_for_profile(color_profile),
         )
         return pixmap_to_qimage(pixmap)
 
+    def _thumbnail_process_source(self, request):
+        if not self._thumbnail_identity_matches(request.session_id, request.generation):
+            return None
+        try:
+            return self._render_document_source(request.session_id)
+        except (ValueError, TypeError, UnicodeError):
+            # Unsupported recipes use the existing overlay-aware live path.
+            logger.warning('Watermark thumbnail source is not process-compatible')
+            return None
+
+    def _thumbnail_process_failed(self, session_id, page, status):
+        if self.model.get_active_session_id() != session_id or not self.model.doc:
+            return
+        if status == 'transport_lost':
+            self._raster_quarantine.add((session_id, self.model.doc.page_xref(page)))
+        logger.warning('Thumbnail process failed: page=%d status=%s', page + 1, status)
+
+    def _thumbnail_progress(self) -> dict[str, tuple[int, int, int, int]]:
+        """Per session ``(thumbnail generation, render revision, start, end)``: every icon outside rows
+        ``[start, end)`` shows that revision, the rows inside are still owed (``start == end``: none)."""
+        # getattr: PDFController.__new__ test doubles skip __init__.
+        progress = getattr(self, "_thumb_progress_by_session", None)
+        if progress is None:
+            progress = self._thumb_progress_by_session = {}
+        return progress
+
+    def _thumbnail_list_complete_for(self, session_id: str) -> bool:
+        """The shared thumbnail list holds every current icon of ``session_id``."""
+        if getattr(self, "_thumbnail_list_session", None) != session_id or not self.model.doc:
+            return False
+        gen = self._thumb_gen_by_session.get(session_id)
+        if gen is None:
+            return False
+        page_count = len(self.model.doc)
+        thumbnail_list = getattr(self.view, "thumbnail_list", None)
+        if thumbnail_list is None or thumbnail_list.count() != page_count:
+            return False
+        return self._thumbnail_rows_done(session_id, gen) >= page_count
+
+    def _thumbnail_rows_done(self, session_id: str, gen: int) -> int:
+        """Leading rows whose icon shows the current render revision under ``gen`` (0: none known)."""
+        start, end = self._thumbnail_rows_owed(session_id, gen)
+        return start if start < end else len(self.model.doc)
+
+    def _thumbnail_rows_owed(self, session_id: str, gen: int | None, *, bumps: int = 0) -> tuple[int, int]:
+        """Rows ``[start, end)`` not known to show the render revision of ``bumps`` edits ago; every row when
+        nothing is recorded for it."""
+        count = len(self.model.doc)
+        entry = self._thumbnail_progress().get(session_id)
+        if entry is None or entry[:2] != (gen, self._render_revision(session_id) - bumps) or entry[3] > count:
+            return (0, count)
+        return entry[2:]
+
+    @staticmethod
+    def _widen_rows(owed: tuple[int, int], start: int, end: int) -> tuple[int, int]:
+        """The one row window holding both ``owed`` (empty: nothing) and ``[start, end)``."""
+        if owed[0] >= owed[1]:
+            return (start, end)
+        return (min(owed[0], start), max(owed[1], end))
+
+    def _thumbnail_rows_owed_after_save(self, session_id: str | None) -> tuple[int, int, int, int] | None:
+        """Asked before a save: ``(generation, page count, start, end)`` of the rows still owed once it succeeded.
+
+        A save writes the open document out; of what the pages draw it changes at most the content streams its
+        maintenance rewrites, so every other icon stays right.  ``None`` renders every row again, as after any
+        edit: nothing is known, the tab is not the one the list shows, a watermark is drawn over the pages."""
+        try:
+            if not session_id or session_id != self.model.get_active_session_id() or not self.model.doc:
+                return None
+            if self.model.get_print_watermarks():
+                return None
+            count = len(self.model.doc)
+            gen = self._thumb_gen_by_session.get(session_id)
+            owed = self._thumbnail_rows_owed(session_id, gen)
+            if gen is None or owed == (0, count):
+                return None
+            rewritten = self.model.save_maintenance_pages()
+            if rewritten:
+                owed = self._widen_rows(owed, min(rewritten), max(rewritten) + 1)
+            return (gen, count, *owed)
+        except Exception:  # noqa: BLE001 - unknown is not proof: the full pass is always right
+            logger.debug("thumbnails cannot be kept over this save", exc_info=True)
+            return None
+
+    def _keep_thumbnails_over_save(self, session_id: str, owed: tuple[int, int, int, int] | None) -> None:
+        """After a successful save bumped the revision: the finished icons carry over to it."""
+        if owed is None or session_id != self.model.get_active_session_id() or not self.model.doc:
+            return
+        gen, count, start, end = owed
+        if len(self.model.doc) == count and self._thumb_gen_by_session.get(session_id) == gen:
+            self._thumbnail_progress()[session_id] = (gen, self._render_revision(session_id), start, end)
+
     def _consume_thumbnail_images(self, start: int, images: list[QImage]) -> None:
         self.view.update_thumbnail_batch(start, [QPixmap.fromImage(image) for image in images])
+        # Only reached through the coordinator's identity check: the active
+        # session and its current thumbnail generation produced these rows.
+        session_id = self.model.get_active_session_id()
+        gen = self._thumb_gen_by_session.get(session_id) if session_id else None
+        if gen is None:
+            return
+        revision, end = self._render_revision(session_id), start + len(images)
+        entry = self._thumbnail_progress().get(session_id)
+        if entry is not None and entry[:2] == (gen, revision):
+            if start <= entry[2]:
+                self._thumbnail_progress()[session_id] = (gen, revision, max(entry[2], end), entry[3])
+        elif start == 0:
+            self._thumbnail_progress()[session_id] = (gen, revision, end, len(self.model.doc))
+        # else: a pass begun before an edit; the rows before this one show the old pages, so nothing is recorded
+        # and the next resume starts over.
 
     def _schedule_index_batch(self, start: int, session_id: str, gen: int):
         if (
@@ -4398,12 +6345,17 @@ class PDFController:
             or not self.model.doc
         ):
             return
+        # Each build reads the published document synchronously (D17: a draft is private until its swap, and the
+        # swap marks the edited page stale), so a batch running inside a transaction's pump reads one revision.
         n = len(self.model.doc)
         end = min(start + INDEX_BATCH_SIZE, n)
         for i in range(start, end):
-            self.model.ensure_page_index_built(i + 1)
+            if self.model.ensure_page_index_built(i + 1) is False:  # it has to wait (D62): this page is next again
+                end = i
+                break
         if end < n:
-            QTimer.singleShot(
+            _later_while_view_lives(
+                self.view,
                 INDEX_BATCH_INTERVAL_MS,
                 lambda e=end, sid=session_id, g=gen: self._schedule_index_batch(e, sid, g),
             )
@@ -4426,9 +6378,13 @@ class PDFController:
             lambda sid=session_id, g=gen: self._drain_stale_index_batch(sid, g),
         )
 
-    def _drain_stale_index_batch(self, session_id: str, gen: int) -> None:
+    def _drain_stale_index_batch(self, session_id: str, gen: int, skipped: set[int] | None = None) -> None:
         """
-        Rebuild a small slice of stale pages, then reschedule until drained.
+        Handle ONE stale page per event-loop slot, then reschedule until drained (A6.6).
+
+        Only inline-routed pages are built here; a child-routed page is left stale (``skipped``) for
+        the gesture / prewarm path, which requests the child -- the drain never starts a job and
+        never builds a big page on the GUI thread.
 
         The `gen` token cancels older drains when a new structural operation happens, preventing multiple
         concurrent drain loops from competing for CPU and recreating the "large PDF stalls" problem.
@@ -4439,17 +6395,26 @@ class PDFController:
             or not self.model.doc
         ):
             return
-        stale_pages = self.model.block_manager.list_stale_pages()
-        if not stale_pages:
+        skipped = set() if skipped is None else skipped
+        pending = [p for p in self.model.block_manager.list_stale_pages() if p not in skipped]
+        if not pending:
             return
-        # Small batches prevent structural cleanup from recreating the large-PDF stall.
-        batch = stale_pages[:INDEX_BATCH_SIZE]
-        for page_idx in batch:
-            self.model.ensure_page_index_built(page_idx + 1)
-        if len(stale_pages) > len(batch):
-            QTimer.singleShot(
+        page_idx = pending[0]
+        try:
+            # size-only: no scratch copy on the GUI thread just to decide to skip a page
+            routed_child = not text_index_jobs.restore_builds_inline(self.model, page_idx + 1)
+        except Exception:
+            routed_child = False
+        waits = False
+        if routed_child:
+            skipped.add(page_idx)
+        else:
+            waits = self.model.ensure_page_index_built(page_idx + 1) is False  # D62: asked again until it may build
+        if len(pending) > 1 or waits:
+            _later_while_view_lives(
+                self.view,
                 INDEX_BATCH_INTERVAL_MS,
-                lambda sid=session_id, g=gen: self._drain_stale_index_batch(sid, g),
+                lambda sid=session_id, g=gen, s=skipped: self._drain_stale_index_batch(sid, g, s),
             )
 
     def _on_request_rerender(self):
@@ -4458,7 +6423,10 @@ class PDFController:
             return
         if not self._release_inline_editor_for_rescale():
             return
-        self._rebuild_continuous_scene(self.view.current_page)
+        # a debounced wheel zoom: like change_scale, it keeps a click awaiting its page analysis
+        self._rebuild_continuous_scene(self.view.current_page, reload_toc=False, keep_pending_object_click=True)
+        # B7 drafts 5 (D32; OA-20261201-01 = A): like change_scale, the vector selection is kept and redrawn
+        self._redraw_vector_selection()
 
     def _release_inline_editor_for_rescale(self) -> bool:
         """Finalize policy completion (defect 1): the zoom chokepoint (wheel,
@@ -4469,8 +6437,20 @@ class PDFController:
         release = getattr(self.view, "release_text_editor_for_rescale", None)
         return bool(release()) if callable(release) else True
 
-    def _rebuild_continuous_scene(self, scroll_to_page_idx: int = 0):
-        """重建連續頁面 placeholder 場景並捲動至指定頁。"""
+    def _rebuild_continuous_scene(
+        self,
+        scroll_to_page_idx: int = 0,
+        *,
+        reload_toc: bool = True,
+        keep_pending_object_click: bool = False,
+    ):
+        """重建連續頁面 placeholder 場景並捲動至指定頁。
+
+        ``reload_toc=False`` for a pure zoom: re-reading the outline was ~80 %
+        of the synchronous zoom handler (PITFALLS "Zoom re-read the whole
+        outline"); structural rebuilds keep the default.
+        ``keep_pending_object_click=True`` (zoom only) lets a click awaiting its page analysis
+        survive the rebuild; every structural rebuild cancels it (H4)."""
         if not self.model.doc or not self.view.continuous_pages:
             return
         session_id = self.model.get_active_session_id()
@@ -4478,19 +6458,48 @@ class PDFController:
             return
         self._cancel_page_render_for_session(session_id)
         self._page_quality_map(session_id).clear()
+        extra = {"keep_pending_object_click": True} if keep_pending_object_click else {}
         self.view.initialize_continuous_placeholders(
             self._session_page_sizes(session_id),
             self.view.scale,
             min(scroll_to_page_idx, len(self.model.doc) - 1),
+            **extra,
         )
-        self.load_toc()
+        if reload_toc:
+            self.load_toc()
         self._schedule_visible_render(
             session_id,
             immediate_page_idx=min(scroll_to_page_idx, len(self.model.doc) - 1),
         )
 
+    def _queue_single_page_render(self, page_idx: int, highlight_rect=None) -> bool:
+        """Process single-page requests share source, identity, cache and cancellation."""
+        if self.view.continuous_pages or getattr(self, '_render_client', None) is None:
+            return False
+        sid = self.model.get_active_session_id()
+        if not sid or not self.model.doc or not 0 <= page_idx < len(self.model.doc):
+            return False
+        # Navigation may finalize a verified editor, synchronously committing an
+        # edit and reentering show_page. Capture the generation only afterwards.
+        self.view.prepare_single_page_render(page_idx)
+        if self.model.get_active_session_id() != sid or not self.model.doc or page_idx >= len(self.model.doc):
+            return True
+        self._cancel_page_render_for_session(sid)
+        gen = self._render_gen_by_session[sid]
+        self._single_page_render_target = (sid, gen, page_idx, highlight_rect)
+        self._get_ui_state(sid).current_page = page_idx
+        if self._render_page_into_scene(sid, page_idx, 'high', allow_raster=False):
+            return True
+        if self._dispatch_page_render_request(sid, page_idx, 'high', gen):
+            return True
+        # Unsupported immutable sources retain the overlay-aware legacy path.
+        self._single_page_render_target = None
+        return False
+
     def show_page(self, page_idx: int):
         if not self.model.doc or page_idx < 0 or page_idx >= len(self.model.doc):
+            return
+        if self._raster_quarantined(self.model.get_active_session_id(), page_idx):
             return
         if self.view.continuous_pages and self.view.page_items:
             self.view.scroll_to_page(page_idx, emit_viewport_changed=False)
@@ -4498,6 +6507,8 @@ class PDFController:
             if sid:
                 self._schedule_visible_render(sid, immediate_page_idx=page_idx)
         else:
+            if self._queue_single_page_render(page_idx):
+                return
             sid = self.model.get_active_session_id()
             pix = self.model.get_page_pixmap(
                 page_idx + 1,
@@ -4607,14 +6618,64 @@ class PDFController:
         self._update_undo_redo_tooltips()
 
     def load_annotations(self):
-        """Load all annotations from the model and update the view's list."""
+        """Load all annotations from the model and update the view's list.
+
+        When the live document was renumbered since the last load (a
+        renumbering save at garbage >= 2, or an undo/redo back across one), the open note
+        popup is re-pointed at its note's new xref (CF5).
+        """
+        previous = list(getattr(self, "annotations", None) or [])
+        previous_numbering = self._annotations_numbering
+        numbering = self._current_annotation_numbering()
         try:
             self.annotations = self.model.tools.annotation.get_all_annotations()
         except Exception as e:
             logger.error(f"Failed to load annotations: {e}")
             self.annotations = []
+        self._annotations_numbering = numbering
         logger.debug(f"Controller loaded {len(self.annotations)} annotations")
         self.view.populate_annotations_list(self.annotations)
+        if (
+            previous_numbering is not None
+            and numbering is not None
+            and previous_numbering[0] == numbering[0]
+            and previous_numbering[1] != numbering[1]
+        ):
+            self.view.remap_floating_note_xref(self._note_xref_remap(previous, self.annotations))
+
+    def _current_annotation_numbering(self) -> tuple[str | None, int] | None:
+        if not self.model.doc:
+            return None
+        return (self.model.get_active_session_id(), int(self.model.xref_epoch))
+
+    @staticmethod
+    def _note_xref_remap(old: list[dict], new: list[dict]) -> dict[int, int]:
+        """old -> new xref for a list that only changed numbers (same notes, same order).
+
+        A renumbering save keeps every annotation and its ``/Annots`` order, so
+        the lists pair up one to one.  Anything else (an undo that added or
+        removed a note) yields no mapping: the caller then drops what it holds.
+        """
+        def identity(annotation: dict) -> tuple:
+            return (annotation.get("page_num"), annotation.get("kind"), annotation.get("text"))
+
+        if len(old) != len(new) or any(identity(a) != identity(b) for a, b in zip(old, new)):
+            return {}
+        return {int(a["xref"]): int(b["xref"]) for a, b in zip(old, new)}
+
+    def _refresh_annotations_if_renumbered(self) -> None:
+        """Reload the annotation list when the live xref numbering changed (CF5).
+
+        The list, the view's hit-test copies and an open note popup hold
+        xrefs; after a renumbering (garbage >= 2) save those numbers can name another note.
+        Never raises: it runs after a save that already happened.
+        """
+        try:
+            numbering = self._current_annotation_numbering()
+            if numbering is not None and numbering != self._annotations_numbering:
+                self.load_annotations()
+        except Exception:
+            logger.warning("annotation refresh after renumbering failed", exc_info=True)
 
     def add_annotation(self, page_idx: int, doc_point: fitz.Point, text: str):
         """Handle request to add a new annotation. doc_point 已由 view 轉為文件座標。"""
@@ -4750,7 +6811,7 @@ class PDFController:
             clipboard.setPixmap(qpix)
 
             logger.debug(f"頁面 {page_idx + 1} 的快照已複製到剪貼簿，尺寸: {qpix.width()}x{qpix.height()}")
-            QMessageBox.information(self.view, "快照成功", f"頁面 {page_idx + 1} 的快照已複製到剪貼簿")
+            QMessageBox.information(self.view, "快照成功", plain_text(f"頁面 {page_idx + 1} 的快照已複製到剪貼簿"))
 
         except Exception as e:
             logger.error(f"快照失敗: {e}")
@@ -4786,7 +6847,7 @@ class PDFController:
             self._rebuild_continuous_scene(new_page_idx)
             self._schedule_stale_index_drain()
             self._update_undo_redo_tooltips()
-            QMessageBox.information(self.view, "插入成功", f"已在位置 {actual_inserted_pages[0]} 插入空白頁面")
+            QMessageBox.information(self.view, "插入成功", plain_text(f"已在位置 {actual_inserted_pages[0]} 插入空白頁面"))
         except Exception as e:
             logger.error(f"插入空白頁面失敗: {e}")
             show_error(self.view, f"插入空白頁面失敗: {e}")
@@ -4840,7 +6901,9 @@ class PDFController:
             QMessageBox.information(
                 self.view,
                 "插入成功",
-                f"已從 {Path(source_file).name} 插入 {len(actual_inserted_pages)} 個頁面到位置 {actual_inserted_pages[0]}",
+                plain_text(
+                    f"已從 {Path(source_file).name} 插入 {len(actual_inserted_pages)} 個頁面到位置 {actual_inserted_pages[0]}"
+                ),
             )
         except Exception as e:
             logger.error(f"從檔案插入頁面失敗: {e}")
@@ -4951,6 +7014,7 @@ class PDFController:
     def _end_text_edit_plan_preview_session(self) -> None:
         self._plan_preview_session_key = None
         self._plan_preview_target = None
+        self._plan_preview_paragraph = None
         coordinator = getattr(self, "_text_commit_preview_coordinator", None)
         if coordinator is not None:
             coordinator.end_session()
@@ -4999,9 +7063,10 @@ class PDFController:
             )
             return
         coordinator = self._ensure_text_commit_preview_coordinator()
+        paragraph = getattr(self, "_plan_preview_paragraph", None)
         if (
             self._plan_preview_session_key == session_key
-            and self._plan_preview_target is not None
+            and (self._plan_preview_target is not None or paragraph is not None)
             and not coordinator.has_active_session
         ):
             # The coordinator's session was ended without going through
@@ -5014,9 +7079,9 @@ class PDFController:
             clear_cache = getattr(self.model, "clear_verified_candidates", None)
             if callable(clear_cache):
                 clear_cache()
+            paragraph = None
             try:
-                target = derive_tier0_preview_target(
-                    self.model,
+                where = dict(
                     page_num=page_idx + 1,
                     rect=fitz.Rect(payload.get("rect")),
                     original_text=payload.get("original_text"),
@@ -5027,6 +7092,9 @@ class PDFController:
                     # re-derives to a mismatch and resolves no target.
                     source_ref=payload.get("source_ref"),
                 )
+                target = derive_tier0_preview_target(self.model, **where)
+                if self._text_commit_settings().paragraph_grouping:
+                    paragraph = derive_paragraph_preview_target(self.model, **where)
             except Exception as exc:  # preview must never break editing
                 logger.warning(
                     "plan preview target derivation failed: %s", type(exc).__name__
@@ -5036,45 +7104,54 @@ class PDFController:
             # session must not re-run the resolve pipeline per keystroke.
             self._plan_preview_session_key = session_key
             self._plan_preview_target = target
-            if target is None:
+            self._plan_preview_paragraph = paragraph
+            if target is None and paragraph is None:
                 coordinator.end_session()
             else:
-                session = open_preview_session(
-                    self.model.doc,
-                    page_idx,
-                    session_key,
-                    password=getattr(self.model, "password", None),
-                    max_tier=self._text_commit_settings().max_tier,
-                    serialize=self.model.serialize_document_bytes,
-                )
+                # the page as the commit will see it: without its OCR layer
+                with ocr_history.preview_source(self.model, page_idx) as (source, serialize):
+                    session = open_preview_session(
+                        source,
+                        page_idx,
+                        session_key,
+                        password=getattr(self.model, "password", None),
+                        max_tier=self._text_commit_settings().max_tier,
+                        serialize=serialize,
+                    )
                 if session is None:
                     # Encrypted document whose password is unavailable: no
                     # exact preview is possible. The live document is intact
                     # either way -- fall back without claiming exactness.
                     self._plan_preview_target = None
+                    self._plan_preview_paragraph = None
                     coordinator.end_session()
                     self._notify_plan_preview_rejected(
                         session_key, generation, "snapshot_unavailable"
                     )
                     return
                 coordinator.begin_session(session)
-        if self._plan_preview_target is None:
+        target = self._plan_preview_target
+        if target is None and paragraph is None:
             self._notify_plan_preview_rejected(
                 session_key, generation, "target_unresolved"
             )
             return
-        target = self._plan_preview_target
         coordinator.request(
             generation=generation,
-            target_text=target.text,
-            replacement_text=target.replacement_for(replacement_text),
-            expected_origin=target.origin,
-            target_bbox=target.bbox,
+            target_text=target.text if target else paragraph.text,
+            replacement_text=(
+                target.replacement_for(replacement_text) if target else replacement_text
+            ),
+            expected_origin=target.origin if target else None,
+            target_bbox=target.bbox if target else None,
             clip_rect=clip_rect,
             render_scale=render_scale,
             style_overrides=style_overrides,
             new_rect=new_rect,
-            whitespace_reconstructed=target.whitespace_reconstructed,
+            whitespace_reconstructed=bool(target and target.whitespace_reconstructed),
+            paragraph=paragraph,
+            paragraph_text=replacement_text,
+            paragraph_only=target is None,
         )
 
     def _notify_plan_preview_rejected(
@@ -5124,6 +7201,8 @@ class PDFController:
             image=image,
             plan_token=result.plan_token if image is not None else None,
             reject_reason=result.reject_reason,
+            fit_box=result.fits_box,
+            shift_token=result.shift_token,
         )
 
     def _on_plan_preview_failed(
@@ -5140,36 +7219,54 @@ class PDFController:
         if not self.model.doc:
             show_error(self.view, "沒有開啟的 PDF 文件")
             return
-        try:
-            self.model.tools.watermark.add_watermark(pages, text, angle, opacity, font_size, color, font, offset_x, offset_y, line_spacing)
-            self._invalidate_active_render_state()
-            self._rebuild_continuous_scene(self.view.current_page)
-            self.load_watermarks()
+        if self._change_watermarks("新增", text, lambda: self.model.tools.watermark.add_watermark(
+            pages, text, angle, opacity, font_size, color, font, offset_x, offset_y, line_spacing,
+        )):
             self.view._show_watermark_panel()
-            self._refresh_document_tabs()
-        except Exception as e:
-            logger.error(f"新增浮水印失敗: {e}")
-            show_error(self.view, f"新增浮水印失敗: {e}")
 
     def update_watermark(self, wm_id: str, pages: list, text: str, angle: float, opacity: float, font_size: int, color: tuple, font: str, offset_x: float = 0, offset_y: float = 0, line_spacing: float = 1.3):
         """更新浮水印"""
         if not self.model.doc:
             return
-        if self.model.tools.watermark.update_watermark(wm_id, text=text, pages=pages, angle=angle, opacity=opacity, font_size=font_size, color=color, font=font, offset_x=offset_x, offset_y=offset_y, line_spacing=line_spacing):
-            self._invalidate_active_render_state()
-            self._rebuild_continuous_scene(self.view.current_page)
-            self.load_watermarks()
-            self._refresh_document_tabs()
+        self._change_watermarks("更新", text, lambda: self.model.tools.watermark.update_watermark(
+            wm_id, text=text, pages=pages, angle=angle, opacity=opacity, font_size=font_size, color=color, font=font,
+            offset_x=offset_x, offset_y=offset_y, line_spacing=line_spacing,
+        ))
 
     def remove_watermark(self, wm_id: str):
         """移除浮水印"""
         if not self.model.doc:
             return
-        if self.model.tools.watermark.remove_watermark(wm_id):
-            self._invalidate_active_render_state()
+        text = next((wm["text"] for wm in self.get_watermarks() if wm.get("id") == wm_id), "")
+        self._change_watermarks("移除", text, lambda: self.model.tools.watermark.remove_watermark(wm_id))
+
+    def _change_watermarks(self, action: str, text: str, change: Callable[[], object]) -> bool:
+        """One watermark change as one undo step, then the refresh.  False: nothing changed (told when it failed)."""
+        words = " ".join(text.split())
+        preview = words[:20] + "..." if len(words) > 20 else words
+        try:
+            done = watermark_history.record_change(self.model, f"{action}浮水印 '{preview}'", change)
+        except WriteGateBusy:
+            raise  # ``_live_only`` says the busy sentence
+        except Exception as e:
+            logger.error(f"{action}浮水印失敗: {e}")
+            show_error(self.view, f"{action}浮水印失敗: {e}")
+            return False
+        if done is False:
+            return False
+        self._invalidate_active_render_state()
+        self._redraw_watermarks()
+        self._update_undo_redo_tooltips()
+        return True
+
+    def _redraw_watermarks(self) -> None:
+        """After a change of the watermark list, its undo or its redo: every page may look different, none has another
+        size, and the user stays where they are."""
+        if self.view.continuous_pages:
             self._rebuild_continuous_scene(self.view.current_page)
-            self.load_watermarks()
-            self._refresh_document_tabs()
+        else:
+            self.show_page(self.view.current_page)
+        self.load_watermarks()
 
     def load_watermarks(self):
         """Load watermark list and update view."""
@@ -5219,6 +7316,10 @@ class PDFController:
         return self._save_session_with_dialog(session_id)
 
     def handle_app_close(self, event) -> None:
+        if PDFController._transaction_holds_document(self):  # G1: nothing is cancelled or retired and no 'closed' goes out; the user closes again
+            self._refuse_busy("close")
+            event.ignore()
+            return
         page_render_coordinator = getattr(self, "_page_render_coordinator", None)
         if page_render_coordinator is not None:
             page_render_coordinator.cancel()
@@ -5302,7 +7403,7 @@ class PDFController:
                 "\n\n其中已中斷的分頁無法再儲存：全部儲存會改為另存其暫存副本；"
                 f"全部放棄後暫存副本仍保留至結束程式：\n{self._recovery_path_lines(lost)}"
             )
-        msg_box.setInformativeText(informative)
+        msg_box.setInformativeText(plain_text(informative))
         save_all_btn = msg_box.addButton("全部儲存", QMessageBox.AcceptRole)
         discard_all_btn = msg_box.addButton("全部放棄", QMessageBox.DestructiveRole)
         cancel_btn = msg_box.addButton("取消", QMessageBox.RejectRole)
@@ -5359,6 +7460,7 @@ class PDFController:
         if coordinator is not None and not coordinator.wait_for_done(1000):
             self._ignore_close_join_timeout(event)
             return
+        self.release_render_owner()
         event.accept()
 
     def _ignore_close_join_timeout(self, event) -> None:

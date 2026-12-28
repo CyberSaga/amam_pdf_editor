@@ -1,62 +1,34 @@
 # CLAUDE.md — PDF Editor
 
-Desktop PDF editor: Python 3.11+, PySide6 ≥ 6.4, PyMuPDF `>=1.27,<1.28` (`fitz`; single-minor pin — the text-commit engine needs byte-identical content streams across dev/CI). MVC + ToolManager; entry `main.py`.
+Desktop PDF editor (Python, PySide6, PyMuPDF `fitz`), MVC + ToolManager (`main.py`).
 
-## Layer rules (the four import-linter contracts + the threading grep are CI-blocking; the rest is convention)
+## Commands
 
-View →(signals)→ Controller → Model → ToolManager
+- Tests, one file: `.venv\Scripts\python.exe -m pytest <file> -q --tb=short` (output to file, read tail; one pytest at a time).
+- Tests, whole suite: `.venv\Scripts\python.exe scripts/run_suite.py` (never single-process `pytest test_scripts/`; its own children, the pure job plus up to `--qt-workers` Qt files, are the only parallel pytest); it deselects `needs_fixtures` unless a trigger path changed or a day passed, and such a run records no suite stamp: `--full` before a push to main.
+- Lint & Types: `.venv\Scripts\python.exe -m ruff check .` (never `ruff format`) and `.venv\Scripts\python.exe -m mypy model/ utils/`.
 
-- View never calls Model; Controller is the only View↔Model coordinator; Model never imports Qt.
-- ToolManager: annotation/watermark/search/OCR extensions only. `main.py` is the only place all layers meet.
-- Background work: QThread + Signals only. A `threading.Thread` grep over `view/` and `controller/` blocks CI.
-- Never design across these boundaries. `view-no-model` has a small DTO `ignore_imports` allowlist in pyproject.toml.
-- `utils/` may import QtCore/QtNetwork but not QtWidgets (convention, not linted; `utils/helpers.py`'s QMessageBox is a tracked violation).
+## Core Invariants
 
-## Conventions the linters cannot catch (ruff selects only E4/E7/E9/F)
+- Layering: `View -> (signals) -> Controller -> Model -> ToolManager` (View never imports Model/Controller; Model never imports Qt).
+- Font sizes stay `float`; call `model.ensure_page_index_built(page_num)` before text edit/search; continuous `change_scale` rebuilds the whole scene.
+- PDF text fidelity / jump work: read `.agents/skills/pdf-text-fidelity/SKILL.md`.
+- Commit/push/merge/PR only when explicitly asked; never add machine-specific data to tracked files.
 
-- `snake_case` functions, `PascalCase` classes; every module starts with `from __future__ import annotations` and uses `list`/`dict`/`X | None`, not `typing.List`/`Optional`. Every package dir has `__init__.py`.
-- Font sizes stay `float` (PyMuPDF returns floats; `int` truncates).
-- `logging.getLogger(__name__)` per module; `logging.basicConfig` only in `main.py`.
-- Call `model.ensure_page_index_built(page_num)` before any text edit/search; structural ops mark pages `"stale"`.
-- `PDFController.__init__()` stays cheap; all signal wiring goes in `activate()`.
-- Continuous mode: `change_scale` rebuilds the whole scene, not one page.
+## Workflow & Autonomy
 
-## Commands (this machine)
+- Authorized goals (`開工...`, `完成...`): execute all ungated plan steps (`0..N`), measurements, and reviews end-to-end without stopping after Step 0 or between steps to ask whether to commit.
+- No idle promises: ending a turn with no live background command, subagent, or `ScheduleWakeup`/`CronCreate` freezes execution; never state "接下來我做…" and stop without dispatching that tool call in the same turn.
+- Owner asks go strictly through `scripts/owner_ask.py` (U/R/S only; decide I/P yourself and log in `plans/<feature>-decisions.md`; record answers via `owner_ask.py answer`). While an `OA-*` item awaits reply, keep executing all non-dependent work.
+- Worktree & suite stamp hygiene: before `scripts/run_suite.py` in a worktree, verify `.venv` and `test_files/` are present/linked; never edit or commit tracked files in that worktree while `run_suite.py` is running (invalidates `suite_stamp`).
+- Rate-limit / quota recovery: compare `resets_at` (from the error or `~/.claude/statusline_state/`) against current local time; if already past reset, resume the stopped subagent via `SendMessage` immediately; if before reset, arm a one-shot `CronCreate` (`recurring: false`, date included) for `resets_at + 2 min` before idling, not `ScheduleWakeup` (it is for `/loop` and clamps to one hour).
 
-- Tests, one file: `.venv\Scripts\python.exe -m pytest <file>` — never bare `pytest` (system Python has a different PyMuPDF and masks runtime-only bugs). One pytest at a time; a concurrent pytest aborts Qt tests. Sole exception: `run_suite.py` itself, which runs the pure job beside the serial Qt lane by default (never two Qt processes; `--no-parallel-lanes` opts out).
-- Tests, whole suite: `.venv\Scripts\python.exe scripts/run_suite.py` is the only sanctioned whole-suite command (CI runs the same script). It runs each Qt test file in its own interpreter under an external supervisor that kills a stalled job (no test started or finished for 10 min, or 60 min per job: one Qt file each, the whole pure lane as one job), names the hung test in the junit, reruns the file with it deselected, and exits 1 on any failed/hung/crashed test. Never run `pytest test_scripts/` in one process: a hang there cannot be ended from inside the process (PITFALLS "In-process watchdog exit deadlocks").
-- Types: `.venv\Scripts\python.exe -m mypy model/ utils/` — same command as CI; the venv is for version parity with `constraints-ci.txt`.
-- Lint: `ruff check .` must be fully clean — the whole tree (tests and scripts included) is at zero and CI's lint job blocks on it. The repo is not `ruff format`-clean; do not run it.
-- Code graph: `python .codegraph/query.py search|context|callers|callees|explore <symbol>`; re-index with `python .codegraph/indexer.py` after structural changes (no `--help`; any invocation rewrites `graph.db`).
+## Delegation & Context
 
-## Context loading
+- Consult `advisor` (`opus`) before filing architectural or U/R/S recommendations.
+- Delegate a piece when it is separable and big enough to repay a sub-agent's start-up reading: a decided-design slice spanning several files to `implementer` (`opus`, `high`), >5-file sweeps or >200-line logs to `Explore`/`log-reader` (`haiku`). Do a few reads, a handful of edits or a small fix round yourself. Diffs >3 files go to `plan-code-reviewer` (`opus`, `high`).
+- Grep first; read files >1,500 lines and `TODOS.md`/`docs/PITFALLS.md`/`docs/ARCHITECTURE.md` via `Read` with `offset`/`limit` (<=300 lines), never plain shell reads or in-place shell edits on tracked files.
 
-Grep first. `docs/PITFALLS.md`, `docs/ARCHITECTURE.md`, `TODOS.md` and `.codegraph/CODEINDEX.md` (use `query.py` instead) are large: use `docs/PITFALLS_INDEX.md` (regen `python scripts/build_pitfalls_index.py`) or `rg "^## "`, then read matched entries by offset.
+## Compact Instructions
 
-- Source files over ~1,500 lines (`view/pdf_view.py`, `model/pdf_model.py`, `controller/pdf_controller.py`, `model/pdf_text_edit.py`, `view/text_editing.py`, `scripts/evidence_rederive.py`) are never read whole: locate with `query.py context <symbol>` or Grep, then Read with offset/limit (≤300 lines). Don't re-read a range already in context.
-- Search and read with the Grep/Read tools, not `grep`/`sed`/`cat` through the shell; shell output lands in context unfiltered.
-- Agents: pytest with `-q --tb=short`, output to a file, read its tail. The PostToolUse hook already ruff-checks each edited `.py`; run `ruff check .` once at the end, not after every edit.
-
-## Workflow
-
-- For this project's PDF text appearance bugs, fidelity edits, related tests/plans or completion reviews, read [pdf-text-fidelity](.agents/skills/pdf-text-fidelity/SKILL.md). Codex and Claude use this same project skill; load its references only for the selected workflow. Its acceptance standard is visual consistency before/after a real edit, including save/reopen.
-
-- Red-light first: write the test, run it, show the failure, then implement. A test that passes before the implementation exists is invalid.
-- Tests assert state changes and side effects, including empty input, page boundaries, bad types. Mock I/O, not the PyMuPDF document.
-- Work that spans sessions, is handed to another agent or Codex, or moves structure/public API gets `plans/<name>.md` (goal, modules, steps, decisions, dead ends), updated as you go; keep a current-state and next-step block of at most 40 lines at the top and the running log below it. On completion `git mv` it to `plans/archive/` — never delete a plan.
-- Done means, in the same commit: ruff clean, no test regressions, new tests for the change, `docs/ARCHITECTURE.md` updated when structure or public API moved, a `docs/PITFALLS.md` entry (Area/Symptom/Cause/Fix/File) + index regen for new gotchas, `TODOS.md` current.
-- Never add machine-specific data (`C:\Users\<name>\…`, home paths, hostnames, MAC addresses) to any tracked file — the blocking CI `device-guard` job and the local pre-commit hook (`scripts/hooks/pre_commit_device_guard.py`, installed by `scripts/hooks/install_git_hooks.py` together with the pre-push gates) reject added lines that match.
-- Commit only when asked. Never push, merge, or open a PR unprompted.
-
-## Delegation
-
-- `deep-reasoner` (read-only analysis), `fast-worker` (fully specified mechanical edits), `plan-code-reviewer` (diff-vs-plan verdict). Their rules live in `.claude/agents/`.
-- High-stakes decisions: task deep-reasoner and an independent peer (Codex `/codex:rescue --background` where the Codex plugin is installed) separately, then synthesize.
-- Workflows: size to the task (`workflowSizeGuideline` small = under 5 agents; ultracode only for audits and reviews); every `agent()` names `model` and `effort`; Fable never inside `agent()`, readers Haiku/Sonnet, judges Opus; on the first `null` result (rate limit, kill) stop dispatching and return the partial result with a done-map, never relaunch finished agents.
-- The hooks in `scripts/hooks/` enforce the test-command rules, the stop latch, the quota breaker, the cold-cache gate and the pre-paste gate (`docs/ARCHITECTURE.md` 7.4); a deny is the rule, not an obstacle to route around.
-
-## Compact instructions
-
-When compacting, keep the user's most recent instructions verbatim, the current state and next step, open decisions, and the paths of plan and record files. Drop tool output; it can be re-read from those files.
-
-Legacy section refs in code/docs: §2 = Layer rules, §3.1 = Commands, §4 = Context loading, §5.x/§6/§7/§8 = Workflow, §10 = Commands (code graph), §11 = Delegation.
+- When compacting, preserve verbatim: the owner's latest goal and stop/continue constraints, the step queue (`done / running / next / blocked`), open `OA-*` IDs, and active worktree + branch paths.

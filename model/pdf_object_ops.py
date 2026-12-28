@@ -10,6 +10,7 @@ all of model/).
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import functools
 import hashlib
@@ -19,12 +20,14 @@ import logging
 import math
 import unicodedata
 import uuid
+import zlib
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import fitz
 
+from model import ocr_history, table_objects
 from model.annot_geometry import annot_page_rect, raw_rect_to_page, set_annot_page_rect
 from model.font_stream_compaction import font_compaction_scope, insert_htmlbox_tracked
 from model.geometry import (
@@ -34,19 +37,40 @@ from model.geometry import (
     visual_to_unrotated_rect,
 )
 from model.object_requests import (
+    OBJECT_LOOKUP_PENDING,
     DeleteObjectRequest,
     MoveObjectRequest,
     ObjectHitInfo,
+    ObjectLookupPending,
     ResizeObjectRequest,
     RotateObjectRequest,
 )
 from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
 from model.page_content_text import content_text
+from model.content_scan import (
+    INLINE_REFUSED,
+    MUTATION_INLINE_SCAN_LIMIT_BYTES,
+    DoRecord,
+    StreamScan,
+    cached_scan,
+    content_key,
+    derive_after_remove,
+    derive_after_replace,
+    parse_cm_values,
+    request_verification,
+    scan_stream,
+    store_scan,
+    store_verified,
+    verified_scan,
+    verify_cm_span,
+    verify_do_span,
+)
 from model.pdf_content_ops import (
-    ContentToken,
+    PARTIAL_OCCURRENCE_BASE,
     NativeImageInvocation,
+    PageScanSet,
+    cm_placement_matches_hit,
     ParsedOperator,
-    _cm_values_from_operands,
     affine_invert,
     affine_point,
     decompose_image_cm,
@@ -55,14 +79,16 @@ from model.pdf_content_ops import (
     form_rect_to_stream_cm,
     page_user_space_matrix,
     parse_operators,
-    remove_operator_range,
-    replace_operator_operands,
     rotated_image_stream_cm,
+    sibling_scan_keys,
+    stream_and_scan,
 )
 from model.text_commit.transforms import page_visual_frame_or_none, shift_rect_for_pymupdf_writers
 from model.text_normalization import strip_unrenderable_controls
+from utils import object_probe_platform
 from utils.cjk_ext_b_font import FONT_NAME_PREFIX as EXT_B_FONT_NAME_PREFIX
 from utils.pdf_object_source import exact_set_key, xref_key_holder, xref_set_key_exact
+from utils.text_chars import css_font_family
 
 if TYPE_CHECKING:
     from model.pdf_model import PDFModel
@@ -248,14 +274,29 @@ def _annot_rect_is_scaled_wrong(page: fitz.Page) -> bool:
     frame = page_visual_frame_or_none(page)
     return frame is not None and abs(frame.user_unit - 1.0) > 1e-9
 
-def _page_annots(page: fitz.Page) -> list[fitz.Annot]:
-    """``page``'s annotations, ``[]`` when they cannot be listed.
+def _marker_annots(page: fitz.Page, subject: str = _APP_OBJECT_SUBJECT_PREFIX) -> list[fitz.Annot]:
+    """``page``'s annotations that may be this app's markers (their ``/Subj`` begins with ``subject``), ``[]`` when they
+    cannot be listed.
 
-    The caller keeps ``page`` alive while it uses them: an annotation's ``parent`` is a
-    weak reference to the ``fitz.Page`` that listed it.
+    ``/Subj`` is read from the raw object before anything is loaded: ``load_annot`` walks the page's annotation list
+    from its start, so loading all 1,079 annotations of a CAD page cost 1.8 s of every click (lane A5).  A ``/Subj``
+    that is not a plain string stays a candidate; ``_load_app_object_payload`` decides.  The caller keeps ``page`` alive
+    while it uses them: an annotation's ``parent`` is a weak reference to the ``fitz.Page`` that listed it.
     """
+    skipped = (fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_POPUP, fitz.PDF_ANNOT_WIDGET)  # as ``Page.annots`` does
     try:
-        return list(page.annots() or [])
+        doc = page.parent
+        found = []
+        for xref, kind, _name in page.annot_xrefs():
+            if xref <= 0 or kind in skipped:
+                continue
+            value_kind, value = doc.xref_get_key(xref, "Subj")
+            if value_kind == "null" or (value_kind == "string" and not value.startswith(subject)):
+                continue
+            annot = page.load_annot(xref)
+            if annot is not None:
+                found.append(annot)
+        return found
     except Exception:
         return []
 
@@ -263,10 +304,10 @@ def _page_annots(page: fitz.Page) -> list[fitz.Annot]:
 def _app_object_annots(model: PDFModel, page: fitz.Page) -> list[tuple[fitz.Annot, dict]]:
     """``(annot, payload)`` of ``page``'s app-object markers whose payload loads.
 
-    The caller keeps ``page`` alive while it uses them (see ``_page_annots``).
+    The caller keeps ``page`` alive while it uses them (see ``_marker_annots``).
     """
     pairs: list[tuple[fitz.Annot, dict]] = []
-    for annot in _page_annots(page):
+    for annot in _marker_annots(page):
         payload = _load_app_object_payload(model, annot)
         if payload is not None:
             pairs.append((annot, payload))
@@ -293,36 +334,193 @@ def _matching_app_object_annots(
 def _find_app_object_annot(model: PDFModel, page_num: int, object_id: str, expected_kind: str | None = None) -> tuple[fitz.Page, fitz.Annot, dict] | None:
     return next(_matching_app_object_annots(model, page_num, object_id, expected_kind), None)
 
+def _native_image_occurrence(page_num: int, object_id: str) -> int | None:
+    """The occurrence index ``object_id`` names on page ``page_num``; ``None`` when it is not a
+    native-image id of that page."""
+    if not str(object_id).startswith(f"native_image:{page_num}:"):
+        return None
+    try:
+        return int(str(object_id).split(":")[-1])
+    except Exception:
+        return None
+
+
 def _find_native_image_invocation(model: PDFModel, page_num: int, object_id: str) -> NativeImageInvocation | None:
     if not model.doc or page_num < 1 or page_num > len(model.doc):
         return None
-    prefix = f"native_image:{page_num}:"
-    if not str(object_id).startswith(prefix):
-        return None
-    try:
-        occurrence_index = int(str(object_id).split(":")[-1])
-    except Exception:
-        return None
+    occurrence_index = _native_image_occurrence(page_num, object_id)
+    if occurrence_index is None or occurrence_index >= PARTIAL_OCCURRENCE_BASE:
+        return None  # a partial discovery's id (a skipped stream): its numbering is not the writer's (A7)
     invocations = discover_native_image_invocations(model.doc, page_num)
     for invocation in invocations:
         if invocation.occurrence_index == occurrence_index:
             return invocation
     return None
 
-def _image_cm_operator(
-    doc: fitz.Document, invocation: NativeImageInvocation
-) -> tuple[list[ContentToken], ParsedOperator] | None:
-    """The placement's content stream as tokens and its own ``cm`` operator, or ``None``
-    when the invocation has no ``cm`` slot or that slot no longer holds a ``cm``."""
+def _fresh_do_record(
+    doc: fitz.Document, invocation: NativeImageInvocation, model: PDFModel | None = None
+) -> tuple[bytes, StreamScan, DoRecord] | None:
+    """The placement's decoded stream, its scan and the ``Do`` record of the invocation (matched
+    by operator index), or ``None`` when that slot no longer holds a ``Do``.
+
+    ``None`` with ``ObjectOpRefusal.ANALYSING`` recorded on ``model`` (and the stream remembered for
+    the background lex) when the stream is long and has no verified scan yet: nothing is lexed here."""
+    # No offset a child reported is trusted (A4 class): the one stream is lexed in the parent, by the
+    # reference scanner, and the record comes from that lex.  A long stream's lex ran in a background
+    # worker (a verified scan, keyed by the decoded bytes); a short one is lexed inline now.  The
+    # invocation's recorded spans and indexes (they came from the cached scan) must EQUAL it, else
+    # nothing is written.
+    stream = doc.xref_stream(invocation.stream_xref) or b""
+    verified_key = content_key(stream)
+    scan = verified_scan(verified_key)
+    if scan is None:
+        if len(stream) > MUTATION_INLINE_SCAN_LIMIT_BYTES:
+            request_verification(invocation.page_num, verified_key, stream)
+            if model is not None:
+                _refuse(model, ObjectOpRefusal.ANALYSING)
+            return None
+        scan = scan_stream(stream)
+        store_verified(verified_key, scan)
+    record = next((r for r in scan.dos if r.do_operator_index == invocation.do_operator_index), None)
+    if record is None or record.name != invocation.xobject_name:
+        return None
+    recorded = (
+        (invocation.do_span, record.do_span),
+        (invocation.cm_span, record.cm_span),
+        (invocation.q_span, record.q_span),
+        (invocation.cm_operator_index, record.cm_operator_index),
+        (invocation.q_operator_index, record.q_operator_index),
+        (invocation.q_end_operator_index, record.q_end_operator_index),
+        (invocation.q_image_invocation_count, record.q_do_count),
+    )
+    if any(claimed != derived for claimed, derived in recorded if claimed is not None):
+        return None
+    if not cm_placement_matches_hit(doc, invocation, record.cm_values):
+        return None  # the lexed Do is not the placement the hit named
+    key = verified_key
+    cached = cached_scan(key)
+    if cached is not None and cached != scan:
+        # a forged or damaged cache entry: the hit came from it, so the record it holds for this Do
+        # must be the lexed one; then the cache entry is replaced by the lex
+        held = next((r for r in cached.dos if r.do_operator_index == invocation.do_operator_index), None)
+        if held != record:
+            return None
+        store_scan(key, scan)
+    elif cached is None:
+        store_scan(key, scan)
+    return stream, scan, record
+
+
+def _image_cm(
+    doc: fitz.Document, invocation: NativeImageInvocation, model: PDFModel | None = None
+) -> tuple[bytes, DoRecord] | None:
+    """The placement's decoded stream and its fresh ``Do`` record, or ``None`` when the
+    invocation has no ``cm`` slot or that slot no longer holds a ``cm``."""
     if invocation.cm_operator_index is None:
         return None
-    tokens, operators = parse_operators(doc.xref_stream(invocation.stream_xref))
-    if invocation.cm_operator_index >= len(operators):
+    found = _fresh_do_record(doc, invocation, model)
+    if found is None:
         return None
-    cm_operator = operators[invocation.cm_operator_index]
-    if cm_operator.name != "cm":
+    stream, _scan, record = found
+    if record.cm_span is None or record.cm_operator_index != invocation.cm_operator_index:
         return None
-    return tokens, cm_operator
+    # the span came from a child: verify its bytes are one cm's six numbers before anything splices
+    # them, and read the matrix from those bytes, not from the child's copy of it (A4)
+    values = verify_cm_span(stream, record.cm_span)
+    if values is None:
+        return None
+    if not verify_do_span(stream, record.do_span):
+        return None
+    return stream, dataclasses.replace(record, cm_values=values)
+
+
+# CAD card D9: both splices write their stream through ``_write_flate_stream``.  PyMuPDF's
+# ``update_stream(compress=1)`` is a truthy switch to MuPDF's FZ_DEFLATE_BEST (about 0.6 s of a
+# 4.3 MB stream's edit), so the writer encodes at zlib level 1 itself (about 64 ms, 29 % larger).
+_SPLICE_ZLIB_LEVEL = 1
+
+
+def _capture_stream_storage(
+    doc: fitz.Document, xref: int
+) -> tuple[bytes, tuple[str, str], tuple[str, str]]:
+    """The stored bytes of stream ``xref`` and its ``/Filter`` and ``/DecodeParms`` as
+    ``xref_get_key`` reads them (``("null", "null")`` when absent); raises for a bad xref."""
+    raw = doc.xref_stream_raw(xref)
+    return (
+        bytes(raw) if raw is not None else b"",
+        doc.xref_get_key(xref, "Filter"),
+        doc.xref_get_key(xref, "DecodeParms"),
+    )
+
+
+def _restore_stream_storage(
+    doc: fitz.Document,
+    xref: int,
+    saved: tuple[bytes, tuple[str, str], tuple[str, str]],
+    model: PDFModel | None = None,
+) -> None:
+    """Put back what :func:`_capture_stream_storage` read.  Best effort: the caller is already
+    raising the error that brought it here, so a failed restore is logged, not raised over it.
+
+    A failed restore leaves the stream holding bytes its dictionary does not describe: with
+    ``model`` the session is latched damaged (``mark_session_damaged``), so no in-place save can
+    write that document over the file it was opened from (D9 double fault)."""
+    raw, filter_key, parms_key = saved
+    try:
+        doc.update_stream(xref, raw, compress=0)  # also drops the Filter and DecodeParms it replaces
+        for key, (kind, value) in (("Filter", filter_key), ("DecodeParms", parms_key)):
+            if kind != "null":
+                xref_set_key_exact(doc, xref, key, value)
+    except Exception:
+        logger.exception("Could not restore the stored bytes of stream %s after a failed splice write", xref)
+        if model is not None:
+            model.mark_session_damaged(f"splice restore of stream {xref} failed")
+
+
+def _write_flate_stream(doc: fitz.Document, xref: int, decoded: bytes, model: PDFModel | None = None) -> None:
+    """Replace the content of stream ``xref`` with ``decoded``, Flate-encoded at zlib level 1.
+
+    The bytes are encoded first (a payload that cannot be encoded changes nothing), written with
+    ``compress=0`` (no second compression pass; MuPDF then sets ``/Length`` to the encoded byte
+    count and drops the old ``/Filter`` and ``/DecodeParms``, which no longer describe them), and
+    then named ``/Filter /FlateDecode`` through the exact-key writer (no other key is re-printed).
+    Between the two writes the stream holds bytes its dictionary does not describe, so any failure
+    from the first write on puts the previous bytes, ``/Filter`` and ``/DecodeParms`` back before
+    it propagates: never compressed bytes without a Filter.  The xref and every other key stay.
+    A restore that fails too latches ``model``'s session damaged (see ``_restore_stream_storage``).
+    """
+    encoded = zlib.compress(decoded, _SPLICE_ZLIB_LEVEL)
+    saved = _capture_stream_storage(doc, xref)
+    try:
+        doc.update_stream(xref, encoded, compress=0)
+        xref_set_key_exact(doc, xref, "Filter", "/FlateDecode")
+    except Exception:
+        _restore_stream_storage(doc, xref, saved, model)
+        raise
+
+
+def _splice_cm_operands(
+    doc: fitz.Document,
+    invocation: NativeImageInvocation,
+    stream: bytes,
+    record: DoRecord,
+    new_operands: list[bytes],
+    model: PDFModel | None = None,
+) -> None:
+    """Replace only the bytes of the ``cm`` operands (H17) and keep the scan of the result."""
+    assert record.cm_span is not None
+    a, b = record.cm_span
+    scan = verified_scan(content_key(stream))  # ``_fresh_do_record`` verified it a moment ago
+    if scan is None:
+        _, scan = stream_and_scan(doc, invocation.stream_xref)
+    inserted = b" ".join(new_operands) + b" "
+    new_stream = stream[:a] + inserted + stream[b:]
+    keep = sibling_scan_keys(doc, invocation.page_num, content_key(stream))  # before the stream changes
+    _write_flate_stream(doc, invocation.stream_xref, new_stream, model)
+    derived = derive_after_replace(scan, a, b, len(inserted), parse_cm_values(new_operands))
+    new_key = content_key(new_stream)
+    store_scan(new_key, derived, keep=keep)
+    store_verified(new_key, derived)  # derived from a parent-lexed scan: the next edit lexes nothing
 
 
 def _rewrite_native_image_matrix(
@@ -341,13 +539,13 @@ def _rewrite_native_image_matrix(
     # typed bind; callers guarantee an open doc here (native image rewrite path) - runtime behavior identical if None
     doc: fitz.Document = model.doc
     page = doc[invocation.page_num - 1]
-    parsed = _image_cm_operator(doc, invocation)
+    parsed = _image_cm(doc, invocation, model)
     if parsed is None:
         return False
-    tokens, cm_operator = parsed
+    stream, cm_record = parsed
     rot = float(rotation) % 360.0
     if invocation.is_form_nested:
-        current_cm = _cm_values_from_operands(cm_operator.operands)
+        current_cm = cm_record.cm_values
         if current_cm is None:
             return False
         new_operands = form_rect_to_stream_cm(
@@ -363,7 +561,7 @@ def _rewrite_native_image_matrix(
         # centre. On a pure move the destination AABB has the same size as
         # the current one, so preserve the un-rotated size (and thus the
         # angle) rather than squashing the image into the new AABB.
-        current_cm = _cm_values_from_operands(cm_operator.operands)
+        current_cm = cm_record.cm_values
         if current_cm is None:
             return False
         user_to_page = page_user_space_matrix(page)
@@ -407,7 +605,7 @@ def _rewrite_native_image_matrix(
         new_operands = fitz_rect_to_stream_cm(fitz.Rect(destination_rect), page, rot)
         if new_operands is None:
             return False
-    doc.update_stream(invocation.stream_xref, replace_operator_operands(tokens, cm_operator, new_operands))
+    _splice_cm_operands(doc, invocation, stream, cm_record, new_operands, model)
     _register_mutation(model, invocation.page_num - 1, destination_rect)
     return True
 
@@ -826,33 +1024,48 @@ def _q_block_paints_only_the_do(
     )
 
 
+_Q_WINDOW_LIMIT_BYTES = 65536
+
+
 def _remove_native_image_invocation(model: PDFModel, invocation: NativeImageInvocation) -> bool:
     # typed bind; callers guarantee an open doc here (native image removal path) - runtime behavior identical if None
     doc: fitz.Document = model.doc
     page = doc[invocation.page_num - 1]
-    stream = doc.xref_stream(invocation.stream_xref)
-    tokens, operators = parse_operators(stream)
-    if invocation.do_operator_index >= len(operators):
+    found = _fresh_do_record(doc, invocation, model)
+    if found is None:
+        return False
+    stream, scan, record = found
+    if not verify_do_span(stream, record.do_span):  # a child's span: verified before it is cut (A4)
         return False
     # Only the Do by default: it draws nothing but this image, and leaving the cm in
-    # place keeps the CTM of whatever the same scope draws after it.
-    start_token = operators[invocation.do_operator_index].operand_start
-    end_token = operators[invocation.do_operator_index].operator_index
+    # place keeps the CTM of whatever the same scope draws after it. A byte splice (H17):
+    # nothing else in the stream is re-serialised.
+    start, end = record.do_span
+    removed_operators = 1
     if (
-        invocation.q_operator_index is not None
-        and invocation.q_end_operator_index is not None
-        and invocation.q_operator_index < len(operators)
-        and invocation.q_end_operator_index < len(operators)
-        and invocation.q_image_invocation_count == 1
-        and _q_block_paints_only_the_do(
-            operators, invocation.q_operator_index, invocation.q_end_operator_index, invocation.do_operator_index
-        )
+        record.q_span is not None
+        and record.q_do_count == 1
+        and record.q_span[1] - record.q_span[0] <= _Q_WINDOW_LIMIT_BYTES
     ):
-        # The whole q..Q block is this image's placement (q cm /Im Do Q): drop it all.
-        start_token = operators[invocation.q_operator_index].operand_start
-        end_token = operators[invocation.q_end_operator_index].operator_index
-    new_stream = remove_operator_range(tokens, start_token, end_token)
-    doc.update_stream(invocation.stream_xref, new_stream)
+        q_start, q_end = record.q_span
+        _, window = parse_operators(stream[q_start:q_end])
+        do_positions = [i for i, op in enumerate(window) if op.name == "Do"]
+        if (
+            len(do_positions) == 1
+            and window[0].name == "q"
+            and window[-1].name == "Q"
+            and _q_block_paints_only_the_do(window, 0, len(window) - 1, do_positions[0])
+        ):
+            # The whole q..Q block is this image's placement (q cm /Im Do Q): drop it all.
+            start, end = q_start, q_end
+            removed_operators = len(window)
+    new_stream = stream[:start] + b"\n" + stream[end:]
+    keep = sibling_scan_keys(doc, invocation.page_num, content_key(stream))  # before the stream changes
+    _write_flate_stream(doc, invocation.stream_xref, new_stream, model)
+    derived = derive_after_remove(scan, start, end, removed_operators, 1)
+    new_key = content_key(new_stream)
+    store_scan(new_key, derived, keep=keep)
+    store_verified(new_key, derived)  # derived from a parent-lexed scan: the next edit lexes nothing
 
     owner_xref = _resolve_xobject_resource_owner(doc, page, invocation)
     if owner_xref is not None:
@@ -1079,7 +1292,8 @@ def _textbox_markup(
     # Idempotent: the insert, the marker and this reference all see the same story
     # even for a marker an older build stored with control characters (F16-PASTE-1).
     escaped_text = _html_mod.escape(strip_unrenderable_controls(text)).replace("\n", "<br>")
-    html_content = f'<span style="font-family: {font_name};">{escaped_text}</span>'
+    # F14: ``font_name`` can come from PDF data (a marker's ``font``); keep it inert.
+    html_content = f'<span style="font-family: {css_font_family(font_name)};">{escaped_text}</span>'
     css = f"""
                     span {{
                         font-size: {font_size}pt;
@@ -1245,12 +1459,31 @@ def add_textbox(
         insert_state["font_name"],
     )
 
-def get_object_info_at_point(model: PDFModel, page_num: int, point: fitz.Point) -> ObjectHitInfo | None:
+def get_object_info_at_point(
+    model: PDFModel,
+    page_num: int,
+    point: fitz.Point,
+    *,
+    blocking: bool = True,
+    page_input: table_objects.PageInput | None = None,
+    scan_input: PageScanSet | None = None,
+) -> ObjectHitInfo | ObjectLookupPending | None:
     """The topmost object under ``point``; ``point`` and the returned ``bbox`` are VISUAL.
 
     Native image placements are discovered in UNROTATED page space, so the point is mapped
     into that space for the test and the bbox back out (F14-MM-1b); ``rotation`` is the
     stored (raw-cm) angle.
+
+    ``blocking=False`` (the GUI path, H15) never runs table detection: when the annotation
+    and native-image steps found nothing and the page's table analysis is cold, the answer
+    is ``OBJECT_LOOKUP_PENDING``.
+
+    ``page_input`` is the click's one lazy scratch copy of the page (``table_objects.PageInput``):
+    the table steps look up with it and build nothing of their own, and an image hit never builds
+    it.  A page whose copy cannot be built is "analysis failed for now": no table, never pending.
+
+    ``scan_input`` is the click's one lazy scan set of the page (``PageScanSet``): the image steps
+    read it and walk the page's streams at most once for the whole click.
     """
     if not model.doc or page_num < 1 or page_num > len(model.doc):
         return None
@@ -1274,14 +1507,50 @@ def get_object_info_at_point(model: PDFModel, page_num: int, point: fitz.Point) 
             supports_delete=True,
             supports_rotate=kind in ("textbox", "image"),
         )
+    scan_jobs, scan_skip = model.image_scan_lookup(page_num, scan_input)
+    if not blocking and scan_jobs:
+        # A long content stream that holds an image is scanned in the child (card A5).
+        return OBJECT_LOOKUP_PENDING
     unrotated_point = visual_to_unrotated_point(page, fitz.Point(point))
-    native_hits = [
-        invocation
-        for invocation in discover_native_image_invocations(model.doc, page_num)
-        if unrotated_point in fitz.Rect(invocation.bbox)
-    ]
+    native_hits: list = []
+    if model.image_scan_failure_reason(page_num, scan_input) != INLINE_REFUSED:
+        # A page whose scan set does not fit the cache is recorded once (D12) and never scanned
+        # again: its images are unavailable, its other objects are not.
+        refused: list[bool] = []
+        discovered = discover_native_image_invocations(
+            model.doc, page_num, scan_skip, on_set_refused=lambda: refused.append(True)
+        )
+        if refused and object_probe_platform.contained_probe_supported():
+            model.mark_image_scan_failed(page_num, model.image_scan_set_key(page_num, scan_input), INLINE_REFUSED)
+        else:
+            # an id of a partial discovery (a stream skipped) is never offered: no writer resolves it
+            native_hits = [
+                inv
+                for inv in discovered
+                if inv.occurrence_index < PARTIAL_OCCURRENCE_BASE and unrotated_point in fitz.Rect(inv.bbox)
+            ]
     if not native_hits:
-        return None
+        if not blocking:
+            page_input = table_objects.page_input_for(model, page_num, page_input)
+            cached = table_objects.cached_table_rects(model, page_num, page_input)
+            if cached is None and not table_objects.table_analysis_failed(model, page_num, page_input):
+                return OBJECT_LOOKUP_PENDING
+            hits = [r for r in (cached or []) if fitz.Point(point) in r]
+            table = min(hits, key=lambda r: r.width * r.height) if hits else None
+        else:
+            table = table_objects.table_at_point(model, page_num, fitz.Point(point), page_input)
+        if table is None:
+            return None
+        return ObjectHitInfo(
+            object_kind=table_objects.TABLE_OBJECT_KIND,
+            object_id=table_objects.table_object_id(page_num, table),
+            page_num=page_num,
+            bbox=table,
+            rotation=0.0,
+            supports_move=False,
+            supports_delete=True,
+            supports_rotate=False,
+        )
     native_hit = native_hits[-1]
     return ObjectHitInfo(
         object_kind="native_image",
@@ -1698,6 +1967,7 @@ def _redact_and_restore_textbox_region(
         filtered_annots.append(saved)
     page.add_redact_annot(redact_rect)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+    ocr_history.revoke(model, page.number, [redact_rect])
     if filtered_annots:
         model.tools.annotation._restore_annots(page, filtered_annots)
     return True
@@ -1850,9 +2120,8 @@ def sync_textbox_markers_after_text_edit(
     if not centres:
         return
     page = model.doc[page_num - 1]
-    for annot in _page_annots(page):
-        payload = _load_app_object_payload(model, annot)
-        if payload is None or payload.get("kind") != "textbox":
+    for annot, payload in _app_object_annots(model, page):
+        if payload.get("kind") != "textbox":
             continue
         box = model._visual_rect_to_unrotated_rect(page, _app_object_true_rect(annot, payload)) + (-1, -1, 1, 1)
         if not any(box.contains(c) for c in centres):
@@ -1891,6 +2160,9 @@ def sync_textbox_markers_after_text_edit(
             payload[_TEXTBOX_UNSYNCED_KEY] = True
             _rewrite_textbox_payload(model, annot, payload)
             continue
+        # The marker's stored text (its JSON payload) is replaced or removed:
+        # an appended revision would keep the old payload readable (CF17).
+        model.note_saved_content_replaced([annot.xref])
         if not synced.strip():
             page.delete_annot(annot)
             continue
@@ -1930,7 +2202,8 @@ def textbox_page_words(model: PDFModel, page_num: int) -> list | None:
     if not model.doc or page_num < 1 or page_num > len(model.doc):
         return None
     page = model.doc[page_num - 1]
-    if not any((annot.info or {}).get("subject") == _TEXTBOX_OBJECT_SUBJECT for annot in _page_annots(page)):
+    markers = _marker_annots(page, _TEXTBOX_OBJECT_SUBJECT)
+    if not any((annot.info or {}).get("subject") == _TEXTBOX_OBJECT_SUBJECT for annot in markers):
         return None
     return list(content_text(page, "words"))
 
@@ -2159,7 +2432,11 @@ def move_object(model: PDFModel, request: MoveObjectRequest) -> bool:
     """Move (or resize) one object; ``False`` changes nothing and records why on
     ``model.last_object_op_refusal`` (D-OLD-MARKERS)."""
     model.last_object_op_refusal = None
-    return _record_outcome(model, _move_object_impl(model, request), request.object_kind, request.object_id)
+    moved = _move_object_impl(model, request)
+    if moved:
+        # The erase rewrote content and marker payloads the file may hold (CF17).
+        model.note_saved_content_replaced()
+    return _record_outcome(model, moved, request.object_kind, request.object_id)
 
 
 def _move_object_impl(model: PDFModel, request: MoveObjectRequest) -> bool:
@@ -2238,11 +2515,11 @@ def _rotate_native_image_absolute(
         return False
     # typed bind; callers guarantee an open doc here (native image rotate path) - runtime behavior identical if None
     doc: fitz.Document = model.doc
-    parsed = _image_cm_operator(doc, invocation)
+    parsed = _image_cm(doc, invocation, model)
     if parsed is None:
         return False
-    tokens, cm_operator = parsed
-    current_cm = _cm_values_from_operands(cm_operator.operands)
+    stream, cm_record = parsed
+    current_cm = cm_record.cm_values
     if current_cm is None:
         return False
     # Rotation about the image's own centre needs no page geometry: the
@@ -2255,7 +2532,7 @@ def _rotate_native_image_absolute(
         height,
         float(angle) % 360.0,
     )
-    doc.update_stream(invocation.stream_xref, replace_operator_operands(tokens, cm_operator, new_operands))
+    _splice_cm_operands(doc, invocation, stream, cm_record, new_operands, model)
     _register_mutation(model, invocation.page_num - 1, invocation.bbox)
     return True
 
@@ -2290,7 +2567,10 @@ def rotate_object(model: PDFModel, request: RotateObjectRequest) -> bool:
     """Rotate one object; ``False`` changes nothing and records why on
     ``model.last_object_op_refusal`` (D-OLD-MARKERS)."""
     model.last_object_op_refusal = None
-    return _record_outcome(model, _rotate_object_impl(model, request), request.object_kind, request.object_id)
+    rotated = _rotate_object_impl(model, request)
+    if rotated:
+        model.note_saved_content_replaced()  # see move_object (CF17)
+    return _record_outcome(model, rotated, request.object_kind, request.object_id)
 
 
 def _rotate_object_impl(model: PDFModel, request: RotateObjectRequest) -> bool:
@@ -2359,7 +2639,42 @@ def _rotate_object_impl(model: PDFModel, request: RotateObjectRequest) -> bool:
     _register_mutation(model, request.page_num - 1, old_rect | fitz.Rect(insert_state["bounded_visual"]))
     return True
 
-def _delete_object_impl(model: PDFModel, request: DeleteObjectRequest) -> bool:
+def _resolve_table_target(model: PDFModel, request: DeleteObjectRequest) -> fitz.Rect | None:
+    """The table the selection saw, still where it was, or ``None`` (and a recorded refusal)."""
+    parsed = table_objects.parse_table_object_id(request.object_id)
+    if parsed is None or parsed[0] != int(request.page_num):
+        _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
+        return None
+    # Re-detect: the table must still be where the selection saw it.
+    table = table_objects.matching_table(model, request.page_num, parsed[1])
+    if table is None:
+        _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
+    return table
+
+
+def _delete_table_object(
+    model: PDFModel, request: DeleteObjectRequest, resolved: fitz.Rect | None = None
+) -> bool:
+    # ``resolved`` is a frozen pre-mutation target (D4): no detection runs here.
+    table = resolved if resolved is not None else _resolve_table_target(model, request)
+    if table is None:
+        return False
+    doc = model.doc
+    if doc is None:
+        return _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
+    page_idx = request.page_num - 1
+    unrotated = table_objects.erase_table(doc[page_idx], table)
+    ocr_history.revoke(model, page_idx, [unrotated])
+    model.block_manager.rebuild_page(page_idx, model.doc)
+    _register_mutation(model, page_idx, unrotated)
+    return True
+
+
+def _delete_object_impl(
+    model: PDFModel, request: DeleteObjectRequest, resolved_table: fitz.Rect | None = None
+) -> bool:
+    if request.object_kind == table_objects.TABLE_OBJECT_KIND:
+        return _delete_table_object(model, request, resolved_table)
     if request.object_kind == "native_image":
         invocation = _find_native_image_invocation(model, request.page_num, request.object_id)
         if invocation is None:
@@ -2470,6 +2785,73 @@ def _ordered_delete_requests(requests: list[DeleteObjectRequest]) -> list[Delete
     return [*native, *others]
 
 
+def _resolve_other_target(
+    model: PDFModel, request: DeleteObjectRequest, occurrences: dict[int, set[int]]
+) -> tuple[object, ...] | None:
+    """The identity of a native-image or marker member as the ORIGINAL page has it, or ``None``
+    (and a recorded refusal) when the page holds no such object.
+
+    A native image is identified by its page and occurrence index (``occurrences`` caches one
+    discovery per page), a marker by its kind and id: the identity that two requests for the
+    same object share, whatever the spelling of the id."""
+    page_num = int(request.page_num)
+    if request.object_kind == "native_image":
+        occurrence = _native_image_occurrence(page_num, request.object_id)
+        if page_num not in occurrences:
+            known: set[int] = set()
+            if model.doc and 1 <= page_num <= len(model.doc):
+                known = {inv.occurrence_index for inv in discover_native_image_invocations(model.doc, page_num)}
+            occurrences[page_num] = known
+        if occurrence is None or occurrence not in occurrences[page_num]:
+            _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
+            return None
+        return ("native_image", page_num, occurrence)
+    if _find_app_object_annot(model, page_num, request.object_id, request.object_kind) is None:
+        _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
+        return None
+    return (str(request.object_kind), page_num, str(request.object_id))
+
+
+def _freeze_delete_plan(
+    model: PDFModel, requests: list[DeleteObjectRequest]
+) -> list[tuple[DeleteObjectRequest, fitz.Rect | None]] | None:
+    """Resolve every member against the one pre-mutation frame (D4).
+
+    Returns the ordered execution plan, or ``None`` after recording the refusal of the first
+    member that cannot be resolved. Nothing has been mutated at that point, so the batch needs
+    no rollback; executing the plan never runs table detection.
+
+    A table is paired with its frozen visual bbox. A member repeated for the same object is
+    dropped (a repeated bbox, a repeated native-image occurrence, a repeated marker id): it
+    deletes once, and a second delete can never reach whatever took the object's place in the
+    page's current order. Two different tables whose areas overlap are two members, and the
+    plan removes both original areas."""
+    plan: list[tuple[DeleteObjectRequest, fitz.Rect | None]] = []
+    seen: set[tuple[object, ...]] = set()
+    occurrences: dict[int, set[int]] = {}
+    for request in _ordered_delete_requests(list(requests)):
+        if request.object_kind != table_objects.TABLE_OBJECT_KIND:
+            identity = _resolve_other_target(model, request, occurrences)
+            if identity is None:
+                _record_outcome(model, False, request.object_kind, request.object_id)
+                return None
+            if identity in seen:
+                continue
+            seen.add(identity)
+            plan.append((request, None))
+            continue
+        table = _resolve_table_target(model, request)
+        if table is None:
+            _record_outcome(model, False, request.object_kind, request.object_id)
+            return None
+        key = (int(request.page_num), tuple(round(float(v), 2) for v in table))
+        if key in seen:
+            continue
+        seen.add(key)
+        plan.append((request, fitz.Rect(table)))
+    return plan
+
+
 def delete_objects_atomic(model: PDFModel, requests: list[DeleteObjectRequest]) -> bool:
     """Delete all requested objects as one document-and-bookkeeping transaction.
 
@@ -2478,14 +2860,20 @@ def delete_objects_atomic(model: PDFModel, requests: list[DeleteObjectRequest]) 
     model.last_object_op_refusal = None
     if not requests:
         return _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
+    plan = _freeze_delete_plan(model, requests)
+    if plan is None:
+        return False
     snapshot = model._capture_doc_snapshot()
     pending_edits = list(model.pending_edits)
     edit_count = int(model.edit_count)
     secure_save_required = bool(model.secure_save_required)
     try:
-        for request in _ordered_delete_requests(list(requests)):
+        for request, resolved_table in plan:
             if not _record_outcome(
-                model, _delete_object_impl(model, request), request.object_kind, request.object_id
+                model,
+                _delete_object_impl(model, request, resolved_table),
+                request.object_kind,
+                request.object_id,
             ):
                 # Only roll back if the document was actually touched. `_restore_doc_from_snapshot`
                 # closes and reopens `model.doc`, so running it on a pure no-op (resolution failed
@@ -2521,3 +2909,9 @@ def resize_object(model: PDFModel, request: ResizeObjectRequest) -> bool:
             destination_rect=fitz.Rect(request.destination_rect),
         )
     )
+
+
+# B7 activation gate: a direct call of a writer refuses while another transaction holds the document (write_gate).
+from model.write_gate import install_free as _install_write_gate  # noqa: E402
+
+_install_write_gate(globals())
