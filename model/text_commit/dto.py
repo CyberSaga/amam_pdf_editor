@@ -214,11 +214,14 @@ class RejectReason:
     ANNOTATIONS_NOT_INDIRECT = "annotations_not_indirect"
 
     # Tier 2R (plans/paragraph-grouping-reflow.md part C): the re-set
-    # paragraph would run into what lies below it, or its commit was refuted
-    # and taken back.  Both are terminal: no other tier may answer instead.
+    # paragraph would run into what lies below it (only the single-show tiers
+    # may answer instead, never the rebuild), its commit was refuted and taken
+    # back, or the page would look the same (hidden text).  The last two are
+    # terminal once a candidate was drawn: no other tier may answer instead.
     REFLOW_DOES_NOT_FIT = "reflow_does_not_fit"
     LINE_PITCH_DOES_NOT_FIT = "line_pitch_does_not_fit"
     TIER2R_COMMIT_FAILED = "tier2r_commit_failed"
+    EDIT_PAINTS_NOTHING = "edit_paints_nothing"
 
 
 # T16-4X S1 (X3, "one splice primitive, three grammars, one proof

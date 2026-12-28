@@ -18,7 +18,8 @@
 
 ## 2026-12-26 Editing coverage and interaction checks
 - [x] Preserve hand dragging when text indexing fails, is discarded or is cancelled. Centre repeated matches in long unspaced search previews using the text line direction.
-- [ ] Repeat the seven-document GUI sample after integration. Record word and paragraph edits separately (previously 3/7 and 0/7), verify saved output after reopening, and report explicit text reconstruction separately. Keep source identification and write safety checks intact.
+- [x] Repeat the seven-document GUI sample after integration. Record word and paragraph edits separately (previously 3/7 and 0/7), verify saved output after reopening, and report explicit text reconstruction separately. Keep source identification and write safety checks intact.
+  - 2026-12-28 result (Linux, X11 window, real pointer and key events; Windows not run): with TEXT_COMMIT_PARAGRAPH on, word 4/7 and paragraph 6/7 (4 of the 6 are single-line, 2 multi-line, none re-wrapped a line); off, 4/7 and 0/7. No commit used reconstruction. All ten commits saved and reopened with only the deleted character gone. The four refusals say the source text was not found. Paragraph scope shows U+FFFD in the editor for two characters of test-horizontal-texts.pdf.
 - [ ] Recheck large-file search pauses, preview text, first-drag copy, Ctrl+Z after page navigation, and Undo/Redo visibility at narrow window widths.
 
 ## 2026-12-23 Saving a very large file freezes the window (OA-20261223-03 = A: known limit, separate task)

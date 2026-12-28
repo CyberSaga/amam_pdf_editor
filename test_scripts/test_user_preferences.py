@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from utils.preferences import UserPreferences
+
+windows_paths = pytest.mark.skipif(
+    sys.platform != "win32", reason="C:\\ paths that differ only in case or in \\..\\ are one file on Windows only"
+)
 
 
 class _FakeStore:
@@ -112,6 +117,7 @@ def test_get_theme_recovers_from_corrupt_value():
 # --------------------------------------------------------------------------- #
 
 
+@windows_paths
 def test_recent_files_are_canonical_deduplicated_and_most_recent_first():
     prefs = UserPreferences(store=_FakeStore())
     first = r"C:\Documents\Reports\alpha.pdf"
@@ -148,6 +154,18 @@ def test_recent_files_keep_missing_paths_but_exclude_temporary_paths():
     assert prefs.get_recent_files() == [prefs.canonicalize_recent_path(missing)]
 
 
+def test_recent_files_reached_through_dot_segments_are_one_entry(tmp_path):
+    prefs = UserPreferences(store=_FakeStore())
+    prefs._is_temporary_path = lambda _path: False  # tmp_path is a temporary folder, which the list leaves out
+    first, second = tmp_path / "alpha.pdf", tmp_path / "beta.pdf"
+    again = f"{tmp_path}/folder/../alpha.pdf"
+    assert [prefs.add_recent_file(str(p)) for p in (first, second, again)] == [True] * 3
+    assert [Path(p).name for p in prefs.get_recent_files()] == ["alpha.pdf", "beta.pdf"]
+    assert prefs.remove_recent_file(f"{tmp_path}/./alpha.pdf") is True
+    assert [Path(p).name for p in prefs.get_recent_files()] == ["beta.pdf"]
+
+
+@windows_paths
 def test_remove_recent_file_uses_canonical_identity():
     prefs = UserPreferences(store=_FakeStore())
     prefs.add_recent_file(r"C:\Documents\folder\alpha.pdf")

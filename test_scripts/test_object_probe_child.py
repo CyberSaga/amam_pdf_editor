@@ -12,6 +12,7 @@ import pytest
 
 from model import table_objects
 from model.pdf_model import PDFModel
+from test_scripts.platform_marks import needs_contained_child
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -57,6 +58,7 @@ def _qt_forbidden_env(tmp_path) -> dict[str, str]:
     return {**os.environ, "PYTHONPATH": str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", "")}
 
 
+@needs_contained_child
 def test_real_child_returns_the_same_rectangles_as_table_rects(tmp_path):
     from src.render_worker.launch import child_launch
 
@@ -83,6 +85,7 @@ def test_real_child_returns_the_same_rectangles_as_table_rects(tmp_path):
     assert [tuple(r) for r in answer["rects"]] == pytest.approx(expected)
 
 
+@needs_contained_child
 def test_object_probe_flag_dispatches_without_qt(tmp_path):
     payload = fitz.open()
     payload.new_page()

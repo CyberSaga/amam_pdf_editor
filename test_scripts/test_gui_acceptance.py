@@ -11,9 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from scripts.gui_acceptance import checks
-from scripts.gui_acceptance.areas import AREAS
-from scripts.gui_acceptance.known_gaps import KNOWN_GAPS
+from scripts.gui_acceptance import checks, run
+from scripts.gui_acceptance.areas import AREAS, Area
+from scripts.gui_acceptance.driver import changed_share
+from scripts.gui_acceptance.known_gaps import KNOWN_GAPS, Gap
 from scripts.gui_acceptance.run import EVERYTHING, RULES, areas_for
 
 
@@ -95,18 +96,26 @@ def test_every_rule_pattern_matches_a_tracked_layout_path() -> None:
 
 @pytest.fixture
 def gaps(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(checks, "KNOWN_GAPS", {"demo.old_gap": "on record", "demo.never_reached": "on record", "other.gap": "x"})
+    record = Gap("no source", "on record")
+    monkeypatch.setattr(checks, "KNOWN_GAPS", {"demo.old_gap": record, "demo.never_reached": record, "other.gap": record})
 
 
 def test_a_check_is_judged_against_the_recorded_gaps(gaps: None) -> None:
     recorder = checks.Recorder("demo")
     assert recorder.check("holds", True) is True
     assert recorder.check("breaks", False, "saw 3, wanted 4") is False
-    recorder.check("old_gap", False)
+    recorder.check("old_gap", False, "refused: no source")
     statuses = {check.id: check.status for check in recorder.result.checks}
     assert statuses == {"demo.holds": "pass", "demo.breaks": "fail", "demo.old_gap": "known"}
     assert "on record" in recorder.result.checks[2].detail
     assert recorder.result.blocking
+
+
+def test_a_recorded_gap_that_fails_another_way_is_a_fail(gaps: None) -> None:
+    recorder = checks.Recorder("demo")
+    recorder.check("old_gap", False, "the editor never opened")
+    assert [check.status for check in recorder.result.checks] == ["fail"]
+    assert "NOT the recorded gap" in recorder.result.checks[0].detail
 
 
 def test_a_recorded_gap_that_holds_is_fixed_not_pass(gaps: None) -> None:
@@ -125,7 +134,7 @@ def test_an_area_that_never_started_gets_no_responsive_check(gaps: None) -> None
 def test_report_fails_on_a_failure_and_passes_on_recorded_gaps_only(gaps: None, tmp_path: Path) -> None:
     held = checks.Recorder("demo")
     held.check("holds", True)
-    held.check("old_gap", False)
+    held.check("old_gap", False, "no source")
     summary = checks.write_report(tmp_path / "ok", [held.finish()], {"head": "abc1234"})
     assert summary["verdict"] == "PASS"
     assert summary["counts"] == {"pass": 1, "fail": 0, "known": 1, "fixed": 0, "error": 0, "skip": 0}
@@ -142,6 +151,76 @@ def test_report_fails_on_a_failure_and_passes_on_recorded_gaps_only(gaps: None, 
     assert written["areas"][0]["checks"][0] == {"id": "demo.holds", "status": "pass", "detail": "", "shot": ""}
     text = (tmp_path / "ok" / "report.md").read_text(encoding="utf-8")
     assert "# GUI acceptance: PASS" in text and "demo.old_gap" in text and "demo.never_reached" in text
+
+
+def _report(directory: Path, area: str, head: str = "abc1234", **outcomes: bool) -> Path:
+    recorder = checks.Recorder(area)
+    for name, ok in outcomes.items():
+        recorder.check(name, ok, "no source")
+    checks.write_report(directory, [recorder.finish()], {"head": head})
+    return directory
+
+
+def test_summary_adds_up_the_commands_of_one_run(gaps: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    first = _report(tmp_path / "part1", "demo", holds=True, old_gap=False)
+    second = _report(tmp_path / "part2", "more", holds=True, breaks=False)
+    capsys.readouterr()
+    assert run.main(["--summary", str(first), str(second)]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("FAIL at abc1234: pass 2 | fail 1 | known 1 |")
+    assert "more.breaks" in out and "demo.old_gap" in out
+    assert run.main(["--summary", str(first)]) == 0
+
+
+def test_summary_refuses_a_rerun_and_another_commit(gaps: None, tmp_path: Path) -> None:
+    first = _report(tmp_path / "part1", "demo", holds=False)
+    rerun = _report(tmp_path / "rerun", "demo", holds=True)
+    other = _report(tmp_path / "other", "more", head="fff0000", holds=True)
+    with pytest.raises(SystemExit, match="more than one report: demo"):
+        run.main(["--summary", str(first), str(rerun)])
+    with pytest.raises(SystemExit, match="different commits"):
+        run.main(["--summary", str(first), str(other)])
+
+
+_EXTRA = "from scripts.gui_acceptance.areas import Area\nAREAS = [Area({name!r}, lambda app, r, fx: None, 'for one change')]\n"
+
+
+def test_an_extra_script_alone_runs_just_its_areas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = tmp_path / "flows.py"
+    script.write_text(_EXTRA.format(name="new_flow"), encoding="utf-8")
+    ran: list[str] = []
+
+    def fake(chosen: list[Area], *_rest: object) -> dict[str, object]:
+        ran.extend(area.name for area in chosen)
+        return {"verdict": "PASS", "counts": {}}
+
+    monkeypatch.setattr(run, "_run_all", fake)
+    monkeypatch.setattr(run.sys, "platform", "win32")
+    out = ["--out", str(tmp_path / "out")]
+    assert run.main(["--extra", str(script), *out]) == 0
+    assert run.main(["--extra", str(script), "--areas", "search,new_flow", *out]) == 0
+    assert ran == ["new_flow", "search", "new_flow"]
+
+
+def test_an_extra_script_may_not_replace_an_area_or_be_empty(tmp_path: Path) -> None:
+    script = tmp_path / "flows.py"
+    script.write_text(_EXTRA.format(name="search"), encoding="utf-8")
+    with pytest.raises(SystemExit, match="already taken: search"):
+        run.load_extra(script)
+    script.write_text("AREAS = []\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="no AREAS"):
+        run.load_extra(script)
+
+
+def test_changed_share_sees_a_pale_highlight() -> None:
+    """The colour filter of a hand-written check missed (255, 255, 127); a before / after difference does not."""
+    from PIL import Image
+
+    before = Image.new("RGB", (10, 10), (255, 255, 255))
+    after = before.copy()
+    after.paste((255, 255, 127), (0, 0, 10, 5))
+    assert changed_share(before, after) == 0.5
+    assert changed_share(before, before) == 0.0
 
 
 def test_compare_sorts_a_gap_by_what_the_base_shows() -> None:

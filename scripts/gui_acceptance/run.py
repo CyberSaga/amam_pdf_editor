@@ -6,6 +6,8 @@
     .venv\\Scripts\\python.exe -m scripts.gui_acceptance --all
     .venv\\Scripts\\python.exe -m scripts.gui_acceptance --list
     ... --base a040a3ad     afterwards run the same areas on that revision's app and compare
+    .venv\\Scripts\\python.exe -m scripts.gui_acceptance --extra FILE      the areas a script for one change adds
+    .venv\\Scripts\\python.exe -m scripts.gui_acceptance --summary DIR ... totals of reports already written
 
 Each area starts its own app window and sends it real mouse and keyboard input: leave the mouse and
 keyboard alone while it runs.  Exit code 0: no check failed.  1: a check failed or an area stopped.
@@ -18,6 +20,7 @@ import fnmatch
 import io
 import json
 import os
+import runpy
 import secrets
 import signal
 import subprocess
@@ -33,7 +36,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from scripts.gui_acceptance.areas import AREAS, Area, Fixtures, MissingFixture  # noqa: E402
-from scripts.gui_acceptance.checks import AreaResult, Recorder, compare, write_report  # noqa: E402
+from scripts.gui_acceptance.checks import AreaResult, Recorder, compare, summarize, write_report  # noqa: E402
 from scripts.gui_acceptance.driver import App, InputRefused  # noqa: E402
 
 EVERYTHING = tuple(AREAS)
@@ -185,6 +188,22 @@ def export_app(rev: str, to: Path) -> str:
     return done.stdout.strip()
 
 
+def load_extra(path: Path) -> dict[str, Area]:
+    """The areas of a script for one change: a Python file with ``AREAS``, a list of ``Area``.  They run
+    and are reported as the built-in ones are; the script itself stays outside the repository."""
+    if not path.is_file() or path.suffix != ".py":
+        raise SystemExit(f"--extra {path}: not a Python file")
+    module = runpy.run_path(str(path), run_name="gui_acceptance_extra")
+    extra: list[Area] = list(module.get("AREAS", ()))
+    names = [area.name for area in extra]
+    if not extra:
+        raise SystemExit(f"--extra {path}: it defines no AREAS")
+    clash = sorted({name for name in names if name in AREAS or names.count(name) > 1})
+    if clash:
+        raise SystemExit(f"--extra {path}: area name(s) already taken: {', '.join(clash)}")
+    return dict(zip(names, extra, strict=True))
+
+
 def run_area(area: Area, out_dir: Path, max_seconds: float, app_root: Path = REPO) -> tuple[AreaResult, bool]:
     """Run one area on a fresh app.  The result, and whether input was refused (the desktop is not
     usable, so later areas would only repeat the failure)."""
@@ -245,7 +264,7 @@ def run_area(area: Area, out_dir: Path, max_seconds: float, app_root: Path = REP
                     shot = recorder.app.shot("stopped")
                 except Exception:
                     shot = ""
-            recorder.record("completed", "error", "stopped at: " + traceback.format_exc()[-1500:] + (f" | screenshot: {shot}" if shot else ""))
+            recorder.record("completed", "error", "stopped at: " + traceback.format_exc()[-1500:].rstrip() + (f" | screenshot: {shot}" if shot else ""))
         finally:
             result = recorder.finish()
             _close(recorder, host, app_pid, area_dir)
@@ -303,19 +322,35 @@ def _close(recorder: Recorder, host: subprocess.Popen[bytes], app_pid: int | Non
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    pick = parser.add_mutually_exclusive_group(required=True)
+    pick = parser.add_mutually_exclusive_group()
     pick.add_argument("--areas", help="comma-separated area names")
     pick.add_argument("--all", action="store_true", help="every area")
     pick.add_argument("--changed", nargs="?", const="HEAD", metavar="BASE", help="areas for the paths that differ from BASE (default HEAD)")
     pick.add_argument("--list", action="store_true", help="print the areas and the path rules, run nothing")
+    pick.add_argument("--summary", nargs="+", type=Path, metavar="DIR", help="print the totals of these report directories, run nothing")
+    parser.add_argument("--extra", type=Path, metavar="FILE", help="a script whose AREAS are added; without --areas, --all or --changed: run just those")
     parser.add_argument("--plan", action="store_true", help="with --changed: print the chosen areas and why, run nothing")
     parser.add_argument("--out", type=Path, help="report directory (default test_artifacts/gui_acceptance/<time>)")
     parser.add_argument("--max-seconds", type=float, default=420.0, help="per area: the app ends itself after this long")
     parser.add_argument("--base", metavar="REV", help="then run the same areas on REV's app code and write compare.md (doubles the time)")
     args = parser.parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):  # piped output is cp950 here: a character it lacks must not stop an area
+        sys.stdout.reconfigure(errors="replace")
+
+    if args.summary:
+        try:
+            lines, verdict = summarize([json.loads((path / "report.json").read_text(encoding="utf-8")) for path in args.summary])
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"--summary: {exc}") from exc
+        print("\n".join(lines))
+        return 1 if verdict == "FAIL" else 0
+    if not (args.list or args.all or args.areas or args.changed or args.extra):
+        parser.error("give one of --areas, --all, --changed, --extra, --list, --summary")
+    extra = load_extra(args.extra) if args.extra else {}
+    available = {**AREAS, **extra}
 
     if args.list:
-        for area in AREAS.values():
+        for area in available.values():
             print(f"{area.name:12} {area.about}")
         print()
         for pattern, areas in RULES:
@@ -327,12 +362,14 @@ def main(argv: list[str] | None = None) -> int:
 
     why: dict[str, list[str]] = {}
     if args.all:
-        names = list(AREAS)
+        names = list(available)
     elif args.areas:
         names = [name.strip() for name in args.areas.split(",") if name.strip()]
-        unknown = [name for name in names if name not in AREAS]
+        unknown = [name for name in names if name not in available]
         if unknown:
-            raise SystemExit(f"unknown area(s) {unknown}; known: {', '.join(AREAS)}")
+            raise SystemExit(f"unknown area(s) {unknown}; known: {', '.join(available)}")
+    elif not args.changed:
+        names = list(extra)
     else:
         names, why = areas_for(changed_paths(args.changed))
         for name in names:
@@ -343,15 +380,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.plan:
             return 0
+        names += list(extra)
 
     out_dir = args.out or REPO / "test_artifacts" / "gui_acceptance" / datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = out_dir.resolve()
     meta: dict[str, object] = {
         "started": datetime.now().isoformat(timespec="seconds"), "head": _git_head(), "areas_requested": names,
-        "selection": f"--changed {args.changed}" if args.changed else ("--all" if args.all else "--areas"),
+        "selection": f"--changed {args.changed}" if args.changed else ("--all" if args.all else "--areas" if args.areas else "--extra"),
         "report_dir": str(out_dir),
     }
-    summary = _run_all(names, out_dir, args.max_seconds, meta, REPO)
+    if args.extra:
+        meta["extra"] = str(args.extra.resolve())
+    chosen = [available[name] for name in names]
+    summary = _run_all(chosen, out_dir, args.max_seconds, meta, REPO)
     print(f"\n{summary['verdict']}: {summary['counts']}\nreport: {out_dir / 'report.md'}", flush=True)
     failed = summary["verdict"] == "FAIL"
     if args.base:
@@ -359,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
         base_head = export_app(args.base, base_dir / "tree")
         print(f"\n==== the same areas on {args.base} ({base_head}) ====", flush=True)
         base_meta = {**meta, "started": datetime.now().isoformat(timespec="seconds"), "head": base_head, "report_dir": str(base_dir)}
-        base = _run_all(names, base_dir, args.max_seconds, base_meta, base_dir / "tree")
+        base = _run_all(chosen, base_dir, args.max_seconds, base_meta, base_dir / "tree")
         lines, broke = compare(summary, base)
         (out_dir / "compare.md").write_text("\n".join(lines), encoding="utf-8")
         print(f"compare: {out_dir / 'compare.md'}" + (f"\n{len(broke)} check(s) hold on {base_head} and not now: {broke}" if broke else ""), flush=True)
@@ -367,15 +408,15 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if failed else 0
 
 
-def _run_all(names: list[str], out_dir: Path, max_seconds: float, meta: dict[str, object], app_root: Path) -> dict[str, object]:
+def _run_all(chosen: list[Area], out_dir: Path, max_seconds: float, meta: dict[str, object], app_root: Path) -> dict[str, object]:
     results: list[AreaResult] = []
-    for index, name in enumerate(names):
-        result, refused = run_area(AREAS[name], out_dir, max_seconds, app_root)
+    for index, area in enumerate(chosen):
+        result, refused = run_area(area,out_dir, max_seconds, app_root)
         results.append(result)
         write_report(out_dir, results, meta)
         if refused:
-            for later in names[index + 1:]:
-                skipped = Recorder(later)
+            for later in chosen[index + 1:]:
+                skipped = Recorder(later.name)
                 skipped.record("completed", "error", "not run: input was refused in an earlier area (locked screen, or another window kept the foreground)")
                 results.append(skipped.result)
             break

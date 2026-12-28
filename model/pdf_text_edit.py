@@ -5130,9 +5130,24 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
         )
         if isinstance(paragraph_answer, CommitOutcome):
             tier0_outcome = paragraph_answer
-        elif paragraph_answer is not None and paragraph_answer.terminal:
-            # No other tier may answer in its place (part C): the rebuild
-            # would overprint the same neighbours, or the token is spent.
+        elif (
+            paragraph_answer is None
+            or not paragraph_answer.terminal
+            or paragraph_answer.one_line_may_answer
+        ):
+            tier0_outcome, tier0_fallback_reason = _attempt_tiered_commit(
+                model, page, page_idx, new_text, resolve_result,
+                style_overrides, new_rect, plan_token=plan_token,
+            )
+        if (
+            tier0_outcome is None
+            and isinstance(paragraph_answer, tier2r.Refusal)
+            and paragraph_answer.terminal
+        ):
+            # Its reason stands (part C): the rebuild would overprint the same
+            # neighbours, or the token is spent.  Only "does not fit" was put
+            # to the single-show tiers, which prove their own room (A2
+            # decision 47).
             if paragraph_answer.reason == RejectReason.PREVIEW_STALE:
                 model.last_commit_outcome = rejected_commit_outcome(RejectReason.PREVIEW_STALE)
                 logger.info("text_commit_preview_stale page=%s", page_num)
@@ -5144,11 +5159,6 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
                 paragraph_answer.reason, tier="tier2r"
             )
             return EditTextResult.REJECTED
-        else:
-            tier0_outcome, tier0_fallback_reason = _attempt_tiered_commit(
-                model, page, page_idx, new_text, resolve_result,
-                style_overrides, new_rect, plan_token=plan_token,
-            )
         if tier0_outcome is not None:
             # Lossless commit succeeded: no redaction happened, so no
             # pending cleanup; the page is now fidelity-protected.

@@ -393,25 +393,29 @@ def test_the_differential_calls_the_product_not_a_model_of_it(tmp_path, monkeypa
     assert _compared(tmp_path)["status"] == "error:RuntimeError"
 
 
-# -------------------------------------------------------------------------- a product defect, pinned until it is fixed
+# ----------------------------------------------------------------- one target failing leaves the other (flag on)
 
 
-def test_pinned_a_failing_paragraph_target_takes_the_one_line_preview_down(monkeypatch) -> None:
-    """KNOWN DEFECT (flag on only), review of the nine tracks, item 5.  When this turns red the defect is gone: assert the
-    opposite, that the Tier 0 target survives."""
+@pytest.mark.parametrize("broken", ["paragraph", "tier0"])
+def test_a_failing_preview_target_leaves_the_other_one_working(monkeypatch, broken: str) -> None:
     controller = pdf_controller.PDFController.__new__(pdf_controller.PDFController)
     controller.model, controller.view = MagicMock(), MagicMock()
     controller.model.text_commit_settings = TextCommitSettings(preview="plan", paragraph_grouping=True)
     controller._text_commit_preview_coordinator = MagicMock()
     controller._plan_preview_session_key = controller._plan_preview_target = None
-    monkeypatch.setattr(pdf_controller, "derive_tier0_preview_target", lambda *_a, **_k: object())
-    monkeypatch.setattr(pdf_controller, "derive_paragraph_preview_target", MagicMock(side_effect=ValueError))
+    monkeypatch.setattr(pdf_controller, "open_preview_session", MagicMock())
+    found = MagicMock(text="a", whitespace_reconstructed=False)
+    for name in ("tier0", "paragraph"):
+        derive = MagicMock(side_effect=ValueError) if name == broken else MagicMock(return_value=found)
+        monkeypatch.setattr(pdf_controller, f"derive_{name}_preview_target", derive)
     controller.on_text_edit_plan_preview_request({
         "session_key": "s", "page_idx": 0, "rect": (0, 0, 9, 9), "generation": 1, "clip_rect": (0, 0, 9, 9), "replacement_text": "b",
     })
-    assert controller._plan_preview_target is None
-    controller.view.apply_text_edit_plan_preview.assert_called_once()
-    assert controller.view.apply_text_edit_plan_preview.call_args.kwargs["reject_reason"] == "target_unresolved"
+    controller.view.apply_text_edit_plan_preview.assert_not_called()
+    asked = controller._text_commit_preview_coordinator.request.call_args.kwargs
+    assert asked["paragraph"] is (None if broken == "paragraph" else found)
+    assert asked["paragraph_only"] is (broken == "tier0")
+    assert asked["target_text"] == "a"
 
 
 # ------------------------------------------------------------------------------- pinned cases of the real corpus
@@ -419,9 +423,10 @@ def test_pinned_a_failing_paragraph_target_takes_the_one_line_preview_down(monke
 PINNED = json.loads((ROOT / "scripts/para_funnel/pinned.json").read_text(encoding="utf-8"))
 
 
-def test_the_pinned_sample_holds_failures_and_refusals_too() -> None:
+def test_the_pinned_sample_holds_refusals_too() -> None:
+    """No case fails since 2026-12-28; that the runner sees a failure is shown on the controls above."""
     ends = {row["end"].split(":")[0] for row in PINNED}
-    assert {"done", "refused", "failed"} <= ends
+    assert {"done", "refused"} <= ends
     assert len({row["family"] for row in PINNED}) >= 15 and {row["role"] for row in PINNED} == {"tuned", "holdout"}
     assert all(split.role(row["sha"]) == row["role"] for row in PINNED)
 

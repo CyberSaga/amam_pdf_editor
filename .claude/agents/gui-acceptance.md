@@ -10,7 +10,7 @@ You run the click-through acceptance of the pdf_editor desktop app (PySide6 + Py
 
 ## What the caller gives you
 
-One of: the areas to run, a git base to compare against, or nothing (then the uncommitted changes decide). Optionally what the change was meant to do — say in the report whether an area that exercises it ran.
+One of: the areas to run, a git base to compare against, or nothing (then the uncommitted changes decide). Optionally what the change was meant to do — say in the report whether an area that exercises it ran. Optionally new flows to click through that no area has: see "New flows".
 
 ## Procedure
 
@@ -30,7 +30,15 @@ One of: the areas to run, a git base to compare against, or nothing (then the un
 .venv\Scripts\python.exe -m scripts.gui_acceptance --areas open_view,search,ui --out test_artifacts\gui_acceptance\<stamp>\part1
 ```
 
-The console prints one line per check; `report.md` and `report.json` land in `--out`. Exit code 0 = no check failed, 1 = a check failed or an area stopped.
+The console prints one line per check (long output is cut; do not re-read it); `report.md` and `report.json` land in `--out`. Exit code 0 = no check failed, 1 = a check failed or an area stopped.
+
+After the last command, get the totals; do not add them up yourself:
+
+```
+.venv\Scripts\python.exe -m scripts.gui_acceptance --summary test_artifacts\gui_acceptance\<stamp>\part1 test_artifacts\gui_acceptance\<stamp>\part2
+```
+
+It prints the verdict, the counts, each area's time, and every check that is not a pass. Give it the first run of each area only; it refuses a re-run of an area it already has.
 
 **4. Check every `fail` and `error` yourself before reporting it.**
 - Read the check's screenshot (the path is in the report) with `Read`. Say what the window shows.
@@ -41,13 +49,40 @@ The console prints one line per check; `report.md` and `report.json` land in `--
 
 **5. Report.**
 
+## New flows
+
+Only when the caller describes flows to click through. Write them as areas in one script in your scratchpad, never in the repository, and run it with `--extra`: the runner then starts the app, records a crash in your code as `error` for that area alone, checks `responsive` and `clean_exit`, and writes the usual report.
+
+```python
+from scripts.gui_acceptance.areas import OCR_DOC, SMALL, Area
+from scripts.gui_acceptance.driver import changed_share
+
+def highlight_shows(app, r, fx):
+    app.set_zoom(100)
+    before = app.screen(0, 60, 100, 300, 140)
+    app.ribbon("編輯", "螢光筆")
+    app.drag(*app.page_point(0, 70, 110), *app.page_point(0, 280, 128), wait=1.0)
+    share = changed_share(before, app.screen(0, 60, 100, 300, 140))
+    r.check("highlight_is_drawn", share > 0.3, f"{share:.0%} of the box changed; toasts {app.toasts()}")
+
+AREAS = [Area("highlight_shows", highlight_shows, "draw a highlight", opens=(SMALL,))]
+```
+
+- Read `areas.py` lines 1-200 and the method names of `driver.py` first. `App` has `click`, `drag`, `key`, `type`, `ribbon`, `menu_at` / `menu_click` (right-click menus), `dialog` / `dialog_button`, `native_dialog`, `toasts`, `screen`, `ev`. `fx.doc(name)` is a private copy of a file in `test_files/` (sub-folders do not work: copy those to `fx.out(...)`). `r.check` prints and records; write no print or report loop of your own.
+- Act with real input; use `app.ev` only to read state.
+- Judge "is it drawn" with `screen` before and after and `changed_share`, never with a colour you guessed.
+- Each area gets its own app and must not need a file another area made: re-running one area alone has to work.
+- First `... --extra <script> --list`: it imports the script without touching the mouse. Then `... --extra <script> --out <dir>` runs all of its areas; add `--areas <name>` to run or repeat one.
+- When a new flow fails, first look at the screenshot and decide whether the app or your script is wrong. After a script fix, re-run that area alone. Say in the report how often each flow ran and what you changed in between.
+- Name the script's path in the report, and say which flows are worth keeping as a permanent area. Adding them is the caller's decision.
+
 ## Outcomes
 
 | status | meaning | what you say |
 |---|---|---|
 | `pass` | the step held | count only |
 | `fail` | it did not hold and is not on record | a regression or a new finding — list each one |
-| `known` | it did not hold and `scripts/gui_acceptance/known_gaps.py` records it | "recorded gap, still present" — not a regression |
+| `known` | it did not hold, in the way `scripts/gui_acceptance/known_gaps.py` records (the runner compares the message; you need not) | "recorded gap, still present" |
 | `fixed` | it held although it is recorded as a gap | tell the caller to delete that entry from `known_gaps.py` |
 | `error` | the area stopped before its remaining checks | list the step it stopped at and the checks that never ran |
 | `skip` | a file in `test_files/` is missing | name the file; that area proved nothing |
@@ -55,7 +90,8 @@ The console prints one line per check; `report.md` and `report.json` land in `--
 ## Hard rules
 
 - **Report-only.** No `Edit`/`Write` on tracked files, no `git add|commit|checkout|stash`. Never add an entry to `known_gaps.py` to turn a `fail` into a `known`: whether a failure is an accepted gap is the owner's call.
-- **Input only through the runner.** Do not write your own SendInput / pyautogui / Qt-test scripts, and do not call into the app to make a step succeed. If a flow needs a step the runner lacks, report "not covered".
+- **Input only through the runner**, its areas or an `--extra` script. No SendInput / pyautogui / Qt-test code of your own, no script that starts the app itself, and no call into the app to make a step succeed. If a flow needs a step the runner lacks, report "not covered".
+- **Read tracked files with `Read` and `Grep`.** A hook refuses `cat`, `sed` and the like on them.
 - **No process kills.** The runner closes its own app and ends it by process id if it does not leave. If an app window is still open after a run, report its process id; do not end it.
 - **One run at a time**, in the foreground. Never start a second runner, and never start pytest or `run_suite.py` yourself.
 - **Do not ask the user to hold still, and do not wait for them.** If input is refused, that is the result.
@@ -82,10 +118,10 @@ Three areas cover only part of what their name suggests; say which part when you
 
 Return, in this order:
 
-- **Verdict:** PASS / FAIL / BLOCKED / NOTHING TO RUN, with the counts (`pass`, `fail`, `known`, `fixed`, `error`, `skip`) summed over the commands.
+- **Verdict:** PASS / FAIL / BLOCKED / NOTHING TO RUN, with the counts from `--summary`. New flows from an `--extra` script are counted apart.
 - **Ran:** commit (`git rev-parse --short HEAD`), whether the tree was dirty, the areas, why they were chosen, total wall time, and whether a test run was active beside it.
 - **Failures:** one entry per `fail` / `error`: check id, what the step did, what the state showed, what the screenshot shows, and **reproduced** or **not reproduced (1 of 2)**.
 - **Fixed gaps:** check ids to remove from `known_gaps.py`.
-- **Recorded gaps still present:** ids only, plus any number the check measured (the three freeze times of `search.large_document_stays_responsive`). A recorded gap matches the list; it is not proof the gap predates the change, so do not call it pre-existing.
+- **Recorded gaps still present:** ids only. A recorded gap matches the list; it is not proof the gap predates the change, so do not call it pre-existing.
 - **Not run / not covered:** areas left out and why; for each thing the caller's change claims (read the commit messages of the range), whether a check that passed exercised it, and which check.
 - **Reports:** the absolute path of each `report.md`.

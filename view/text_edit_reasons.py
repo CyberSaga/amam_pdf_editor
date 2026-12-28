@@ -41,6 +41,7 @@ _GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("選到的段落不是上下相連的同一欄，請只調整一段", ("not_one_column",)),
     ("此頁有本程式加入的文字框，目前無法調整行距", ("textbox_on_page",)),
     ("段落重排後的檢查未通過，已還原，文件未變更", ("tier2r_commit_failed",)),
+    ("這次修改在頁面上看不見差別（例如文字是隱形的，或被其他內容蓋住），文件未變更", ("edit_paints_nothing",)),
     ("變更字型或字級需要重建文字", ("style_override_present",)),
     ("移動文字位置需要重建文字", ("geometry_override_present",)),
     ("把文字移到其他頁面需要重建文字", ("cross_page_move_requires_rebuild",)),
@@ -169,6 +170,7 @@ _NOT_REBUILDABLE = frozenset(
         "not_one_column",
         "textbox_on_page",
         "tier2r_commit_failed",
+        "edit_paints_nothing",  # a rebuild would keep the text just as hidden
     }
 )
 

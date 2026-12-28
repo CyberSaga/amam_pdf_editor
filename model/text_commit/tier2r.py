@@ -89,11 +89,32 @@ class Refusal:
     """Why this tier does not take the edit.
 
     ``reason`` is a stable code; ``terminal`` means no other tier may answer
-    in its place.
+    in its place.  A paragraph that does not fit is the one exception
+    (:attr:`one_line_may_answer`).
     """
 
     reason: str
     terminal: bool = False
+
+    @property
+    def one_line_may_answer(self) -> bool:
+        """No room to re-set the paragraph, but a single-show tier proves its
+        own room.  If it refuses too, this reason stands: a rebuild would run
+        into the same neighbours."""
+        return self.reason == RejectReason.REFLOW_DOES_NOT_FIT
+
+
+def _refuted(failure: str, otherwise: str, *, terminal: bool) -> Refusal:
+    """The refusal for a candidate :meth:`PageSession.prove` did not accept."""
+    if failure == RejectReason.EDIT_PAINTS_NOTHING:
+        # Another tier would change the same hidden text and call it done.
+        return Refusal(failure, terminal=True)
+    return Refusal(otherwise, terminal=terminal)
+
+
+def refuted_preview(failure: str) -> Refusal:
+    """:func:`_refuted` for a candidate that was only shown, never committed."""
+    return _refuted(failure, RejectReason.VERIFICATION_FAILED, terminal=False)
 
 
 # ==================================================================== targets
@@ -382,7 +403,11 @@ def verify(
     failure = retypeset.verify_retypeset(prepared.analysis, prepared.plan, doc, page)
     if failure is not None:
         return failure
-    changed = retypeset.outside_changed(before, retypeset.raster(page), prepared.plan.band)
+    after = retypeset.raster(page)
+    if before.samples == after.samples:
+        # Invisible text, or something opaque on top of it (decision 48).
+        return RejectReason.EDIT_PAINTS_NOTHING
+    changed = retypeset.outside_changed(before, after, prepared.plan.band)
     return f"outside:{changed}" if changed else None
 
 
@@ -455,7 +480,9 @@ def _commit(
         failure = session.prove(prepared)
         if failure is not None:
             logger.info("tier2r candidate refuted on scratch: %s", failure)
-            return Refusal(RejectReason.TIER2R_COMMIT_FAILED, terminal=token is not None)
+            return _refuted(
+                failure, RejectReason.TIER2R_COMMIT_FAILED, terminal=token is not None
+            )
         before = session.picture()
     finally:
         copy.close()
@@ -512,7 +539,7 @@ def _commit(
     if failure is not None:
         take_back()
         logger.warning("tier2r live verification failed, reverted: %s", failure)
-        return Refusal(RejectReason.TIER2R_COMMIT_FAILED, terminal=True)
+        return _refuted(failure, RejectReason.TIER2R_COMMIT_FAILED, terminal=True)
     return CommitOutcome(
         status=CommitStatus.COMMITTED,
         tier=CommitTier.TIER2R_PARAGRAPH_RESET,

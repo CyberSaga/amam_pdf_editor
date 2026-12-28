@@ -22,6 +22,8 @@ from model.object_requests import (
 from model.pdf_model import PDFModel
 from test_scripts.test_object_multi_select import _FakeEvent, _make_object_hit, _make_view
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 TABLE_RECT = [100.0, 200.0, 460.0, 320.0]
 
 

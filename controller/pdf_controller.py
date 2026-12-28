@@ -359,6 +359,7 @@ class PDFController:
     # test double that skips ``__init__`` reads them too.
     _deferred_session_activation_draining = False
     _deferred_session_activation_retry_armed = False
+    _deferred_session_activation_saw_modal = False
     # (session id, xref epoch) the annotation list was read under (CF5).
     _annotations_numbering: tuple[str | None, int] | None = None
     def __init__(self, model: PDFModel, view: PDFView, *, render_client=None):
@@ -2338,6 +2339,10 @@ class PDFController:
         run in arrival order; a hand-off that arrives during a modal is kept,
         not dropped."""
         self._deferred_session_activation_queue().append(callback)
+        if self._session_activation_blocked():
+            # Noted on arrival: the first drain may run after the dialog has
+            # hidden itself but before its exec() returned.
+            self._deferred_session_activation_saw_modal = True
         QTimer.singleShot(0, self._drain_deferred_session_activations)
 
     def _deferred_session_activation_queue(self) -> list:
@@ -2352,13 +2357,27 @@ class PDFController:
             # A callback is running (e.g. inside its own password prompt); the
             # outer drain picks up what arrived meanwhile when it returns.
             return
+        if self._deferred_session_activation_retry_armed:
+            return  # the retry drains the whole queue, this arrival included
         queue = self._deferred_session_activation_queue()
         self._deferred_session_activation_draining = True
         try:
             while queue:
-                if self._session_activation_blocked() or self._transaction_holds_document():
-                    # A modal, or a write transaction in flight: keep the head of the FIFO and let one shared
-                    # retry come back, so a later arrival can never overtake an earlier one.
+                if self._session_activation_blocked():
+                    self._deferred_session_activation_saw_modal = True
+                    self._schedule_deferred_session_activation_retry()
+                    return
+                if self._deferred_session_activation_saw_modal:
+                    # The dialog is hidden, but its nested loop may still be
+                    # running the timers of this pass: its caller has not
+                    # resumed, and "the active session" is still its own.
+                    # One more retry lets exec() return first.
+                    self._deferred_session_activation_saw_modal = False
+                    self._schedule_deferred_session_activation_retry()
+                    return
+                if self._transaction_holds_document():
+                    # A write transaction in flight (or a modal, above): keep the head of the FIFO and let one
+                    # shared retry come back, so a later arrival can never overtake an earlier one.
                     self._schedule_deferred_session_activation_retry()
                     return
                 callback = queue.pop(0)
@@ -7079,27 +7098,34 @@ class PDFController:
             clear_cache = getattr(self.model, "clear_verified_candidates", None)
             if callable(clear_cache):
                 clear_cache()
-            paragraph = None
-            try:
-                where = dict(
-                    page_num=page_idx + 1,
-                    rect=fitz.Rect(payload.get("rect")),
-                    original_text=payload.get("original_text"),
-                    target_span_id=payload.get("target_span_id"),
-                    target_mode=payload.get("target_mode"),
-                    # UI step 4: the same wrong-target protection as commit;
-                    # anything but the hit's ref (a dict, a twin's ref)
-                    # re-derives to a mismatch and resolves no target.
-                    source_ref=payload.get("source_ref"),
-                )
-                target = derive_tier0_preview_target(self.model, **where)
-                if self._text_commit_settings().paragraph_grouping:
-                    paragraph = derive_paragraph_preview_target(self.model, **where)
-            except Exception as exc:  # preview must never break editing
-                logger.warning(
-                    "plan preview target derivation failed: %s", type(exc).__name__
-                )
-                target = None
+
+            def derived(derive):
+                """One target; its failure costs neither editing nor the other target."""
+                try:
+                    return derive(
+                        self.model,
+                        page_num=page_idx + 1,
+                        rect=fitz.Rect(payload.get("rect")),
+                        original_text=payload.get("original_text"),
+                        target_span_id=payload.get("target_span_id"),
+                        target_mode=payload.get("target_mode"),
+                        # UI step 4: the same wrong-target protection as commit;
+                        # anything but the hit's ref (a dict, a twin's ref)
+                        # re-derives to a mismatch and resolves no target.
+                        source_ref=payload.get("source_ref"),
+                    )
+                except Exception as exc:  # preview must never break editing
+                    logger.warning(
+                        "plan preview target derivation failed: %s", type(exc).__name__
+                    )
+                    return None
+
+            target = derived(derive_tier0_preview_target)
+            paragraph = (
+                derived(derive_paragraph_preview_target)
+                if self._text_commit_settings().paragraph_grouping
+                else None
+            )
             # Cache even a None target under this key: an unresolvable
             # session must not re-run the resolve pipeline per keystroke.
             self._plan_preview_session_key = session_key
