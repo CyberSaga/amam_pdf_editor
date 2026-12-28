@@ -1688,12 +1688,15 @@ def _cid_show_candidates(
     # Type0 lookup re-verifies the evidence digest (a full font-program
     # hash), and corpus pages carry hundreds of shows sharing one font.
     resolved: dict[str, FontCapability | None] = {}
+    entries: dict[str, tuple] | None = None  # one font walk of the page, not one per resource
     for show in replay.shows:
         if show.font_resource is None:
             continue
         if show.font_resource not in resolved:
-            resolved[show.font_resource] = registry.capability(
-                page, show.font_resource
+            if entries is None:
+                entries = registry.page_font_entries(page)
+            resolved[show.font_resource] = registry.capability_from(
+                page, entries, show.font_resource
             )
         capability = resolved[show.font_resource]
         if capability is None or capability.subtype != "Type0":
