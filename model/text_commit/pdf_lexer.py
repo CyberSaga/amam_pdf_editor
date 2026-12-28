@@ -15,8 +15,8 @@ import hashlib
 import logging
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
 from enum import Enum, auto
+from typing import NamedTuple
 
 from model.inline_image_boundary import InlineImage, inline_image_end
 from model.text_commit.dto import StreamReplacement
@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 _WHITESPACE = b"\x00\t\n\x0c\r "
 _DELIMITERS = b"()<>[]{}/%"
+# Runs taken in one step (each matches the empty string, so each always matches).
+_WHITESPACE_RUN = re.compile(rb"[\x00\t\n\x0c\r ]*").match
+_COMMENT_RUN = re.compile(rb"[^\r\n]*").match
+_REGULAR_RUN = re.compile(b"[^" + re.escape(_WHITESPACE + _DELIMITERS) + b"]*").match
 # ``\d+(?:\.\d*)?`` not ``\d+\.?\d*``: adjacent repeats over one class made a
 # failing match quadratic on long digit words.
 _NUMBER_RE = re.compile(rb"\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\Z")
@@ -53,9 +57,10 @@ class TokenKind(Enum):
     INERT_RUN = auto()
 
 
-@dataclass(frozen=True)
-class StreamToken:
-    """Half-open byte range ``[start, end)`` of one token in the source."""
+class StreamToken(NamedTuple):
+    """Half-open byte range ``[start, end)`` of one token in the source.
+
+    A named tuple: a page makes a hundred thousand, and a frozen dataclass costs more to build."""
 
     kind: TokenKind
     start: int
@@ -64,10 +69,6 @@ class StreamToken:
 
 class SpliceError(ValueError):
     """A replacement cannot be applied safely; no output was produced."""
-
-
-def _is_regular(byte: int) -> bool:
-    return byte not in _WHITESPACE and byte not in _DELIMITERS
 
 
 def _scan_literal_string(data: bytes, pos: int) -> StreamToken:
@@ -282,15 +283,9 @@ def lex_content_stream(
                 continue
         c = data[pos]
         if c in _WHITESPACE:
-            end = pos + 1
-            while end < length and data[end] in _WHITESPACE:
-                end += 1
-            token = StreamToken(TokenKind.WHITESPACE, pos, end)
+            token = StreamToken(TokenKind.WHITESPACE, pos, _WHITESPACE_RUN(data, pos).end())  # type: ignore[union-attr]
         elif c == 0x25:  # %
-            end = pos + 1
-            while end < length and data[end] not in b"\r\n":
-                end += 1
-            token = StreamToken(TokenKind.COMMENT, pos, end)
+            token = StreamToken(TokenKind.COMMENT, pos, _COMMENT_RUN(data, pos).end())  # type: ignore[union-attr]
         elif c == 0x28:  # (
             token = _scan_literal_string(data, pos)
         elif c == 0x3C:  # <
@@ -314,14 +309,9 @@ def lex_content_stream(
         elif c == 0x29:  # stray )
             token = StreamToken(TokenKind.MALFORMED, pos, pos + 1)
         elif c == 0x2F:  # /
-            end = pos + 1
-            while end < length and _is_regular(data[end]):
-                end += 1
-            token = StreamToken(TokenKind.NAME, pos, end)
+            token = StreamToken(TokenKind.NAME, pos, _REGULAR_RUN(data, pos + 1).end())  # type: ignore[union-attr]
         else:
-            end = pos + 1
-            while end < length and _is_regular(data[end]):
-                end += 1
+            end = _REGULAR_RUN(data, pos + 1).end()  # type: ignore[union-attr]
             raw = data[pos:end]
             if _NUMBER_RE.match(raw):
                 token = StreamToken(TokenKind.NUMBER, pos, end)
