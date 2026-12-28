@@ -12,6 +12,7 @@ was updated in lockstep to expect the absolute path.
 
 from __future__ import annotations
 
+import ntpath
 import os
 from types import SimpleNamespace
 
@@ -54,8 +55,9 @@ def test_win_rundll32_uses_absolute_system32_path(monkeypatch) -> None:
 
     assert captured, "rundll32 Popen was not invoked"
     argv0 = captured[0][0]
-    assert os.path.isabs(argv0), f"argv[0] must be absolute, got {argv0!r}"
-    assert argv0.lower().endswith(os.path.join("system32", "rundll32.exe").lower())
+    # A Windows path, whatever platform the test runs on.
+    assert ntpath.isabs(argv0), f"argv[0] must be absolute, got {argv0!r}"
+    assert ntpath.normpath(argv0).lower().endswith(r"\system32\rundll32.exe")
     # The remaining tokens are unchanged.
     assert captured[0][1:] == ["printui.dll,PrintUIEntry", "/e", "/n", "FakePrinter"]
 

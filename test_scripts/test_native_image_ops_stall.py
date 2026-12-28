@@ -19,9 +19,13 @@ from model.content_scan import clear_scan_cache
 from model.object_requests import DeleteObjectRequest, MoveObjectRequest, ResizeObjectRequest, RotateObjectRequest
 from model.pdf_model import PDFModel
 from test_scripts.gui_stall_probe import run_gesture
+from test_scripts.platform_marks import needs_contained_child
 from test_scripts.test_gui_stall import PATHS, _path_stream
 
-pytestmark = pytest.mark.qt_serial  # asserts GUI heartbeat gaps <= 100 ms (measured ~75 ms) and <= 1 s
+pytestmark = [
+    pytest.mark.qt_serial,  # asserts GUI heartbeat gaps <= 100 ms (measured ~75 ms) and <= 1 s
+    needs_contained_child,  # without the child the scan runs on the GUI thread, by design
+]
 
 CLICK_LIMIT_MS = 100.0
 EDIT_LIMIT_MS = 1000.0  # Q1

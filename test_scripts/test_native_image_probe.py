@@ -34,6 +34,8 @@ from test_scripts.test_scan_routing_bounds import _spy_decodes
 from utils.object_probe_platform import contained_probe_supported
 from utils.pdf_object_source import xref_object_exact, xref_set_key_exact
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 IMAGE_POINT = fitz.Point(70, 55)
 needs_child = pytest.mark.skipif(

@@ -21,7 +21,7 @@ import fitz
 
 from model import doc_bytes
 from model.edit_requests import StyleOverrides
-from model.text_commit import tier2r
+from model.text_commit import donor_fonts, tier2r
 from model.text_commit.dto import FontResourceAction, RejectReason
 from model.text_commit.evidence import ReplayEvidenceCache
 from model.text_commit.fonts import DocumentFontRegistry
@@ -275,6 +275,7 @@ class PlanPreviewRenderer:
         self._evidence_cache = ReplayEvidenceCache()
         self._pre_state_baseline = PreStateBaselineCache()
         self._paragraphs: tier2r.PageSession | None = None
+        self._paragraphs_broken = False
 
     def _render_paragraph(
         self, scratch: fitz.Document, request: PlanPreviewRequest
@@ -287,22 +288,7 @@ class PlanPreviewRenderer:
             self._paragraphs = tier2r.PageSession(scratch, self._session.page_number)
         prepared = self._paragraphs.prepare(request.paragraph, request.paragraph_text)
         if isinstance(prepared, tier2r.Refusal):
-            if prepared.reason != RejectReason.REFLOW_DOES_NOT_FIT:
-                return prepared
-            shifted = self._paragraphs.prepare_shift(request.paragraph, request.paragraph_text)
-            if isinstance(shifted, tier2r.Refusal) or self._paragraphs.prove(shifted) is not None:
-                return prepared
-            return PlanPreviewResult(
-                session_key=request.session_key,
-                generation=request.generation,
-                plan_token=None,
-                reject_reason=prepared.reason,
-                png_bytes=b"",
-                clip_rect=request.clip_rect,
-                render_scale=request.render_scale,
-                new_rect=request.new_rect,
-                shift_token=shifted.token,
-            )
+            return prepared
         band = prepared.plan.band
         pictures: list[tuple[fitz.Rect, bytes]] = []
 
@@ -320,7 +306,7 @@ class PlanPreviewRenderer:
         failure = self._paragraphs.prove(prepared, look)
         if failure is not None:
             logger.info("preview tier2r candidate refuted on scratch: %s", failure)
-            return tier2r.Refusal(RejectReason.VERIFICATION_FAILED)
+            return tier2r.refuted_preview(failure)
         clip, png_bytes = pictures[0]
         return PlanPreviewResult(
             session_key=request.session_key,
@@ -334,6 +320,39 @@ class PlanPreviewRenderer:
             fits_box=True,
         )
 
+    def _paragraph_answer(
+        self, request: PlanPreviewRequest
+    ) -> PlanPreviewResult | tier2r.Refusal | None:
+        """Tier 2R's answer; ``None`` = it was not asked, or it broke."""
+        if self._paragraphs_broken or request.paragraph is None:
+            return None
+        if not tier2r.takes(request.style_overrides, request.new_rect):
+            return None
+        try:
+            return self._render_paragraph(self._ensure_scratch()[0], request)
+        except Exception as exc:  # it must not take the one-line preview down
+            self._drop_paragraphs(exc)
+            return None
+
+    def _shift_token(self, request: PlanPreviewRequest) -> str | None:
+        """The proven candidate that makes room below, for the user to choose."""
+        assert request.paragraph is not None and self._paragraphs is not None
+        try:
+            shifted = self._paragraphs.prepare_shift(request.paragraph, request.paragraph_text)
+            if isinstance(shifted, tier2r.Refusal) or self._paragraphs.prove(shifted) is not None:
+                return None
+            return shifted.token
+        except Exception as exc:
+            self._drop_paragraphs(exc)
+            return None
+
+    def _drop_paragraphs(self, exc: Exception) -> None:
+        """No more Tier 2R in this session, and a new scratch: whatever raised
+        may have left its patch on the old one."""
+        logger.warning("paragraph preview failed: %s", type(exc).__name__)
+        self.close()
+        self._paragraphs_broken = True
+
     def _ensure_scratch(self) -> tuple[fitz.Document, DocumentFontRegistry]:
         if self._scratch is None:
             self._scratch = fitz.open("pdf", self._session.snapshot_bytes)
@@ -341,43 +360,58 @@ class PlanPreviewRenderer:
         assert self._registry is not None
         return self._scratch, self._registry
 
+    @staticmethod
+    def _rejection(
+        request: PlanPreviewRequest, reason: str, *, shift_token: str | None = None
+    ) -> PlanPreviewResult:
+        # Mirror the commit path's ``_reconstruction_aware_reason``:
+        # a bare NO_MATCH claims the document lacks the text, which is
+        # only honest when ``target_text`` is a verbatim quotation. The
+        # controller flags a reconstructed target once per session, so
+        # the same condition relabels the same way here.
+        if reason == RejectReason.NO_MATCH and request.whitespace_reconstructed:
+            reason = RejectReason.TARGET_RECONSTRUCTION_UNVERIFIED
+        return PlanPreviewResult(
+            session_key=request.session_key,
+            generation=request.generation,
+            plan_token=None,
+            reject_reason=reason,
+            png_bytes=b"",
+            clip_rect=request.clip_rect,
+            render_scale=request.render_scale,
+            new_rect=request.new_rect,
+            shift_token=shift_token,
+        )
+
     def render(self, request: PlanPreviewRequest) -> PlanPreviewResult:
-        """Prepare, verify, splice, rasterize, revert on the scratch copy."""
+        """The tier order of the commit (``pdf_text_edit.edit_text``), on the scratch."""
+        answer = self._paragraph_answer(request)
+        if isinstance(answer, PlanPreviewResult):
+            return answer
+        if answer is not None:
+            logger.info("preview tier2r refused: %s", answer.reason)
+            if answer.one_line_may_answer:
+                shown = None if request.paragraph_only else self._render_show(request)
+                if shown is not None and shown.plan_token is not None:
+                    return shown
+                return self._rejection(
+                    request, answer.reason, shift_token=self._shift_token(request)
+                )
+            if answer.terminal:
+                return self._rejection(request, answer.reason)
+        if request.paragraph_only:
+            return self._rejection(
+                request, "preview_error" if self._paragraphs_broken else "target_unresolved"
+            )
+        return self._render_show(request)
+
+    def _render_show(self, request: PlanPreviewRequest) -> PlanPreviewResult:
+        """Tier 0/1: prepare, verify, splice, rasterize, revert on the scratch copy."""
 
         def _rejection(reason: str) -> PlanPreviewResult:
-            # Mirror the commit path's ``_reconstruction_aware_reason``:
-            # a bare NO_MATCH claims the document lacks the text, which is
-            # only honest when ``target_text`` is a verbatim quotation. The
-            # controller flags a reconstructed target once per session, so
-            # the same condition relabels the same way here.
-            if (
-                reason == RejectReason.NO_MATCH
-                and request.whitespace_reconstructed
-            ):
-                reason = RejectReason.TARGET_RECONSTRUCTION_UNVERIFIED
-            return PlanPreviewResult(
-                session_key=request.session_key,
-                generation=request.generation,
-                plan_token=None,
-                reject_reason=reason,
-                png_bytes=b"",
-                clip_rect=request.clip_rect,
-                render_scale=request.render_scale,
-                new_rect=request.new_rect,
-            )
+            return self._rejection(request, reason)
 
         scratch, registry = self._ensure_scratch()
-        if request.paragraph is not None and tier2r.takes(
-            request.style_overrides, request.new_rect
-        ):
-            answer = self._render_paragraph(scratch, request)
-            if isinstance(answer, PlanPreviewResult):
-                return answer
-            logger.info("preview tier2r refused: %s", answer.reason)
-            if answer.terminal:
-                return _rejection(answer.reason)
-        if request.paragraph_only:
-            return _rejection("target_unresolved")
         page = scratch[self._session.page_number]
         plan = prepare_plan(
             scratch,
@@ -480,6 +514,8 @@ class PlanPreviewRenderer:
             finally:
                 try:
                     applied.revert(scratch, compress=False)  # P3-C: see apply above
+                    if request.paragraph is not None:
+                        donor_fonts.settle(page)  # Tier 2R compares this page again
                 except BaseException:
                     self._pre_state_baseline.clear()
                     raise

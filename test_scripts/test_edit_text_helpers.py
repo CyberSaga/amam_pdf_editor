@@ -1895,15 +1895,19 @@ def test_consented_rebuild_rolls_back_when_the_page_does_not_draw_the_lossy_glyp
 
 @pytest.mark.parametrize("line_label,line", [("long", _F10_LONG), ("short", _F10_SHORT)])
 @pytest.mark.parametrize("replacement", ["\U00020000", "ok \U0001F600\U00020B9F"])
+@pytest.mark.parametrize("windows,reason", [(True, "ext_b_font_missing"), (False, "no_font_for_characters")])
 def test_consented_ext_b_rebuild_refuses_with_a_clear_reason_when_no_ext_b_font_is_installed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line_label: str, line: str, replacement: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line_label: str, line: str, replacement: str,
+    windows: bool, reason: str,
 ) -> None:
     """EXTB-SUBSET: off Windows, or with neither SimSun-ExtB nor MingLiU-ExtB
     installed, an Ext-B consented rebuild keeps refusing (page untouched) and
-    the reason names the fonts it needs."""
+    the detail names the fonts it needs.  "Install them" is the reason only
+    on Windows, where that helps (F12-DLG-4)."""
     import utils.cjk_ext_b_font as extb
 
     monkeypatch.setattr(extb, "find_ext_b_fonts", lambda: ())
+    monkeypatch.setattr(extb, "_on_windows", lambda: windows)
     pdf = tmp_path / f"f10_extb_nofont_{line_label}.pdf"
     _f10_helvetica_pdf(pdf, line)
     _f10_consented_rebuild(
@@ -1914,7 +1918,7 @@ def test_consented_ext_b_rebuild_refuses_with_a_clear_reason_when_no_ext_b_font_
         replacement,
         "refused",
         refusal_mentions=("CJK Ext-B", "simsunb.ttf", "mingliub.ttc"),
-        refusal_reason="ext_b_font_missing",
+        refusal_reason=reason,
     )
 
 

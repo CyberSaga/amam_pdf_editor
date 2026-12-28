@@ -13,6 +13,7 @@ import pytest
 
 from src.object_probe import helper_main
 from src.object_probe.memory_limit import ContainmentError
+from test_scripts.platform_marks import needs_contained_child
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -184,6 +185,7 @@ def test_v1_header_makes_the_real_child_exit_nonzero():
     assert result.returncode != 0 and result.stdout == b""
 
 
+@needs_contained_child
 @pytest.mark.needs_fixtures
 def test_real_child_on_the_cad_sample_is_complete_and_empty():
     import time

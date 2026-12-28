@@ -20,6 +20,8 @@ from model.pdf_model import PDFModel
 from test_scripts.gui_stall_probe import CombinedAnswerWatch, TableAnswerWatch, TextAnswerWatch
 from test_scripts.test_object_probe import StubRunner, _coordinator, _table_pdf
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 
 class _FakeProbe(QObject):
     tables_ready = Signal(int)

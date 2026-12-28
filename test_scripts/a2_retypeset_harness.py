@@ -2,7 +2,7 @@
 the document itself or through the model."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -180,28 +180,40 @@ def _objects(model: PDFModel) -> list[tuple[str, bytes | None]]:
     ]
 
 
-def _preview(model: PDFModel, new_text: str, starts: str = "1."):
+def _preview(
+    model: PDFModel, new_text: str, starts: str = "1.", *, paragraph: bool = True, single_target: bool = True,
+    earlier: Sequence[str] = (),
+):
+    """What the window asks for one keystroke; ``paragraph=False``: as with the flag off.
+
+    ``earlier``: the keystrokes before it, in the same editor.
+    """
     hit, _paragraph = _hit(model, starts)
     where = dict(
         page_num=1, rect=hit.target_bbox, original_text=hit.target_text,
         target_span_id=hit.target_span_id, target_mode="paragraph",
     )
-    target = derive_paragraph_preview_target(model, **where)
-    assert target is not None
-    single = derive_tier0_preview_target(model, **where)
+    target = derive_paragraph_preview_target(model, **where) if paragraph else None
+    single = derive_tier0_preview_target(model, **where) if single_target else None
+    assert (target if paragraph else single) is not None
     session = open_preview_session(
         model.doc, 0, "a2", password=model.password, serialize=model.serialize_document_bytes
     )
     renderer = PlanPreviewRenderer(session)
     try:
-        return renderer.render(
-            PlanPreviewRequest(
-                session_key="a2", generation=1, target_text=target.text,
-                replacement_text=new_text, expected_origin=None, target_bbox=None,
-                clip_rect=tuple(hit.target_bbox), render_scale=2.0, paragraph=target,
-                paragraph_text=new_text, paragraph_only=single is None,
+        for generation, text in enumerate((*earlier, new_text), 1):
+            shown = renderer.render(
+                PlanPreviewRequest(
+                    session_key="a2", generation=generation,
+                    target_text=single.text if single else target.text,
+                    replacement_text=single.replacement_for(text) if single else text,
+                    expected_origin=single.origin if single else None,
+                    target_bbox=single.bbox if single else None,
+                    clip_rect=tuple(hit.target_bbox), render_scale=2.0, paragraph=target,
+                    paragraph_text=text, paragraph_only=single is None,
+                )
             )
-        )
+        return shown
     finally:
         renderer.close()
 

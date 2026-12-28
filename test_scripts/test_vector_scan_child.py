@@ -28,6 +28,7 @@ from model.vector_paths import VectorPageRefused, scan_page
 from model.vector_paths import transport
 from model.vector_paths.extgstate import EMPTY_DIGEST, EMPTY_EXTGSTATE
 from src.object_probe import helper_main
+from test_scripts.platform_marks import needs_contained_child
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAME = (1.0, 0.0, 0.0, -1.0, 0.0, 100.0)
@@ -343,6 +344,7 @@ def test_a_memory_error_while_scanning_is_resource_limited(monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
+@needs_contained_child
 def test_the_real_child_process_answers_the_vector_scan_kind(tmp_path):
     from src.render_worker.launch import child_launch
 
@@ -764,7 +766,7 @@ def test_a_cancelled_running_job_keeps_busy_until_the_runner_retires_it(qapp, te
 
 
 def test_shutdown_of_the_real_runner_while_the_child_runs_retires_the_job_and_deletes_the_directory(
-    qapp, temp_root, monkeypatch
+    qapp, temp_root, monkeypatch, contained_probe_assumed
 ):
     from test_scripts.test_object_probe_runner import OK_MEMORY, FakeProcess
 

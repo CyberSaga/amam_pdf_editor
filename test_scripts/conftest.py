@@ -167,6 +167,20 @@ def share_lock_disabled(monkeypatch):
     monkeypatch.setattr(file_share_lock, "platform_supported", lambda: False)
 
 
+@pytest.fixture
+def contained_probe_assumed(monkeypatch):
+    """Run as if the memory-contained object-probe child can be launched here.
+
+    For tests that stub the child and check what we do with its answers: that
+    code is ours and must hold on every platform the suite runs on.  A test
+    that launches the real child uses ``platform_marks.needs_contained_child``
+    instead.  On Windows this changes nothing.
+    """
+    from utils import object_probe_platform
+
+    monkeypatch.setattr(object_probe_platform, "contained_probe_supported", lambda: True)
+
+
 @pytest.fixture(autouse=True)
 def _reset_app_stylesheet():
     """Restore QApplication stylesheet to its pre-test state after each test.

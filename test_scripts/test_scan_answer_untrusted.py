@@ -21,6 +21,8 @@ from test_scripts.test_native_image_probe import (  # noqa: F401
     model,
 )
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 NAN = float("nan")
 INF = float("inf")
 HUGE = 10**400

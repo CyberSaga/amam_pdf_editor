@@ -5,6 +5,13 @@
 
 > Note: Entries already guarded by named regression tests were pruned on 2026-12-05 (preserved in git history); only untested/irreducible pitfalls remain here.
 
+## A dialog that is already hidden may still be inside its `exec()`
+- Area: work that waits for "no modal is up" (`PDFController._run_when_session_activation_allowed`)
+- Symptom: Save As wrote the forwarded file's pages into the name the user chose for the open file; only on a loaded machine (Ubuntu CI, WSL; found 2026-12-28).
+- Cause: `accept()` hides the dialog, then the nested loop still runs the timers due in the same pass. "No visible modal" is true there, but the caller of `exec()` has not resumed.
+- Fix: remember that a modal was seen (on arrival or in a drain) and wait one more timer turn after it is gone.
+- File: `controller/pdf_controller.py`, `test_scripts/test_m3_forwarded_cli_focus.py`
+
 ## Deduplicating history boundaries: RAM compares bytes, FILE compares hash, a mixed pair never dedups
 - Area: B7 drafts 6b storage ladder (D45); `CommandManager._dedup_top_snapshot_pair`
 - Symptom: dedup re-pointed a command's before-image at a FILE revision held by its neighbour, and the plain (non-vector) command's undo then raised `TypeError` (reviewer reproduced, D45); the other direction would point a spilled boundary back at a RAM one and undo the spill (design 2.7).

@@ -195,7 +195,10 @@ class _Gui:
         return self.view.graphics_view.mapFromScene(scene)
 
     def vp_char(self, index: int, dx: float = 1.0) -> QPoint:
-        """Viewport point just right of the caret slot of character ``index``."""
+        """Viewport point just right of the caret slot of character ``index``.
+
+        ``dx=0``: on the slot itself.  A turned page rounds the click to a neighbouring pixel, and the ``l``
+        of LINE is 3.9 px wide in DejaVu Sans (Linux), so one pixel more is already nearer the next slot."""
         editor = self.editor()
         cursor = QTextCursor(editor.document())
         cursor.setPosition(index)
@@ -426,7 +429,7 @@ def test_press_places_the_caret_at_the_clicked_character(gui) -> None:
     editor = gui.open_editor()
     before = gui.geometry()
     for index in (1, 5, 11):
-        gui.click(gui.vp_char(index))
+        gui.click(gui.vp_char(index, dx=0.0))
         cursor = editor.textCursor()
         assert not cursor.hasSelection()
         assert cursor.position() == index, (index, cursor.position())
@@ -439,10 +442,10 @@ def test_shift_click_extends_selection_and_press_reveals_caret(gui) -> None:
     assert editor.caret_revealed() is False
     assert editor.cursorWidth() == 0, "the box caret stays hidden until the first interaction"
 
-    gui.click(gui.vp_char(1))
+    gui.click(gui.vp_char(1, dx=0.0))
     assert editor.caret_revealed() is True
     assert editor.cursorWidth() == 1
-    gui.click(gui.vp_char(4), Qt.ShiftModifier)
+    gui.click(gui.vp_char(4, dx=0.0), Qt.ShiftModifier)
 
     cursor = editor.textCursor()
     assert (cursor.anchor(), cursor.position()) == (1, 4)
