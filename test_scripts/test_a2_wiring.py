@@ -6,6 +6,7 @@ import json
 import fitz
 import pytest
 
+from test_scripts.a2_paragraph_fixtures import index_of  # noqa: E402
 from model import text_index_jobs
 from model.edit_commands import EditTextResult
 from model.pdf_model import PDFModel
@@ -58,7 +59,7 @@ def test_with_the_flag_off_nothing_of_a2_runs(opened, monkeypatch) -> None:
     monkeypatch.setattr(tier2r, "commit", forbidden)
     monkeypatch.setattr(tier2r, "paragraph_target", forbidden)
     model = opened(settings=TextCommitSettings())
-    paragraph = model.block_manager.get_paragraphs(0)[-2]
+    paragraph = index_of(model).get_paragraphs(0)[-2]
     before = _streams(model)
     model.edit_text(
         1, fitz.Rect(paragraph.bbox), paragraph.text + "圖", target_mode="paragraph",
@@ -86,7 +87,7 @@ def test_the_index_child_answers_the_same_paragraphs(opened) -> None:
     request = text_index_jobs.child_request(model, 1)
     answer = helper_main._answer_text([model.doc.tobytes(), request])
     texts = [p["text"] for p in json.loads(json.dumps(answer))["entry"]["paragraphs"]]
-    assert texts == [p.text for p in model.block_manager.get_paragraphs(0)]
+    assert texts == [p.text for p in index_of(model).get_paragraphs(0)]
 
 
 # ------------------------------------------------------------ commit and undo
@@ -106,11 +107,11 @@ def test_commit_undo_redo(opened, shape: str) -> None:
     assert command.outcome.allows_external_reflow is False
     after = _streams(model)
     assert after != before
-    assert wanted in [p.text for p in model.block_manager.get_paragraphs(0)]
+    assert wanted in [p.text for p in index_of(model).get_paragraphs(0)]
     assert history.undo() is True
     assert _streams(model) == before
     assert _objects(model) == objects
-    assert ITEM in [p.text for p in model.block_manager.get_paragraphs(0)]
+    assert ITEM in [p.text for p in index_of(model).get_paragraphs(0)]
     assert history.redo() is True
     assert _streams(model) == after
 
@@ -121,7 +122,7 @@ def test_a_second_edit_of_the_result_works(opened) -> None:
     assert _command(model, once).execute() is True
     twice = once.replace("現場", "")
     assert _command(model, twice).execute() is True
-    assert twice in [p.text for p in model.block_manager.get_paragraphs(0)]
+    assert twice in [p.text for p in index_of(model).get_paragraphs(0)]
 
 
 def test_an_encrypted_document_commits_and_saves(opened, tmp_path) -> None:
@@ -326,7 +327,7 @@ def test_a_click_a_typed_word_and_click_away(qapp, tmp_path, monkeypatch) -> Non
         view._finalize_text_edit_impl(TextEditFinalizeReason.CLICK_AWAY)
         assert _wait(lambda: _streams(model) != before), (dialogs, model.last_commit_outcome)
         assert model.last_commit_outcome.tier is CommitTier.TIER2R_PARAGRAPH_RESET
-        assert wanted in [p.text for p in model.block_manager.get_paragraphs(0)]
+        assert wanted in [p.text for p in index_of(model).get_paragraphs(0)]
         assert dialogs == []
     finally:
         dispose_pdf_view(view, controller, model)

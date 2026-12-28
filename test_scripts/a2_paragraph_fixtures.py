@@ -551,3 +551,9 @@ def plain_page(paragraphs: Sequence[tuple[Sequence[str], float]], pitch: float =
         for at, text in enumerate(lines):
             runs += line_runs(text, BODY, HEIGHT - (base + at * pitch))
     return PageSpec(runs)
+
+
+def index_of(model):
+    """The page 1 text index as a gesture sees it: a commit leaves the paragraph grouping to the next use."""
+    model.ensure_page_index_built(1)
+    return model.block_manager

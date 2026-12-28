@@ -7,6 +7,7 @@ from pathlib import Path
 import fitz
 import pytest
 
+from test_scripts.a2_paragraph_fixtures import index_of  # noqa: E402
 from model.pdf_model import PDFModel
 from model.text_commit import donor_fonts, system_faces
 from model.text_commit.dto import FontResourceAction, TextCommitSettings
@@ -45,12 +46,12 @@ def opened(tmp_path):
 
 
 def _wanted(model: PDFModel) -> str:
-    assert TYPED not in "".join(p.text for p in model.block_manager.get_paragraphs(0))
+    assert TYPED not in "".join(p.text for p in index_of(model).get_paragraphs(0))
     return _hit(model)[1].text.replace("設計送審", f"設計{TYPED}送審")
 
 
 def _texts(model: PDFModel) -> list[str]:
-    return [p.text for p in model.block_manager.get_paragraphs(0)]
+    return [p.text for p in index_of(model).get_paragraphs(0)]
 
 
 def _page_dict(model: PDFModel) -> str:

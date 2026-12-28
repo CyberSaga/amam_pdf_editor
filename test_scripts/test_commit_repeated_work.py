@@ -7,8 +7,10 @@ import pytest
 
 from model import page_snapshot
 from model.page_snapshot import capture_page_graph
+from model.text_block import TextBlockManager
 from model.text_commit.fonts import DocumentFontRegistry
 from model.text_commit.inspect import SourceSpanBinding, bind_source_text
+from test_scripts import a2_paragraph_fixtures as paragraphs
 
 
 @pytest.mark.parametrize("count", [2, 12])
@@ -55,3 +57,17 @@ def test_a_second_snapshot_parses_nothing_again_but_sees_a_changed_object(monkey
         doc.xref_set_key(page.xref, "Extra", f"{extra} 0 R")
         again = capture_page_graph(doc, 0, xref_epoch=0)
         assert extra in {xref for xref, _obj, _raw in again.records()}
+
+
+@pytest.mark.parametrize("grouping", [False, True])
+def test_a_commit_leaves_the_paragraph_grouping_to_the_next_use(grouping: bool) -> None:
+    with paragraphs.build(paragraphs.list_page(), "acrobat") as doc:
+        manager, eager = TextBlockManager(), TextBlockManager()
+        manager.paragraph_grouping = eager.paragraph_grouping = grouping
+        eager.rebuild_page(0, doc)
+        manager.rebuild_page_after_commit(0, doc)
+        assert manager.page_state(0) == ("stale" if grouping else "clean")
+        assert manager.get_runs(0) == eager.get_runs(0)  # the text itself is never late
+        assert (manager.get_paragraphs(0) == eager.get_paragraphs(0)) is not grouping
+        manager.rebuild_page(0, doc)  # what ensure_page_index_built does with a stale page
+        assert manager.get_paragraphs(0) == eager.get_paragraphs(0) and manager.page_state(0) == "clean"

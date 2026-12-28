@@ -32,6 +32,7 @@ from model.text_commit.preview import (
     open_preview_session,
 )
 from test_scripts import a2_paragraph_fixtures as fx
+from test_scripts.a2_paragraph_fixtures import index_of
 
 ON = TextCommitSettings(paragraph_grouping=True)
 
@@ -146,7 +147,7 @@ def _open(
 
 def _hit(model: PDFModel, starts: str = "1."):
     (paragraph,) = [
-        p for p in model.block_manager.get_paragraphs(0) if p.text.startswith(starts)
+        p for p in index_of(model).get_paragraphs(0) if p.text.startswith(starts)
     ]
     run = model.block_manager.find_run_by_id(0, paragraph.run_ids[-1])
     box = fitz.Rect(run.bbox)
