@@ -93,13 +93,24 @@ class ProofWork:
     so without a common limit the time grows with the square of the length (18 s for 128 KB of ASCII85).  The estimates
     are constants and no clock is read: the same bytes give the same answer on every machine.  A proof that holds gets
     its walk back, because the caller steps over the bytes it walked; what it decoded stays spent.  A dictionary costs
-    nothing here: it cannot reach past the next ``BI``."""
+    nothing here: it cannot reach past the next ``BI``.
 
-    __slots__ = ("decoded", "left")
+    It also remembers where the next ``EI`` is, so payloads that overlap (many images that reach one end) search
+    each byte of the stream once.  One object serves one stream."""
+
+    __slots__ = ("_ei_at", "_ei_from", "decoded", "left")
 
     def __init__(self, length: int | None = None) -> None:
         self.left: float = math.inf if length is None else 10_000_000 + 130 * length
         self.decoded = 0
+        self._ei_from = self._ei_at = -1  # no candidate starts in [_ei_from, _ei_at)
+
+    def first_ei(self, data: bytes, start: int) -> int:
+        """Where the first ``EI`` MuPDF would accept at or after ``start`` begins; the length when there is none."""
+        if not self._ei_from <= start <= self._ei_at:
+            found = _CANDIDATE.search(data, start)
+            self._ei_from, self._ei_at = start, len(data) if found is None else found.start()
+        return self._ei_at
 
     def spend(self, cost: int) -> None:
         self.left -= cost
@@ -277,12 +288,12 @@ def _payload_end(data: bytes, start: int, entries: dict[bytes, Value], work: Pro
     else:
         end = _ENDS[filters[0]](data, start, work)
     work.spend((end - start) // 8)
-    first = _CANDIDATE.search(data, start, end + 3)
-    if first is None or first.start() >= end:
+    first = work.first_ei(data, start)
+    if first >= end:
         return end
     # an EI lies inside: the end holds only if MuPDF needs every decoded byte to fill the samples
-    last = first.start()
-    for m in _CANDIDATE.finditer(data, first.end(), end + 3):
+    last = first
+    for m in _CANDIDATE.finditer(data, first + 2, end + 3):
         work.spend(200)
         if m.start() < end:
             last = m.start()
