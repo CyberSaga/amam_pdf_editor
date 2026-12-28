@@ -16,6 +16,8 @@ from src.render_worker.process_client import DocSource, JobOutcome, RenderJob, c
 from utils.helpers import qimage_from_samples
 from utils.qt_deferred import call_later
 
+_THREAD_TOKEN_PROPERTY = "thumbnail_token"
+
 
 @dataclass(frozen=True)
 class ThumbnailFileSource:
@@ -354,6 +356,10 @@ class ThumbnailCoordinator(QObject):
         worker.failed.connect(self._worker_failed)
         worker.finished.connect(thread.quit)
         worker.finished.connect(self._worker_finished)
+        # The slot is freed when the THREAD finished, not a timer turn after the worker did: the registry
+        # deletes the thread right behind this call.  A bound slot, never a lambda (GATE15-3).
+        thread.setProperty(_THREAD_TOKEN_PROPERTY, request.token)
+        thread.finished.connect(self._on_thread_finished_signal)
         self._threads[request.token] = (thread, worker)
 
         def cancel_thread() -> None:  # non-blocking, idempotent: the quit gate repeats it
@@ -424,9 +430,12 @@ class ThumbnailCoordinator(QObject):
     ) -> None:
         if succeeded and self._is_current(token, session_id, generation):
             self._active = None
-        QTimer.singleShot(0, lambda tok=token: self._thread_finished(tok))
 
-    def _thread_finished(self, token: str) -> None:
+    @Slot()
+    def _on_thread_finished_signal(self) -> None:
         # No wait here: the thread is registry-owned (``dispose=True``), joined with ``wait(0)`` on the
         # GUI thread and deleted afterwards; ``cancel_thread`` keeps the worker referenced until then.
-        self._threads.pop(token, None)
+        sender = self.sender()
+        token = sender.property(_THREAD_TOKEN_PROPERTY) if sender is not None else None
+        if isinstance(token, str):
+            self._threads.pop(token, None)

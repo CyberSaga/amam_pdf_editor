@@ -5,6 +5,12 @@
 
 > Note: Entries already guarded by named regression tests were pruned on 2026-12-05 (preserved in git history); only untested/irreducible pitfalls remain here.
 
+## A finished QThread deleted before its owner heard `finished`
+
+- Symptom: closing a window raised `Internal C++ object (PySide6.QtCore.QThread) already deleted` in `PageRenderCoordinator._cancel_active`, once in a full suite run and never alone.
+- Cause: `WorkerRegistry` sweeps on any start and on every quit poll. A sweep could see the exited thread while its `finished` calls were still queued and queued the deletion at once. `QTest.qWait` delivers `DeferredDelete` ahead of queued calls, so the thread died first: `sender()` was gone, lambdas connected to it were dropped, and the owner kept a dead wrapper with its slot taken. A plain event loop keeps the order (0 of 100 tries).
+- Fix: the registry requests the deletion through its own queued call, posted after `wait(0)` succeeded and therefore behind every `finished` call. Do not guard the owners with `isValid`: that hides the error and leaves the slot taken. Test: `test_worker_finish_before_delete.py`.
+
 ## A dialog that is already hidden may still be inside its `exec()`
 - Area: work that waits for "no modal is up" (`PDFController._run_when_session_activation_allowed`)
 - Symptom: Save As wrote the forwarded file's pages into the name the user chose for the open file; only on a loaded machine (Ubuntu CI, WSL; found 2026-12-28).

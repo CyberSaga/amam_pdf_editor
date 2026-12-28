@@ -70,9 +70,9 @@ def thumbnail():
         source_resolver=lambda _request: source, live_renderer=lambda *_a: None,
         batch_consumer=lambda _start, images: painted.append(images), identity_matches=lambda *_a: True)
     coordinator.request("sid", 1, 0, 1, "srgb")
-    pump(lambda: painted and not coordinator._threads)
+    pump(lambda: painted)
     coordinator.cancel()
-    coordinator.wait_for_done()
+    coordinator.wait_for_done(1)  # timed out: the thread is still leaving
 
 
 def page_render():

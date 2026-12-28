@@ -50,7 +50,6 @@ PINNED_DEFERRED_SITES = frozenset(
     ("controller/thumbnail_coordinator.py", "ThumbnailCoordinator._complete_process_page"),
     ("controller/thumbnail_coordinator.py", "ThumbnailCoordinator._render_live_page"),
     ("controller/thumbnail_coordinator.py", "ThumbnailCoordinator._worker_failed"),
-    ("controller/thumbnail_coordinator.py", "ThumbnailCoordinator._worker_finished"),
     ("controller/page_render_coordinator.py", "PageRenderCoordinator._consume_process_reply"),
     ("controller/scan_verifier.py", "ScanVerifier.request"),
     # shows a message about OCR text or an edit that cannot be saved; waits for the transaction to end, writes nothing
