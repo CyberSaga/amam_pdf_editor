@@ -410,8 +410,10 @@ def text_matrix(app: App, r: Recorder, fx: Fixtures) -> None:
     r.check("refusals_say_why", not unexplained, f"refused with no visible reason: {unexplained}")
 
 
-_PARAS = "[p.text for p in model.block_manager.get_paragraphs(0)]"
-_PARA_TOPS = "{p.text[:2]: round(p.bbox.y0, 1) for p in model.block_manager.get_paragraphs(0)}"
+#: The index an edit leaves is completed on its next use: ask for it like the app does.
+_INDEXED = "(model.ensure_page_index_built(1), model.block_manager)[1]"
+_PARAS = f"[p.text for p in {_INDEXED}.get_paragraphs(0)]"
+_PARA_TOPS = f"{{p.text[:2]: round(p.bbox.y0, 1) for p in {_INDEXED}.get_paragraphs(0)}}"
 _EDITOR = "view.text_editor.widget()"
 
 

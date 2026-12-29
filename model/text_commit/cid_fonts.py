@@ -87,6 +87,7 @@ _TOKEN_RE = re.compile(
     rb"<<|>>|\[|\]|/[^\s/<>\[\](){}%]*|\(|<[0-9A-Fa-f\s]*>"
     rb"|[+-]?\d+\.\d*|[+-]?\.\d+|[+-]?\d+|true|false|null|R"
 )
+_NUMBER_START = b"+-.0123456789"
 _SPACE_RE = re.compile(rb"\s*")
 
 
@@ -139,14 +140,13 @@ def _parse_value(tokens: list[bytes], pos: int, depth: int) -> tuple[object, int
     if pos >= len(tokens):
         raise PdfParseError("truncated object")
     token = tokens[pos]
-    # An indirect reference is "int int R"; resolve by lookahead.
-    if (
-        token.lstrip(b"+-").isdigit()
-        and pos + 2 < len(tokens)
-        and tokens[pos + 1].isdigit()
-        and tokens[pos + 2] == b"R"
-    ):
-        return PdfRef(int(token)), pos + 3
+    if token[0] in _NUMBER_START:  # first: a font's /W and /Widths are nearly all numbers
+        if b"." in token:
+            return float(token), pos + 1
+        # An indirect reference is "int int R"; resolve by lookahead.
+        if pos + 2 < len(tokens) and tokens[pos + 2] == b"R" and tokens[pos + 1].isdigit():
+            return PdfRef(int(token)), pos + 3
+        return int(token), pos + 1
     if token == b"<<":
         result: dict[str, object] = {}
         pos += 1
@@ -193,10 +193,7 @@ def _parse_value(tokens: list[bytes], pos: int, depth: int) -> tuple[object, int
         return None, pos + 1
     if token == b"R":
         raise PdfParseError("stray R outside an indirect reference")
-    text = token.decode("latin-1")
-    if any(c in text for c in ".eE") and text.lstrip("+-") != "":
-        return float(text), pos + 1
-    return int(text), pos + 1
+    return int(token.decode("latin-1")), pos + 1  # a stray closer: ValueError
 
 
 def parse_pdf_value(data: bytes | str) -> object:

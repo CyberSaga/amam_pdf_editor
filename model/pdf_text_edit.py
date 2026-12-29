@@ -5162,7 +5162,7 @@ def edit_text(model: PDFModel, page_num: int, rect: fitz.Rect, new_text: str,
         if tier0_outcome is not None:
             # Lossless commit succeeded: no redaction happened, so no
             # pending cleanup; the page is now fidelity-protected.
-            model.block_manager.rebuild_page(page_idx, doc)
+            model.block_manager.rebuild_page_after_commit(page_idx, doc)
             model.fidelity_protected_pages.add(page_idx)
             model.edit_count += 1
             model.last_commit_outcome = tier0_outcome

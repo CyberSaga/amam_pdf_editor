@@ -9,6 +9,7 @@ from pathlib import Path
 import fitz
 import pytest
 
+from test_scripts.a2_paragraph_fixtures import index_of  # noqa: E402
 from model.pdf_model import PDFModel
 from model.text_commit import tier2r
 from model.text_commit.dto import TextCommitSettings
@@ -49,7 +50,7 @@ def _window(tmp_path: Path, monkeypatch, *, grouping: bool = True) -> Iterator[t
 
 
 def _paragraph(model: PDFModel, starts: str):
-    (found,) = [p for p in model.block_manager.get_paragraphs(0) if p.text.startswith(starts)]
+    (found,) = [p for p in index_of(model).get_paragraphs(0) if p.text.startswith(starts)]
     return found
 
 
@@ -72,7 +73,7 @@ def _click(model: PDFModel, view, starts: str):
 
 
 def _tops(model: PDFModel) -> dict[str, float]:
-    return {p.text[:2]: round(p.bbox.y0, 1) for p in model.block_manager.get_paragraphs(0)}
+    return {p.text[:2]: round(p.bbox.y0, 1) for p in index_of(model).get_paragraphs(0)}
 
 
 def test_making_room_is_offered_and_done_only_when_asked(qapp, tmp_path, monkeypatch) -> None:
@@ -103,7 +104,7 @@ def test_making_room_is_offered_and_done_only_when_asked(qapp, tmp_path, monkeyp
         QTest.mouseClick(view.text_shift_btn, Qt.LeftButton)
         assert _wait(lambda: view.text_editor is None), said
         after = _tops(model)
-        assert wanted in [p.text for p in model.block_manager.get_paragraphs(0)]
+        assert wanted in [p.text for p in index_of(model).get_paragraphs(0)]
         assert after["1."] == tops["1."] and after["六、"] == tops["六、"]
         assert after["2."] - tops["2."] == pytest.approx(after["七、"] - tops["七、"], abs=0.11)
         assert after["2."] > tops["2."] + 15
@@ -152,7 +153,7 @@ def test_line_spacing_from_the_text_card(qapp, tmp_path, monkeypatch) -> None:
 
 def test_neither_action_shows_with_the_flag_off(qapp, tmp_path, monkeypatch) -> None:
     with _window(tmp_path, monkeypatch, grouping=False) as (model, view, _said):
-        starts = model.block_manager.get_paragraphs(0)[0].text[:2]
+        starts = index_of(model).get_paragraphs(0)[0].text[:2]
         editor = _click(model, view, starts)
         editor.setPlainText(editor.toPlainText() + fx.GROW)
         _wait(lambda: editor.plan_rejection_reason() is not None, 5)

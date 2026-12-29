@@ -448,6 +448,21 @@ class TextBlockManager:
             return
         self._build_page_index(page_num, doc[page_num])
 
+    def rebuild_page_after_commit(self, page_num: int, doc: fitz.Document) -> None:
+        """``rebuild_page``, except that the visual-line paragraph grouping waits for the next use of the page.
+
+        The grouping reads the structure tree and replays the page: most of the build, and it ran inside Apply.  Until
+        then blocks and runs are the new page's, paragraphs are the plain ones, and the page is "stale", so
+        ``ensure_page_index_built`` (every gesture and edit asks it first) builds the whole index."""
+        if not self.paragraph_grouping:
+            self.rebuild_page(page_num, doc)
+            return
+        if page_num < 0 or page_num >= len(doc):
+            logger.warning(f"rebuild_page out of range: {page_num}")
+            return
+        self.install_page_entry(page_num, extract_page_entry(page_num, doc[page_num]))
+        self.mark_page_stale(page_num)
+
     def page_state(self, page_idx: int) -> str:
         """Return cache state for 0-based page index ("missing" | "clean" | "stale")."""
         return self._page_state.get(page_idx, "missing")
