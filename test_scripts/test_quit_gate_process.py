@@ -189,6 +189,11 @@ def detach_second():
 
 
 def close_promoted():
+    # A stalled loop runs this timer right behind the primary's close, before the promotion: the
+    # close would then hit the window that is already closed and nothing would ever quit.
+    if startup["view"] is first_view:
+        QTimer.singleShot(20, close_promoted)
+        return
     requested()
     startup["view"].close()
 
@@ -198,6 +203,7 @@ if mode in ("last_close", "queued_start"):
 elif mode == "direct_quit":
     QTimer.singleShot(300, lambda: (requested(), app.quit()))
 elif mode == "promoted_close":
+    first_view = startup["view"]
     QTimer.singleShot(400, detach_second)
     QTimer.singleShot(1000, lambda: startup["view"].close())  # promotes the detached window
     QTimer.singleShot(1600, close_promoted)
@@ -246,12 +252,15 @@ def _read(path: Path) -> str | None:
 
 
 def _heartbeat(tmp_path: Path) -> int:
-    for _ in range(5):
+    """The child's beat count.  Its write truncates the file first, so an empty read means "being
+    written", never "no beats": read again, and fail as unreadable instead of counting it as 0."""
+    end = time.monotonic() + 1.0
+    while time.monotonic() < end:
         value = _read(tmp_path / "heartbeat")
         if value and value.isdigit():
             return int(value)
         time.sleep(0.01)
-    return 0
+    raise AssertionError("the child's heartbeat file stayed unreadable for 1 s")
 
 
 @pytest.mark.parametrize("mode", ["last_close", "direct_quit", "promoted_close", "queued_start"])
