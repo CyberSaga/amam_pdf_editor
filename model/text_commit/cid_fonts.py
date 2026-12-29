@@ -87,19 +87,22 @@ _TOKEN_RE = re.compile(
     rb"<<|>>|\[|\]|/[^\s/<>\[\](){}%]*|\(|<[0-9A-Fa-f\s]*>"
     rb"|[+-]?\d+\.\d*|[+-]?\.\d+|[+-]?\d+|true|false|null|R"
 )
+_SPACE_RE = re.compile(rb"\s*")
 
 
 def _tokenize(data: bytes) -> list[bytes]:
     if len(data) > _MAX_OBJECT_TEXT:
         raise PdfParseError("serialized object over the parse budget")
     tokens: list[bytes] = []
+    skip_space, match_token = _SPACE_RE.match, _TOKEN_RE.match
     pos = 0
-    while pos < len(data):
-        ch = data[pos : pos + 1]
-        if ch.isspace():
-            pos += 1
-            continue
-        if ch == b"(":
+    while True:
+        space = skip_space(data, pos)
+        if space is not None:  # always: the pattern matches the empty string
+            pos = space.end()
+        if pos >= len(data):
+            break
+        if data[pos] == 0x28:  # "("
             # Literal string: balanced parens with backslash escapes.
             depth = 1
             end = pos + 1
@@ -118,7 +121,7 @@ def _tokenize(data: bytes) -> list[bytes]:
             tokens.append(data[pos:end])
             pos = end
         else:
-            match = _TOKEN_RE.match(data, pos)
+            match = match_token(data, pos)
             if match is None:
                 raise PdfParseError(
                     f"unrecognized object syntax at byte {pos}"

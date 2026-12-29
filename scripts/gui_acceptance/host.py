@@ -128,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     timer = QTimer()
     timer.timeout.connect(beat)
+    last_beat[0] = time.perf_counter()  # the loop starts here: building the window is start-up, not a stall
     timer.start(20)
 
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)

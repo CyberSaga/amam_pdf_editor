@@ -40,6 +40,7 @@ import logging
 import re
 import struct
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any
 
 import fitz
@@ -189,6 +190,24 @@ def _collect_refs(value: object, out: list[int]) -> None:
             _collect_refs(item, out)
 
 
+def _references(head: str) -> tuple[tuple[int, ...], bool]:
+    """``(referenced xrefs in order, is a page-tree object)`` of one object's text.  Pure."""
+    refs: list[int] = []
+    try:
+        parsed = parse_pdf_value(head)
+    except Exception:
+        cleaned = _RE_P.sub("", _RE_PARENT.sub("", head))
+        return tuple(int(m) for m in _RE_REF.findall(cleaned)), bool(_RE_STRUCT_TYPE.search(head))
+    _collect_refs(parsed, refs)
+    return tuple(refs), isinstance(parsed, dict) and parsed.get("Type") in _STRUCTURAL_TYPES
+
+
+# One edit captures its page twice (the undo record and the engine's own rollback), and the next edit
+# captures nearly the same objects again: keyed by the exact text, so a changed object is parsed anew.
+_CACHED_HEAD_CHARS = 8192  # x 2048 entries: about 16 MB at most
+_cached_references = lru_cache(maxsize=2048)(_references)
+
+
 def capture_page_graph(doc: fitz.Document, page_index: int, *, xref_epoch: int) -> PageSnapshot:
     """Snapshot the page object and everything reachable from it.
 
@@ -208,18 +227,7 @@ def capture_page_graph(doc: fitz.Document, page_index: int, *, xref_epoch: int) 
                 continue
             is_stream = bool(doc.xref_is_stream(xref))
             head = obj[: obj.rfind(">>") + 2] if is_stream else obj
-            refs: list[int] = []
-            structural = False
-            try:
-                parsed = parse_pdf_value(head)
-            except Exception:
-                cleaned = _RE_P.sub("", _RE_PARENT.sub("", head))
-                refs = [int(m) for m in _RE_REF.findall(cleaned)]
-                structural = bool(_RE_STRUCT_TYPE.search(head))
-            else:
-                if isinstance(parsed, dict) and parsed.get("Type") in _STRUCTURAL_TYPES:
-                    structural = True
-                _collect_refs(parsed, refs)
+            refs, structural = (_cached_references if len(head) <= _CACHED_HEAD_CHARS else _references)(head)
             if xref != root and structural:
                 continue
             raw = doc.xref_stream_raw(xref) if is_stream else None

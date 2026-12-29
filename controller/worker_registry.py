@@ -15,7 +15,10 @@ cancels, and polls ``alive()``; nothing here blocks the GUI thread.  Qt-free at 
 
 QThread deletion (``dispose=True``) is owned here: ``QThread.deleteLater`` queued while the thread
 is still inside a ``finished`` handler makes the GUI thread block in ``~QThread`` until the handler
-returns, so the registry calls it, on the GUI thread, only once ``wait(0)`` succeeded.
+returns, so the registry calls it, on the GUI thread, only once ``wait(0)`` succeeded.  It is also
+called only after the owner heard ``finished``: a sweep (any other start, a quit poll) can see the
+exited thread while its ``finished`` calls are still queued.  Deleting it then loses ``sender()`` and
+every lambda connected to it, so the owner keeps a dead wrapper and never frees its slot.
 """
 from __future__ import annotations
 
@@ -79,7 +82,8 @@ class _ThreadEntry:
                 and self._thread.isFinished() and not self._thread.wait(0))
 
     def dispose(self) -> None:
-        """Queue the C++ object's deletion (GUI thread, after ``alive()`` turned False).  Idempotent."""
+        """Queue the C++ object's deletion.  Idempotent.  Only the reaper calls this, from a queued call
+        posted after ``alive()`` turned False (``WorkerRegistry._dispose_after_finished``)."""
         import shiboken6
 
         if self._disposed or not self.dispose_when_done:
@@ -119,6 +123,9 @@ class WorkerRegistry:
         self._workers: list[Any] = []
         self._admission_closed = False
         self._reaper: Any = None
+        #: Exited ``dispose`` entries whose deletion is queued: the owner may already have dropped its
+        #: reference, and releasing the last one would delete the C++ thread at once.
+        self._disposing: list[_ThreadEntry] = []
 
     # ---- admission: once shutdown began, nothing may start ------------------------------------
 
@@ -220,7 +227,7 @@ class WorkerRegistry:
     # ---- GUI-side deletion of finished threads -------------------------------------------------
 
     def _connect_reaper(self, thread: Any) -> None:
-        from PySide6.QtCore import QObject, QTimer, Slot
+        from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
         if self._reaper is None:
             registry = self
@@ -228,9 +235,19 @@ class WorkerRegistry:
             class _Reaper(QObject):
                 """Lives on the GUI thread; ``finished`` reaches it as a queued call."""
 
+                dispose_requested = Signal(object)
+
                 def __init__(self) -> None:
                     super().__init__()
                     self._armed = False
+                    self.dispose_requested.connect(self.dispose_entry, Qt.ConnectionType.QueuedConnection)
+
+                @Slot(object)
+                def dispose_entry(self, entry: _ThreadEntry) -> None:
+                    # This entry only: another waiting one may have finished later, with its own
+                    # ``finished`` calls still queued behind this call.
+                    registry._disposing = [e for e in registry._disposing if e is not entry]
+                    entry.dispose()
 
                 @Slot()
                 def sweep(self) -> None:
@@ -243,6 +260,14 @@ class WorkerRegistry:
             self._reaper = _Reaper()
         thread.finished.connect(self._reaper.sweep)
 
+    def _dispose_after_finished(self, entry: _ThreadEntry) -> None:
+        """Delete an exited thread behind its ``finished`` calls.  ``wait(0)`` succeeded, so those are
+        already posted to the GUI thread, and a call posted now is delivered after them."""
+        if not entry.dispose_when_done:
+            return
+        self._disposing.append(entry)
+        self._reaper.dispose_requested.emit(entry)
+
     def _sweep(self) -> bool:
         """Drop finished thread entries, deleting the ``dispose`` ones; ``True`` when a thread has
         emitted ``finished`` but is still inside a handler (a later sweep must look again)."""
@@ -254,7 +279,7 @@ class WorkerRegistry:
             if not entry.alive():
                 self.unregister(entry)
                 if isinstance(entry, _ThreadEntry):
-                    entry.dispose()
+                    self._dispose_after_finished(entry)
             elif isinstance(entry, _ThreadEntry) and entry.awaiting_exit():
                 waiting = True
         return waiting
@@ -302,7 +327,7 @@ class WorkerRegistry:
             else:
                 self.unregister(worker)
                 if isinstance(worker, _ThreadEntry):
-                    worker.dispose()
+                    self._dispose_after_finished(worker)
         return running
 
 

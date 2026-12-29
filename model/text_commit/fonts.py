@@ -864,13 +864,23 @@ class DocumentFontRegistry:
         ``FONT_FACE_UNAVAILABLE`` — rather than to the wrong font
         (:func:`page_scoped_font_entry`).
         """
-        match: tuple | None = None
-        for entry in page.get_fonts(full=True):
-            if entry[4] == resource_name and page_scoped_font_entry(entry):
-                match = entry
-        if match is None:
-            return None
-        return self._resolve(page, match)
+        return self.capability_from(page, self.page_font_entries(page), resource_name)
+
+    @staticmethod
+    def page_font_entries(page: fitz.Page) -> dict[str, tuple]:
+        """The PAGE-SCOPED ``get_fonts(full=True)`` entries by resource name (the last one wins).
+
+        For a caller that resolves several names in one pure read of the page:
+        ``get_fonts`` walks every font the page reaches, so one walk per name is
+        O(N^2) (98 fonts: 0.25 s of a commit).  Never keep it across a write."""
+        return {entry[4]: entry for entry in page.get_fonts(full=True) if page_scoped_font_entry(entry)}
+
+    def capability_from(
+        self, page: fitz.Page, entries: dict[str, tuple], resource_name: str
+    ) -> FontCapability | None:
+        """:meth:`capability` over an already read :meth:`page_font_entries`."""
+        entry = entries.get(resource_name)
+        return None if entry is None else self._resolve(page, entry)
 
     def _resolve(self, page: fitz.Page, entry: tuple) -> FontCapability:
         # Both callers pre-filter with :func:`page_scoped_font_entry`, so the
