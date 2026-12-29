@@ -13,6 +13,7 @@ serialization per overlay render); its inventory covers ``NOT_A_WRITE_ENTRY`` an
 from __future__ import annotations
 
 import inspect
+import re
 from pathlib import Path
 
 import fitz
@@ -381,6 +382,23 @@ def test_an_undo_snapshot_and_the_engine_serializer_keep_the_id(session: Session
     assert before[1].diff(sweep.content_state(doc)) == {}
 
 
+#: One PDF string as MuPDF prints it: ``<hex>``, or ``(text)`` with ``\\``, ``(`` and ``)`` escaped.  It picks the
+#: second form when enough of the (random) id bytes are printable, so an id can hold a space, ``<`` or ``]``.
+_PDF_STRING = re.compile(r"<[0-9A-Fa-f]*>|\((?:\\.|[^\\()])*\)", re.DOTALL)
+
+
+def _id_pair(array: str) -> list[str]:
+    pair = _PDF_STRING.findall(array)
+    assert len(pair) == 2 and array == f"[{pair[0]}{pair[1]}]", f"unexpected /ID {array!r}"
+    return pair
+
+
+def test_an_id_pair_is_read_in_either_string_form() -> None:
+    first = "<37557BC2AE29C397C3AAC29BC2A3C3A9>"
+    for second in ("<C8EB6FA5E99DF90AEE7094D7FA16CF22>", r"(B#\225\r A\323]<\3318\3210p\320')", r"(a\)b \(c><\\)"):
+        assert _id_pair(f"[{first}{second}]") == [first, second]
+
+
 @pytest.mark.parametrize("session", ["plain", "aes"], indirect=True)
 def test_every_user_save_still_writes_a_new_id(session: Session, tmp_path: Path) -> None:
     """The other half: a snapshot keeps the ``/ID``, a file the user saves gets a new second element (the first,
@@ -390,7 +408,7 @@ def test_every_user_save_still_writes_a_new_id(session: Session, tmp_path: Path)
         with fitz.open(path) as doc:
             if session.password:
                 doc.authenticate(session.password)
-            return doc.xref_get_key(-1, "ID")[1].strip("[]").replace("><", "> <").split()
+            return _id_pair(doc.xref_get_key(-1, "ID")[1])
 
     first, second = ids(session.path)
     saved = tmp_path / "as.pdf"
