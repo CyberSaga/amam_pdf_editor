@@ -141,7 +141,8 @@ startup = main.run(argv=argv, start_event_loop=False)
 app = QApplication.instance()
 ok, held = start_held("1")
 assert ok
-startup["view"].closed.connect(lambda: stamp("closed_accepted"))
+if mode != "promoted_close":  # there the LAST window's close counts: see close_promoted
+    startup["view"].closed.connect(lambda: stamp("closed_accepted"))
 
 beats = [0]
 
@@ -194,6 +195,9 @@ def close_promoted():
     if startup["view"] is first_view:
         QTimer.singleShot(20, close_promoted)
         return
+    # Workers are held from this close on, not from the primary's: the promoted window may still be
+    # drawing its page then, and a held render makes its own close time out and be ignored.
+    startup["view"].closed.connect(lambda: stamp("closed_accepted"))
     requested()
     startup["view"].close()
 
