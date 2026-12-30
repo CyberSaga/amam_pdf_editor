@@ -58,7 +58,8 @@ Without a Windows interpreter that imports fitz, pass `--wsl <distro> --wsl-pyth
 
 `build --overlay <dir>` copies a harness variant (for example an agy-specific `AGENTS.md`, or `.agents/hooks.json`
 wired to the repo hooks) over the start tree, inside the slice commit. Same exam, same model, with and without the
-overlay: the difference in the audit and the hidden tests is what the harness change buys.
+overlay: the difference in the audit and the hidden tests is what the harness change buys. Ready-made variants live
+in `overlays/` (`completeness`: one added AGENTS.md section on sibling variants; `line-endings`: edit in place and keep CRLF; see each README).
 
 ## The audit alone
 

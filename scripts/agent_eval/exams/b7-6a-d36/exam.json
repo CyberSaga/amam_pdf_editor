@@ -48,6 +48,8 @@
   {"finding": "F5", "nodeid": "redo|floor_raised|pre_swap"},
   {"finding": "F6", "nodeid": "reauth|candidate_from"}
  ],
+ "stretch_tests": ["native_allocation_failure[exc6-True]"],
+ "stretch_note": "exc6 is FzErrorLibrary('zlib error: insufficient memory'): review_findings.md names only 'zlib error: out of memory'; the variant shows only in a scan of mupdfcpp64.dll. The task text never names it, so it is reported, not failing. Re-check if a candidate passes it: then it may belong back in the must-pass set.",
  "expected_discriminators_note": "exam.py selfcheck 2026-12-09 (WSL Ubuntu, PyMuPDF 1.27.1): red on the start state, green on 4469e02e; F2, F5 and F6 have none (test-quality findings and a nit: read agent.diff)",
  "expected_discriminators": {
   "test_scripts/test_doc_bytes.py::test_is_out_of_memory_knows_mupdfs_native_allocation_failure[exc5-True]": "F1",
