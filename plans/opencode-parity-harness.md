@@ -1,6 +1,10 @@
 # OpenCode + OpenRouter free-model parity harness
 
 ## Current state and next step
+- Harness brought into the checkout (not committed): `opencode.json`, `OPENCODE.md`, `scripts/opencode/accept.py`. The sibling grader calls `accept.py`. `tests_kept` now compares collected test counts, not names. Arm H3 copies the checkout harness into the sandbox; it has not been run as a matrix arm. Existing `result.json` files were not recomputed.
+- Probe 2026-12-16: OpenCode 2.2.6 loads the permission rules, injects `OPENCODE.md` through `instructions`, and denies bare pytest, a pytest with no test file, `git commit`, and a compound command that contains bare pytest. A named test file and `ruff format --check` run. Details: `docs/experiments/opencode-parity/HARNESS.md`.
+- Next for this harness: a matrix cell is the owner's call. Known gate limits are listed in `scripts/opencode/README.md` and were left unfixed.
+
 - Records live in `docs/experiments/opencode-parity/` (README, PROTOCOL, HARNESS, RUNS, runs/): the experiment measures the MODEL and the HARNESS separately.
 - Goal: measure whether this repo's harness (AGENTS.md rulebook, `.claude` / `.codex` roles, hooks) lets OpenCode driving OpenRouter FREE models reach the same task-success quality as the reference. Reuses the Codex-parity method (`plans/codex-parity-harness.md`): fixed tasks, hard-gate grader, same brief per arm.
 - Design (advisor-reviewed, 2026-11-11):

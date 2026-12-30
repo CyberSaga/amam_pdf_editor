@@ -10,3 +10,15 @@ OpenCode 2.2.6 (WSL), standalone server, `--auto` approvals, global config provi
 | Do the repo's hook scripts run under OpenCode? | UNVERIFIED, expected NO: they are Claude and Codex hooks; nothing wires them into OpenCode. First run: no hook fired, so the whole-suite rule was unenforced. |
 | Do role files (`.claude/agents`, `.codex/agents`) reach OpenCode? | UNVERIFIED, expected no. |
 | Environment shim | The rulebook names Windows paths; a note in every brief maps them to the Linux venv. |
+
+## Repository harness (added after the matrix; not the identity of the runs above)
+
+The checkout now carries the OpenCode harness used by arm H3: `opencode.json`, `OPENCODE.md`, `scripts/opencode/accept.py`. `opencode.json` loads `OPENCODE.md` and denies the forbidden shell commands. The grader's three new gates call `scripts/opencode/accept.py`.
+
+Checked on OpenCode 2.2.6, 2026-12-16, throwaway directory, no repository sources sent:
+
+- `opencode debug agents`: the 32 rules from `opencode.json` are present, in order, on the `build` agent. Two later rules deny the browser tool and the browser skill; they do not change a shell decision.
+- One session, `openrouter/nvidia/nemotron-3.5-super-vl:free`, inside the private namespace, told not to read files: it quoted the `OPENCODE.md` sentence "An implementation task is not finished while the working tree still equals HEAD." So `instructions` reaches the model.
+- Same session and a second one: `echo control-ok` ran; `pytest --version`, `python3 -m pytest --version`, `python -m pytest --version -q`, `git commit -m probe`, and `echo compound-ok && pytest --version` were denied (`Permission denied: shell`); `python -m pytest test_scripts/test_probe.py --collect-only -q`, the same file with `-q --tb=short` before the path, and `python -m ruff format --check` ran.
+
+The deny is on the command text. It is not a sandbox. Limits of the gates are in `scripts/opencode/README.md`.

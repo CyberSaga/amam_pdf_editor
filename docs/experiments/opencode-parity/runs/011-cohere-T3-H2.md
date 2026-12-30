@@ -12,3 +12,6 @@ Shared held-out failure: both runs wrote `service._process is None` in `finish_o
 Comparison, cohere T3 L1: H1 FAIL (run 006), H0 FAIL (cell 15), H2 FAIL x2. H2 did not change the outcome; the denial removed the whole-suite run but not the missing red-first or the untested attribute assumption. n=2, no review.
 
 Infra (not counted): the first attempts of both cells were an idle-watchdog stall (r1) and a daily-cap hit (r2); moved to `runs/_infra/` and re-run.
+
+## Fable diff review (2026-12-16)
+Both FAIL verdicts confirmed, and both are worse than the baseline: each run appends the `QLocalServer` to the owned-services list and never closes it, so `finish_owned_shutdown` raises `AttributeError` (`_process`) on every shutdown of a primary, not only in the hand-off window. r1 adds a `hasattr(service, 'shutdown')` guard that skips the server; r2 attaches a `shutdown()` to the server that would work, but the `_process` scan raises first. Neither run added a test in `test_scripts/`.

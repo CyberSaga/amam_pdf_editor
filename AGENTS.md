@@ -21,8 +21,10 @@ Codex rulebook; CLAUDE.md remains the rulebook for Claude. Precedence: the owner
 |---|---|---|
 | `reader` | gpt-6.1-terra / medium | read-only exploration, findings as `file:line` |
 | `fast-worker` | gpt-6-luna / low | fully specified mechanical edits only |
-| `deep-reasoner` | gpt-6.1-sol / xhigh | read-only root cause, design trade-offs |
-| `plan-code-reviewer` | gpt-6.1-sol / high | diff-vs-plan verdict before done |
+| `deep-reasoner` | gpt-6.2-sol / xhigh | read-only root cause, design trade-offs |
+| `plan-code-reviewer` | gpt-6.2-sol / high | diff-vs-plan verdict before done |
+
+- Owner authorizes proactive delegation: when useful, prefer suitable lower-cost subagents for bounded investigation or mechanical work, especially when the main session uses Astra, Sol, Carbon, or Neon. Judge total quota cost as well as token count; retain the role, implementation, review, and serial-spawn rules below. Higher-priority runtime instructions and available roles still apply.
 
 ## Editing existing files
 

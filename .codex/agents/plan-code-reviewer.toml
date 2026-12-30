@@ -1,6 +1,6 @@
 name = "plan-code-reviewer"
 description = "Review-only: bug-hunts the current diff with an inline checklist, then judges it against the governing plan (plans/*.md, TODOS.md) and the Done hygiene. Returns a fixed output block. Never edits, never commits."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 model_verbosity = "medium"
 developer_instructions = '''
