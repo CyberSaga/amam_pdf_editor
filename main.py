@@ -454,7 +454,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         for source_view in list(registry["emptied"]):
             if not _holds_draft(_controller_of(source_view)):
                 _discard(registry["emptied"], source_view)
-                _close_if_emptied_secondary(source_view)
+                _close_if_emptied(source_view)
         if registry["promotion"] and not registry["releases"]:
             registry["promotion"] = not _try_promote_secondary()
         if not registry["promotion"]:
@@ -502,6 +502,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         detached_view.controller = detached_controller
         detached_controller.activate()
         detached_controller.set_session_handoff_callback(functools.partial(hand_off_session, detached_view))
+        detached_view.sig_document_tab_drag_moved.connect(functools.partial(preview_tab_drop, detached_view))
         state = detached_controller._get_ui_state(session_id)
         state.current_page = min(payload.current_page, len(detached_model.doc) - 1)
         state.scale = payload.scale
@@ -542,27 +543,71 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         contexts.extend((ctx["view"], ctx["controller"]) for ctx in startup_ctx["secondary_windows"])
         return contexts
 
-    def _drop_target_window(source_view: Any, global_pos: Any) -> tuple[Any, Any] | None:
-        """The other editor window under ``global_pos`` (topmost), if any."""
-        from PySide6.QtWidgets import QApplication
+    def _drop_target_view(source_view: Any, global_pos: Any) -> Any | None:
+        """The editor window a tab of ``source_view`` released at ``global_pos`` merges into, if any.
+        No side effects: it answers every move of the drag as well as the drop.
 
+        A visible other editor window takes the drop anywhere on it.  Where ``source_view`` itself
+        is on top (the press raised it, so it covers any window it overlaps), a window behind it
+        takes the drop on its document tab bar only: elsewhere the user sees just the source.
+        A place covered by another program matches nothing."""
         if not (hasattr(global_pos, "x") and hasattr(global_pos, "y")):
             return None
-        widget = QApplication.widgetAt(global_pos)
-        window = widget.window() if widget is not None else None
-        if window is None or window is source_view or not window.isVisible():
+        window = source_view.window_under_dragged_tab(global_pos)
+        if window is None:
             return None
-        for target_view, target_controller in _window_contexts():
-            if target_view is window:
-                if target_controller is None and target_view is startup_ctx["view"]:
-                    target_controller = attach_and_activate_controller()
-                    target_view.ensure_heavy_panels_initialized()
-                return (target_view, target_controller) if target_controller is not None else None
-        return None
+        others = [view for view, _controller in _window_contexts() if view is not source_view and view.isVisible()]
+        if any(view is window for view in others):
+            return window
+        if window is not source_view:
+            return None
+        zones = [
+            (abs(zone.center().y() - global_pos.y()), index, view)
+            for index, view in enumerate(others)
+            if not view.isMinimized() and not view.isFullScreen()
+            and (zone := view.document_tab_drop_zone()).contains(global_pos)
+        ]
+        return min(zones)[2] if zones else None
 
-    def _close_if_emptied_secondary(source_view: Any) -> None:
+    def _drop_target_window(source_view: Any, global_pos: Any) -> tuple[Any, Any] | None:
+        """``_drop_target_view`` with its controller (a primary without one gets it here)."""
+        target_view = _drop_target_view(source_view, global_pos)
+        if target_view is None:
+            return None
+        target_controller = _controller_of(target_view)
+        if target_controller is None and target_view is startup_ctx["view"]:
+            target_controller = attach_and_activate_controller()
+            target_view.ensure_heavy_panels_initialized()
+        return (target_view, target_controller) if target_controller is not None else None
+
+    def preview_tab_drop(source_view: Any, global_pos: Any) -> None:
+        """Mark the window that would take the dragged tab; no mark while a draft would refuse it."""
+        target_view = _drop_target_view(source_view, global_pos)
+        if target_view is not None and (
+            _holds_draft(_controller_of(source_view)) or _holds_draft(_controller_of(target_view))
+        ):
+            target_view = None
+        source_view.show_tab_drop_hint(target_view)
+
+    def _close_later_if_emptied(source_view: Any) -> None:
+        # After the sender has closed its copy of the session; through the registry sequence, so a
+        # draft the source begins meanwhile defers the auto-close.
+        if source_view not in registry["emptied"]:
+            registry["emptied"].append(source_view)
+        _schedule_registry_drain(0)
+
+    def _close_if_emptied(source_view: Any) -> None:
+        """Close a window whose last tab was dragged away.  The primary too, while another window is
+        open: its close promotes a secondary.  Only a drag gets here; Ctrl+W keeps the empty shell."""
         if source_view is startup_ctx["view"]:
-            return  # the primary keeps its empty shell, as after Ctrl+W
+            model = startup_ctx["model"]
+            if (
+                model is not None
+                and not model.session_ids
+                and any(ctx["view"].isVisible() for ctx in startup_ctx["secondary_windows"])
+            ):
+                source_view.close()
+            return
         for ctx in startup_ctx["secondary_windows"]:
             if ctx["view"] is source_view and not ctx["model"].session_ids:
                 source_view.close()
@@ -581,7 +626,10 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
             return False
         target = _drop_target_window(source_view, global_pos)
         if target is None:
-            return create_detached_window(payload, global_pos)
+            created = create_detached_window(payload, global_pos)
+            if created:
+                _close_later_if_emptied(source_view)  # its only tab was dragged out again
+            return created
         target_view, target_controller = target
         if _holds_draft(target_controller):
             target_controller._refuse_busy("hand_off_session")
@@ -595,11 +643,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         from PySide6.QtCore import Qt
 
         target_view.graphics_view.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        # After the sender has closed its copy of the session; through the registry sequence, so a
-        # draft the source begins meanwhile defers the auto-close.
-        if source_view not in registry["emptied"]:
-            registry["emptied"].append(source_view)
-        _schedule_registry_drain(0)
+        _close_later_if_emptied(source_view)
         return True
 
     def attach_and_activate_controller() -> Any:
@@ -624,6 +668,7 @@ def run(argv: list[str] | None = None, start_event_loop: bool = True) -> int | d
         view.controller = controller
         controller.activate()
         controller.set_session_handoff_callback(functools.partial(hand_off_session, view))
+        view.sig_document_tab_drag_moved.connect(functools.partial(preview_tab_drop, view))
         startup_ctx["model"] = model
         startup_ctx["controller"] = controller
         for path in view.drain_pending_open_paths():

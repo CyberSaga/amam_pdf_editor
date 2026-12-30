@@ -126,7 +126,7 @@ class Driver:
         self.late: tuple[Op, Outcome] | None = None  # the recognition whose answer is still under way
         self.late_from: Any = None  # the controller that a recognition was last started in
         self.submitted: list[str] = []
-        self.moved: list[weakref.ref] = []  # the views of the windows that moved tabs opened
+        self.moved: list[weakref.ref] = []  # the views of the windows that a moved tab left empty
         self.counter = 0
         self._fresh: Any = None  # the copy that this observation draws watermarks on
         self._marked: dict[int, Any] = {}  # its pages with their watermarks
@@ -805,15 +805,18 @@ class Driver:
         from PySide6.QtCore import QPoint
 
         controller, session = self.controller, self.model.get_active_session_id()
-        windows = self.ctx["secondary_windows"]
-        before = list(windows)
+        source = self.view
+        before = [w["view"] for w in (self.ctx, *self.ctx["secondary_windows"])]
         self._product(controller.detach_document_session, session, QPoint(2000, 100))
         self._pump()
-        fresh = [w for w in windows if not any(w is old for old in before)]
+        # The source loses its only tab and closes; when it was the primary, the new window takes its place in ``ctx``.
+        fresh = [w for w in (self.ctx, *self.ctx["secondary_windows"]) if not any(w["view"] is old for old in before)]
         if not fresh or fresh[-1]["model"].doc is None:
             return Outcome(refused=self._refusal())
+        if source.isVisible():
+            self._bad("EMPTY_WINDOW_KEPT", "the window whose only tab was moved is still open")
         self.window = fresh[-1]
-        self.moved.append(weakref.ref(self.view))
+        self.moved.append(weakref.ref(source))
         self._adopt()
         return Outcome(applied=True)
 
@@ -855,7 +858,7 @@ class Driver:
         return found + self._files_touched("close")
 
     def _closed_windows_kept(self) -> list[Violation]:
-        """Every window a moved tab opened is closed by now: its view, and the model and controller behind it, must go."""
+        """Every window a moved tab left empty is closed by now: its view, and the model and controller behind it, must go."""
         self.window = self.ctx
         self.late_from = None
         self._pump(0.1)

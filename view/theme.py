@@ -449,6 +449,7 @@ def build_qss(theme_name: str = _DEFAULT_THEME) -> str:
             background: {t["accent_soft"]};
             border: 2px dashed {t["accent"]};
         }}
+        QLabel#tabDropHint {{ background: {t["accent"]}; color: {t["accent_fg"]}; }}
 
         /* Document-level tab bar (multiple open PDFs). */
         QTabBar#documentTabBar {{
