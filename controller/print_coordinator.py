@@ -31,6 +31,7 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import QDialog, QMessageBox, QProgressDialog
 
 from controller.worker_registry import get_registry
+from model.doc_bytes import refuse_lossy_rewrite
 from src.printing import PrintHelperTerminatedError, PrintingError
 from src.printing.helper_protocol import PrintHelperJob
 from src.printing.messages import (
@@ -285,7 +286,7 @@ class PrintCoordinator:
             job_id=str(uuid.uuid4()),
             work_dir=work_dir,
         )
-        thread = QThread(self._c.view)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _PrintSubmissionWorker(request)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -467,6 +468,7 @@ class PrintCoordinator:
             self._print_dialog.raise_()
             self._print_dialog.activateWindow()
             return
+        refuse_lossy_rewrite(self._c.model.doc)  # before the dialog: the controller shows the reason
 
         try:
             self.connect_bridge()

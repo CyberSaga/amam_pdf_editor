@@ -21,6 +21,8 @@ from model.content_scan import ScanStopped, content_key, scan_stream
 from model.pdf_model import PDFModel
 from test_scripts.test_scan_verification import _build, _open, _pump_until, _stream
 
+pytestmark = pytest.mark.qt_serial  # asserts thread shutdown / cancel latency < 0.2-1.0 s
+
 
 @pytest.fixture(autouse=True)
 def _worker_admission_open():

@@ -92,7 +92,7 @@ def _open(tmp_path: Path, kind: str = "raw", name: str = "a.pdf", model: PDFMode
     path.write_bytes(BUILDERS[kind]())
     model = model or PDFModel()
     model.open_pdf(str(path), append=model.get_active_session_id() is not None)
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -345,7 +345,7 @@ def test_the_cache_budget_spans_every_session_and_evicts_inactive_ones_first(tmp
     index_a = model.vector_index(1)
     _open(tmp_path, "fitz", name="b.pdf", model=model)
     monkeypatch.setattr(PDFModel, "_VECTOR_CACHE_BYTES", 1)  # room for one index in the whole model
-    streams, frame = model.vector_page_source(2)
+    streams, frame, _capture = model.vector_page_source(2)
     model.install_vector_index(2, scan_page(list(streams), frame))
     assert model.vector_index(2) is not None  # the newest install is kept
     model.activate_session(first)

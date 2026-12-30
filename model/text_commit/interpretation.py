@@ -8,6 +8,7 @@ from typing import cast
 import fitz
 
 from model.page_content_text import upright_glyph_boxes
+from model.unrotated_page import unrotated
 
 
 @dataclass
@@ -101,19 +102,15 @@ class PageInterpretation:
 
 def interpret_page(page: fitz.Page) -> PageInterpretation:
     """Build raster- and text-faithful display lists for one page state."""
-    old_rotation = page.rotation
     raster_list: fitz.DisplayList | None = None
     text_list: fitz.DisplayList | None = None
     try:
         raster_list = page.get_displaylist(annots=True)
-        if old_rotation == 0:
+        if page.rotation == 0:
             text_list = raster_list
         else:
-            page.set_rotation(0)
-            try:
+            with unrotated(page):
                 text_list = page.get_displaylist(annots=True)
-            finally:
-                page.set_rotation(old_rotation)
     except BaseException:
         text_list = None
         raster_list = None

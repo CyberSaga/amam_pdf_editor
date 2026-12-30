@@ -930,7 +930,8 @@ def test_04n_a_watermark_added_between_two_structural_ops_survives_undoing_both(
     try:
         controller.open_pdf(str(_make_pdf(tmp_path / "W.pdf", ["alpha", "beta", "gamma"])))
         controller.reorder_page(0, 2)  # beta, gamma, alpha
-        controller.add_watermark([3], "LATE", 45.0, 0.6, 72, (0.0, 0.0, 0.0), "helv")  # alpha
+        # Straight into the tool: a change the history does not know (test_04p has the recorded one).
+        model.tools.watermark.add_watermark([3], "LATE", 45.0, 0.6, 72, (0.0, 0.0, 0.0), "helv")  # alpha
         controller.reorder_page(0, 2)  # gamma, alpha, beta
         _settle_background_work(controller)
         assert _watermark_pages(model) == {"LATE": [2]}
@@ -946,6 +947,100 @@ def test_04n_a_watermark_added_between_two_structural_ops_survives_undoing_both(
         _settle_background_work(controller)
         assert _watermark_pages(model) == {"LATE": [2]}
         assert _stamped_page_labels(model) == ["alpha"]
+    finally:
+        _join_background_workers(controller)
+
+
+_STYLE = (45.0, 0.6, 72, (0.0, 0.0, 0.0), "helv")
+
+
+def _undo_state(view: PDFView) -> tuple[bool, bool]:
+    return view._action_undo.isEnabled(), view._action_redo.isEnabled()
+
+
+@pytest.mark.parametrize("continuous", [True, False], ids=["continuous", "single_page"])
+def test_04p_watermark_changes_undo_and_redo_with_the_screen_the_panel_and_the_tab(mvc, tmp_path, continuous):
+    """Through the controller, between two page moves: each change is one step, and the panel, the pages, the undo
+    buttons and the unsaved mark of the tab follow every undo and redo.  The user stays on their page."""
+    model, view, controller = mvc
+    try:
+        controller.open_pdf(str(_make_pdf(tmp_path / "W.pdf", ["alpha", "beta", "gamma"])))
+        view.continuous_pages = continuous
+        _settle_background_work(controller)
+
+        def seen() -> tuple:
+            _settle_background_work(controller)
+            return _watermark_pages(model), _stamped_page_labels(model), _panel_rows(view)
+
+        assert _undo_state(view) == (False, False)
+        states = [seen()]
+        controller.add_watermark([1, 3], "STAMP", *_STYLE)
+        assert _undo_state(view) == (True, False)
+        states.append(seen())
+        assert states[-1][:2] == ({"STAMP": [1, 3]}, ["alpha", "gamma"])
+        controller.reorder_page(0, 2)  # beta, gamma, alpha
+        states.append(seen())
+        assert states[-1][0] == {"STAMP": [2, 3]}
+        wm_id = model.tools.watermark.get_watermarks()[0]["id"]
+        controller.update_watermark(wm_id, [1], "OTHER", *_STYLE)
+        states.append(seen())
+        assert states[-1][:2] == ({"OTHER": [1]}, ["beta"])
+        controller.remove_watermark(wm_id)
+        states.append(seen())
+        assert states[-1] == ({}, [], []) and model.command_manager.undo_count == 4
+
+        assert "移除浮水印 'OTHER'" in view._action_undo.toolTip()
+        for state in reversed(states[:-1]):
+            controller.undo()
+            assert seen() == state
+        assert _undo_state(view) == (False, True) and not model.has_unsaved_changes()
+        for state in states[1:]:
+            controller.redo()
+            assert seen() == state
+        assert _undo_state(view) == (True, False) and model.has_unsaved_changes()
+    finally:
+        _join_background_workers(controller)
+
+
+def test_04q_undoing_a_watermark_redraws_every_page_and_stays_where_the_user_is(mvc, tmp_path, monkeypatch):
+    model, view, controller = mvc
+    try:
+        controller.open_pdf(str(_make_pdf(tmp_path / "W.pdf", ["alpha", "beta", "gamma"])))
+        controller.add_watermark([1, 2, 3], "STAMP", *_STYLE)
+        controller.change_page(2)
+        _settle_background_work(controller)
+        revision = controller._render_revision(model.get_active_session_id())
+        rebuilt: list[int] = []
+        rebuild = controller._rebuild_continuous_scene
+        monkeypatch.setattr(controller, "_rebuild_continuous_scene", lambda page=0, **kw: (rebuilt.append(page), rebuild(page, **kw)))
+        controller.undo()
+        _settle_background_work(controller)
+        assert rebuilt == [2] and view.current_page == 2
+        assert controller._render_revision(model.get_active_session_id()) > revision  # every page image is out of date
+    finally:
+        _join_background_workers(controller)
+
+
+@pytest.mark.parametrize("change", ["add", "update", "remove"])
+def test_04r_a_watermark_change_that_cannot_be_recorded_is_told_and_taken_back(mvc, tmp_path, monkeypatch, change):
+    model, view, controller = mvc
+    try:
+        controller.open_pdf(str(_make_pdf(tmp_path / "W.pdf", ["alpha", "beta"])))
+        controller.add_watermark([1], "STAMP", *_STYLE)
+        _settle_background_work(controller)
+        wm_id = model.tools.watermark.get_watermarks()[0]["id"]
+        rows, told = _panel_rows(view), []
+        monkeypatch.setattr(ctrl_module, "show_error", lambda _parent, text, *_a: told.append(text))
+        monkeypatch.setattr(model.command_manager, "_trim_undo_stack_if_needed", lambda: (_ for _ in ()).throw(RuntimeError("full")))
+        {"add": lambda: controller.add_watermark([2], "TWO", *_STYLE),
+         "update": lambda: controller.update_watermark(wm_id, [2], "TWO", *_STYLE),
+         "remove": lambda: controller.remove_watermark(wm_id)}[change]()
+        monkeypatch.undo()
+        assert len(told) == 1 and "full" in told[0]
+        assert _watermark_pages(model) == {"STAMP": [1]} and _panel_rows(view) == rows
+        assert model.command_manager.undo_count == 1
+        controller.undo()
+        assert _watermark_pages(model) == {}
     finally:
         _join_background_workers(controller)
 

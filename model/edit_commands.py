@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import copy
 import dataclasses
+import errno
+import hashlib
 import itertools
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import fitz
 
+from model import doc_bytes
 from model.text_commit.dto import (
     HIGH_FIDELITY_TIERS,
     CommitOutcome,
@@ -18,6 +25,7 @@ from model.text_commit.dto import (
     is_real_fallback_commit,
 )
 from model.page_snapshot import PageSnapshotStale
+from model.text_commit.donor_fonts import DonorRecord, attach, detach, page_text, restore_page
 from model.text_commit.inspect import (
     StreamStorage,
     capture_stream_storage,
@@ -146,8 +154,13 @@ class EditCommand(ABC):
         """回傳此指令持有的快照位元組數（byte-budget 修剪用）。預設 0。"""
         return 0
 
-    def _snapshot_chunks(self) -> tuple[bytes, ...]:
-        """Return all snapshot byte objects held by this command (for unique-byte accounting)."""
+    def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
+        """Return all snapshot byte objects held in RAM by this command (for unique-byte accounting)."""
+        return ()
+
+    def stored_boundaries(self) -> tuple[StoredRevision | bytes, ...]:
+        """Every whole-document boundary this command stores, in RAM or not (B7 drafts 6b, design 2.2: the
+        reachability sweep asks each one for its file).  Default: none."""
         return ()
 
 
@@ -329,7 +342,12 @@ class EditTextCommand(EditCommand):
 
     def _byte_size(self) -> int:
         after = self._after_page_snapshot_bytes
-        return len(self._page_snapshot_bytes) + (len(after) if after is not None else 0)
+        donors = self._donors()
+        return (
+            len(self._page_snapshot_bytes)
+            + (len(after) if after is not None else 0)
+            + (donors.byte_size if donors is not None else 0)
+        )
 
     def _snapshot_chunks(self) -> tuple[bytes, ...]:
         after = self._after_page_snapshot_bytes
@@ -412,36 +430,7 @@ class EditTextCommand(EditCommand):
                 type(exc).__name__,
             )
 
-        self.result = self._model.edit_text(
-            self._page_num,
-            self._rect,
-            self._new_text,
-            self._font,
-            self._size,
-            self._color,
-            self._original_text,
-            self._vertical_shift_left,
-            new_rect=self._new_rect,
-            target_span_id=self._target_span_id,
-            target_mode=self._target_mode,
-            style_overrides=self.style_overrides,
-            # UI step 5: the token binds the FIRST execute to the previewed
-            # candidate.  A re-execute (redo of a command with no retained
-            # forward patch) replays the decision already made -- like the
-            # source_ref below, the token (now stale) and its requirement
-            # stay with the first execute.
-            plan_token=None if self._source_ref_proven else self.plan_token,
-            # UI step 8: a consented rebuild is never re-run (its redo
-            # restores the after-snapshot), so this is always the FIRST
-            # decision's callback -- asked at most once per command.
-            confirm_fallback=self._confirm_fallback,
-            source_ref=None if self._source_ref_proven else self.source_ref,
-            requires_preview_token=(
-                False if self._source_ref_proven else self.requires_preview_token
-            ),
-            allow_rebuild=self.allow_rebuild,
-            place_anyway=self.place_anyway,
-        )
+        self.result = self._first_execute()
         if self.result is not EditTextResult.SUCCESS:
             self._executed = False
             logger.debug(
@@ -487,6 +476,39 @@ class EditTextCommand(EditCommand):
         self._applied = True
         logger.debug(f"EditTextCommand.execute(): {self.description}")
         return True
+
+    def _first_execute(self) -> EditTextResult:
+        """The model call this command stands for."""
+        return self._model.edit_text(
+            self._page_num,
+            self._rect,
+            self._new_text,
+            self._font,
+            self._size,
+            self._color,
+            self._original_text,
+            self._vertical_shift_left,
+            new_rect=self._new_rect,
+            target_span_id=self._target_span_id,
+            target_mode=self._target_mode,
+            style_overrides=self.style_overrides,
+            # UI step 5: the token binds the FIRST execute to the previewed
+            # candidate.  A re-execute (redo of a command with no retained
+            # forward patch) replays the decision already made -- like the
+            # source_ref below, the token (now stale) and its requirement
+            # stay with the first execute.
+            plan_token=None if self._source_ref_proven else self.plan_token,
+            # UI step 8: a consented rebuild is never re-run (its redo
+            # restores the after-snapshot), so this is always the FIRST
+            # decision's callback -- asked at most once per command.
+            confirm_fallback=self._confirm_fallback,
+            source_ref=None if self._source_ref_proven else self.source_ref,
+            requires_preview_token=(
+                False if self._source_ref_proven else self.requires_preview_token
+            ),
+            allow_rebuild=self.allow_rebuild,
+            place_anyway=self.place_anyway,
+        )
 
     def _capture_after_snapshot(self, page_idx: int) -> bytes | None:
         """The page exactly as this rebuild left it, or ``None`` (then redo
@@ -601,6 +623,9 @@ class EditTextCommand(EditCommand):
             page = self._model.doc[page_idx]
         except (IndexError, ValueError):
             return
+        if self._donors() is not None:
+            # Redo adds the fonts first: it patches the page that has them.
+            pre_fingerprint = page_fingerprint(self._model.doc, page, streams=pre_streams)
         reversal = build_reversal_patchset(self._model.doc, page, pre_streams, pre_fingerprint)
         if reversal is None:
             logger.debug(
@@ -645,6 +670,50 @@ class EditTextCommand(EditCommand):
                 type(exc).__name__,
             )
             self._post_storage = ()
+
+    def _donors(self) -> DonorRecord | None:
+        """The fonts this commit added to the page (Tier 2R), if any."""
+        found = getattr(self.outcome, "donors", None)
+        return found if isinstance(found, DonorRecord) else None
+
+    def _replay(self, *, inverse: bool) -> None:
+        """Apply the retained patch set, with the fonts the commit added.
+
+        Undo: the stream back, then the added fonts out.  Redo: the fonts
+        in, then the stream.  Both or neither; raises like a stale replay."""
+        donors = self._donors()
+        if donors is None:
+            self._apply_retained_patchset(inverse=inverse)
+            return
+        doc = self._model.doc
+        page = doc[self._page_num - 1]
+        text = page_text(doc, page)
+        retained = (
+            self._tier0_forward_patchset, self._tier0_inverse_patchset,
+            self._pre_storage, self._post_storage, self._tier0_layout,
+        )
+        streams = [capture_stream_storage(doc, xref) for xref in page.get_contents()]
+        try:
+            if inverse:
+                self._apply_retained_patchset(inverse=True)
+                patchset = self._tier0_inverse_patchset
+                if patchset is None:
+                    raise StalePlanError("no retained reversal")
+                detach(doc, doc[self._page_num - 1], donors, patchset.replacements[0].stream_xref)
+            else:
+                attach(doc, page, donors)
+                self._apply_retained_patchset(inverse=False)
+        except BaseException as exc:
+            for storage in streams:
+                restore_stream_storage(doc, storage)
+            restore_page(doc, doc[self._page_num - 1], text)
+            (
+                self._tier0_forward_patchset, self._tier0_inverse_patchset,
+                self._pre_storage, self._post_storage, self._tier0_layout,
+            ) = retained
+            if isinstance(exc, _REPLAY_READ_ERRORS):
+                raise StalePlanError(f"replay unreadable ({type(exc).__name__})") from exc
+            raise
 
     @staticmethod
     def _page_xref_layout(page: fitz.Page) -> tuple[Any, ...]:
@@ -847,7 +916,7 @@ class EditTextCommand(EditCommand):
             return False
         page_idx = self._page_num - 1
         try:
-            self._apply_retained_patchset(inverse=False)
+            self._replay(inverse=False)
         except (StalePlanError, SpliceError, IndexError, ValueError) as exc:
             logger.warning(
                 "EditTextCommand.redo(): tier0 forward patch stale (%s)",
@@ -920,7 +989,7 @@ class EditTextCommand(EditCommand):
 
         if self._tier0_inverse_patchset is not None and self._tier0_active:
             try:
-                self._apply_retained_patchset(inverse=True)
+                self._replay(inverse=True)
             except (StalePlanError, SpliceError, IndexError, ValueError) as exc:
                 logger.warning(
                     "EditTextCommand.undo(): tier0 inverse patch stale (%s); "
@@ -980,6 +1049,42 @@ class EditTextCommand(EditCommand):
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+class LineSpacingCommand(EditTextCommand):
+    """Line spacing of one or more paragraphs.
+
+    One content stream changes, exactly as in a Tier 0-2R text edit, so undo,
+    redo and relocation are :class:`EditTextCommand`'s own.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        page_num: int,
+        run_id: str,
+        multiple: float,
+        *,
+        connected: bool,
+        page_snapshot_bytes: bytes,
+    ) -> None:
+        super().__init__(
+            model=model, page_num=page_num, rect=fitz.Rect(), new_text="", font="", size=0.0,
+            color=(0.0, 0.0, 0.0), original_text=None, vertical_shift_left=True,
+            page_snapshot_bytes=page_snapshot_bytes, old_block_id=None, old_block_text=None,
+            target_span_id=run_id, target_mode="paragraph",
+        )
+        self._multiple = float(multiple)
+        self._connected = bool(connected)
+
+    @property
+    def description(self) -> str:
+        return f"行距 {self._multiple:g} 倍（頁面 {self._page_num}）"
+
+    def _first_execute(self) -> EditTextResult:
+        return self._model.set_paragraph_line_spacing(
+            self._page_num, self._target_span_id, self._multiple, connected=self._connected
+        )
+
+
 class MaintenanceBook:
     """The page-level maintenance state that must travel with restored bytes.
 
@@ -1026,20 +1131,112 @@ class MaintenanceBook:
             return None
         return cls(entries, protected, wanted)
 
-    def restore(self, model: Any) -> None:
+    def compute(self, model: Any) -> tuple[list, set]:
+        """The ``(pending_edits, fidelity_protected_pages)`` this book restores, computed without assigning (B7
+        drafts 6a: a verified history step prepares it before admission and assigns it in its swap)."""
         restored = [{"page_idx": p, "rect": fitz.Rect(r)} for p, r in self.entries]
         wanted = self.pages
         if wanted is None:
-            model.pending_edits = restored
-            model.fidelity_protected_pages.clear()
+            pending = restored
+            protected: set = set()
         else:
-            kept = [e for e in model.pending_edits if e.get("page_idx") not in wanted]
-            model.pending_edits = kept + restored
-            model.fidelity_protected_pages.difference_update(wanted)
-        model.fidelity_protected_pages.update(self.protected)
+            pending = [e for e in model.pending_edits if e.get("page_idx") not in wanted] + restored
+            protected = set(model.fidelity_protected_pages) - wanted
+        protected.update(self.protected)
+        return pending, protected
+
+    @staticmethod
+    def assign(model: Any, computed: tuple[list, set]) -> None:
+        """Plain assignments of a :meth:`compute` result (the protected set keeps its identity, as before the split)."""
+        pending, protected = computed
+        model.pending_edits = pending
+        live = model.fidelity_protected_pages
+        live.clear()
+        live.update(protected)
+
+    def restore(self, model: Any) -> None:
+        self.assign(model, self.compute(model))
 
 
-class DocSnapshot(bytes):
+def _blake2b_256(data: bytes) -> bytes:
+    return hashlib.blake2b(data, digest_size=32).digest()
+
+
+class StoredRevision:
+    """One stored document boundary of a history command (B7 drafts 6b, design 2.1).
+
+    The RAM form is :class:`DocSnapshot` (the bytes themselves); step 6b adds a FILE form (a private temp file, its
+    size and hash).  Every site that sizes, compares, budgets or restores a boundary goes through this API or the
+    module helpers (``revision_size`` / ``revision_hash`` / ``ram_bytes_of``), never ``len()`` / ``==`` /
+    ``bytes(...)``, so a FILE revision is never read as bytes.  Equality of two boundaries is ``(size, hash)`` plus
+    the metadata (``_snapshot_metadata``).
+    """
+
+    is_ram: bool = False
+    book: MaintenanceBook | None = None
+    xref_epoch: int | None = None
+    page_state: dict[str, object] | None = None
+    # The private temp file holding the content (the FILE form, step iv); None for the RAM form.  The one thing the
+    # reachability sweep reads (``PDFModel._sweep_history_files``, design 2.2): a file no live stack names is deleted.
+    file_path: Path | None = None
+
+    @property
+    def size(self) -> int:
+        raise NotImplementedError
+
+    def content_hash(self) -> bytes:
+        """BLAKE2b-256 of the stored document bytes."""
+        raise NotImplementedError
+
+    def ram_snapshot(self) -> bytes:
+        """The bytes a restore opens; a non-RAM revision raises ``TypeError`` (it never reaches a bytes reader)."""
+        raise TypeError(f"{type(self).__name__} is not a RAM revision")
+
+    def with_metadata(
+        self, book: MaintenanceBook | None, xref_epoch: int | None, page_state: dict[str, object] | None,
+    ) -> StoredRevision:
+        """A new revision of the same content carrying this metadata; ``self`` is left unchanged."""
+        raise NotImplementedError
+
+
+def revision_size(snapshot: StoredRevision | bytes) -> int:
+    """The stored size of a boundary (a revision, or the plain bytes a non-vector command may hold)."""
+    if isinstance(snapshot, StoredRevision):
+        return snapshot.size
+    if isinstance(snapshot, (bytes, bytearray)):
+        return len(snapshot)
+    raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
+
+
+def revision_hash(snapshot: StoredRevision | bytes) -> bytes:
+    """BLAKE2b-256 of a boundary: cached on a revision, computed each time for plain bytes."""
+    if isinstance(snapshot, StoredRevision):
+        return snapshot.content_hash()
+    if isinstance(snapshot, (bytes, bytearray)):
+        return _blake2b_256(snapshot)
+    raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
+
+
+def ram_bytes_of(snapshot: StoredRevision | bytes) -> bytes:
+    """The bytes to open for a boundary held in RAM; ``TypeError`` for a non-RAM revision or a non-boundary."""
+    if isinstance(snapshot, StoredRevision):
+        return snapshot.ram_snapshot()
+    if isinstance(snapshot, (bytes, bytearray)):
+        return snapshot
+    raise TypeError(f"not a stored boundary: {type(snapshot).__name__}")
+
+
+def _holds_ram(boundary: object) -> bool:
+    """A boundary held in RAM: a RAM revision or plain bytes (the dedup direction rule's notion of RAM)."""
+    return bool(getattr(boundary, "is_ram", isinstance(boundary, (bytes, bytearray))))
+
+
+def _ram_chunks(*boundaries: StoredRevision | bytes) -> tuple[StoredRevision | bytes, ...]:
+    """The boundaries that occupy RAM (the undo budget's chunks); a non-RAM revision contributes nothing."""
+    return tuple(b for b in boundaries if not isinstance(b, StoredRevision) or b.is_ram)
+
+
+class DocSnapshot(bytes, StoredRevision):
     """Whole-document snapshot bytes plus the :class:`MaintenanceBook` taken at
     the same instant.
 
@@ -1047,9 +1244,11 @@ class DocSnapshot(bytes):
     of a :class:`SnapshotCommand` comes from, so carrying the book on the bytes
     puts the bookkeeping capture at that single chokepoint -- no controller call
     site (there are dozens) has to remember it.  It is still plain ``bytes`` to
-    everything else.
+    everything else.  It is also the RAM form of :class:`StoredRevision`.
     """
 
+    is_ram = True
+    _content_hash: bytes | None = None
     book: MaintenanceBook | None = None
     # The live document's xref-numbering epoch at capture (garbage=0 keeps the
     # numbering, so restoring this snapshot reinstates it).
@@ -1074,8 +1273,169 @@ class DocSnapshot(bytes):
         snapshot.page_state = page_state
         return snapshot
 
+    @property
+    def size(self) -> int:
+        return len(self)
 
-def _stamp_live_epoch(model: Any, after_bytes: bytes) -> bytes:
+    def content_hash(self) -> bytes:
+        digest = self._content_hash
+        if digest is None:  # lazily, once: a snapshot is never modified
+            digest = self._content_hash = _blake2b_256(self)
+        return digest
+
+    def ram_snapshot(self) -> bytes:
+        return self
+
+    def with_metadata(
+        self, book: MaintenanceBook | None, xref_epoch: int | None, page_state: dict[str, object] | None,
+    ) -> DocSnapshot:
+        twin = DocSnapshot.of(self, book, xref_epoch=xref_epoch, page_state=page_state)
+        twin._content_hash = self._content_hash  # same content
+        return twin
+
+
+class FileRevision(StoredRevision):
+    """The FILE form of :class:`StoredRevision` (B7 drafts 6b, design 2.1): a private ``hist_<stem>_<uuid>.pdf`` in the
+    model's temp dir, its ``size`` and the BLAKE2b-256 of the file, plus the metadata a :class:`DocSnapshot` carries.
+
+    Made only by :func:`write_file_revision` (written once to ``.part``, closed, re-read to hash, renamed) and never
+    modified afterwards.  It is never read as bytes: ``ram_snapshot()`` raises ``TypeError``, and the history step opens
+    it on the FILE rung only (``vector_paths.history.candidate_from``: existence, size and hash first; a mismatch or a
+    missing file is UNREADABLE, never a repair).  Its file is deleted only by the reachability sweep
+    (``PDFModel._sweep_history_files``) once no live stack names it."""
+
+    is_ram = False
+
+    def __init__(
+        self,
+        path: str | Path,
+        size: int,
+        digest: bytes,
+        book: MaintenanceBook | None = None,
+        xref_epoch: int | None = None,
+        page_state: dict[str, object] | None = None,
+    ) -> None:
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"FileRevision: bad size {size!r}")
+        if not isinstance(digest, bytes) or len(digest) != 32:
+            raise ValueError("FileRevision: the digest is a 32-byte BLAKE2b-256")
+        self.file_path = Path(path)
+        self._size = size
+        self._digest = digest
+        self.book = book
+        self.xref_epoch = xref_epoch
+        self.page_state = page_state
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def content_hash(self) -> bytes:
+        return self._digest
+
+    def with_metadata(
+        self, book: MaintenanceBook | None, xref_epoch: int | None, page_state: dict[str, object] | None,
+    ) -> FileRevision:
+        # the same file: the reachability sweep keeps it while either revision is on a live stack
+        assert self.file_path is not None
+        return FileRevision(self.file_path, self._size, self._digest, book, xref_epoch, page_state)
+
+    def __repr__(self) -> str:
+        name = self.file_path.name if self.file_path is not None else None
+        return f"FileRevision({name!r}, size={self._size})"
+
+
+def write_file_revision(
+    path: str | Path,
+    data: bytes | bytearray | memoryview,
+    *,
+    book: MaintenanceBook | None = None,
+    xref_epoch: int | None = None,
+    page_state: dict[str, object] | None = None,
+) -> FileRevision:
+    """Write ``data`` as a :class:`FileRevision` at ``path`` (a fresh ``hist_<stem>_<uuid>.pdf`` from
+    ``PDFModel.private_temp_file`` / ``reserve_attempt_file``; design 2.1).
+
+    Written once to ``<path stem>.part`` through ``doc_bytes.write_private_bytes`` (the D15 chokepoint) and closed,
+    re-read to hash (``doc_bytes.hash_private_file``: the hash is the FILE's, not the input's), checked for its size,
+    then renamed to ``path``.  ``TypeError`` for anything but bytes, before anything is written.  Any failure propagates
+    unchanged for the caller to classify (``doc_bytes.is_storage_failure`` / ``is_out_of_memory``); the ``.part`` is
+    removed when it can be, else left to the sweep (which matches ``.part`` too).  The document form (``save_private``
+    + the trailer tail patch, step v) is :func:`write_document_revision`."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"write_file_revision: not bytes: {type(data).__name__}")
+    expected = data.nbytes if isinstance(data, memoryview) else len(data)
+    return _sealed_file_revision(
+        path, lambda part: doc_bytes.write_private_bytes(data, part), expected, book, xref_epoch, page_state,
+    )
+
+
+def write_document_revision(
+    path: str | Path,
+    write: Callable[[Path], None],
+    *,
+    book: MaintenanceBook | None = None,
+    xref_epoch: int | None = None,
+    page_state: dict[str, object] | None = None,
+) -> FileRevision:
+    """The document form of :func:`write_file_revision` (B7 drafts 6b step v, design 2.5): ``write(part)`` writes the
+    whole ``<path stem>.part`` (the delete's ``doc_bytes.save_private`` plus its trailer tail patch, checked by
+    reopening; the caller classifies its own write failures inside ``write``), then the same discipline: closed,
+    re-read to hash, renamed to ``path``, never modified afterwards.  Any failure propagates for the caller to
+    classify; the ``.part`` is removed when it can be, else left to the sweep."""
+    return _sealed_file_revision(path, write, None, book, xref_epoch, page_state)
+
+
+def _sealed_file_revision(
+    path: str | Path,
+    write: Callable[[Path], None],
+    expected: int | None,
+    book: MaintenanceBook | None,
+    xref_epoch: int | None,
+    page_state: dict[str, object] | None,
+) -> FileRevision:
+    """``write`` the ``.part``, hash the FILE (not the input), check ``expected`` (when known), rename.  A failure to
+    re-read the ``.part`` is ``doc_bytes.PrivateSourceReadError``: a READ of our own file never asks the storage
+    classifier (design 2.8, D46 c: a ``.part`` someone removed is an ``OSError`` too); a failed rename is a write and
+    propagates unchanged."""
+    final = Path(path)
+    part = final.with_suffix(".part")
+    try:
+        write(part)
+        try:
+            size, digest = doc_bytes.hash_private_file(part)
+        except OSError as exc:
+            if exc.errno == errno.ENOMEM:  # an allocation failure stays one (the caller maps it to MEMORY)
+                raise
+            raise doc_bytes.PrivateSourceReadError(f"cannot re-read {part.name}: {exc}") from exc
+        if expected is not None and size != expected:  # the file read back is not what was written: the disk lost bytes
+            raise OSError(errno.EIO, f"wrote {expected} bytes, read back {size}", str(part))
+        doc_bytes.rename_private_file(part, final)
+    except BaseException:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("a failed FILE revision's .part stays for the sweep: %s", part, exc_info=True)
+        raise
+    return FileRevision(final, size, digest, book, xref_epoch, page_state)
+
+
+def stored_file_paths_of(commands: Iterable[Any]) -> list[Path]:
+    """The files of every FILE boundary ``commands`` hold (``EditCommand.stored_boundaries``); a RAM boundary and a
+    non-command name none.  The reachability sweep's one reader (design 2.2)."""
+    paths: list[Path] = []
+    for cmd in commands:
+        boundaries = getattr(cmd, "stored_boundaries", None)
+        if not callable(boundaries):
+            continue
+        for boundary in boundaries():
+            path = getattr(boundary, "file_path", None) if isinstance(boundary, StoredRevision) else None
+            if path is not None:
+                paths.append(Path(path))
+    return paths
+
+
+def _stamp_live_epoch(model: Any, after_bytes: StoredRevision | bytes) -> StoredRevision | bytes:
     """Give a bare ``after`` snapshot the live document's xref epoch.
 
     ``after`` is the state the live document is in when the command is
@@ -1095,6 +1455,10 @@ def _stamp_live_epoch(model: Any, after_bytes: bytes) -> bytes:
     page_state = capture() if callable(capture) else None
     if not isinstance(page_state, dict):
         page_state = getattr(after_bytes, "page_state", None)
+    if isinstance(after_bytes, StoredRevision):  # restamped through the revision, never read as bytes (6b, 2.1)
+        return after_bytes.with_metadata(
+            _book_of(after_bytes), epoch, page_state if isinstance(page_state, dict) else None,
+        )
     return DocSnapshot.of(
         after_bytes,
         _book_of(after_bytes),
@@ -1263,9 +1627,10 @@ class SnapshotCommand(EditCommand):
         "straighten_pages",
     })
 
-    # Vector delete (card B6): the controller sets the DigestTable of the document before and after the commit;
-    # after an undo or redo it calls PDFModel.verify_vector_digest with the matching one (a mismatch latches
-    # vector editing off for the session).
+    # Vector delete (card B6): the digest tables of the document before and after the commit.  Only
+    # :class:`VectorDeleteCommand` (built by model/vector_paths/commit.py) carries them for production; its undo/redo
+    # are verified on a private candidate BEFORE publication (B7 drafts 6a, ``model.vector_paths.history``).  On a
+    # plain SnapshotCommand they are inert (a hand-built command with digests stays on the legacy path, I-1).
     vector_digest_before: Any = None
     vector_digest_after: Any = None
 
@@ -1274,8 +1639,8 @@ class SnapshotCommand(EditCommand):
         model: Any,
         command_type: str,
         affected_pages: list,
-        before_bytes: bytes,
-        after_bytes: bytes,
+        before_bytes: StoredRevision | bytes,
+        after_bytes: StoredRevision | bytes,
         description: str,
         *,
         before_placeholder_active: bool | None = None,
@@ -1316,14 +1681,19 @@ class SnapshotCommand(EditCommand):
         return self._affected_pages
 
     def _byte_size(self) -> int:
-        return len(self._before_bytes) + len(self._after_bytes)
+        # the RAM the boundaries hold, sized through the revision (6b, design 2.1)
+        return sum(revision_size(c) for c in self._snapshot_chunks())
 
-    def _snapshot_chunks(self) -> tuple[bytes, ...]:
+    def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
+        return _ram_chunks(self._before_bytes, self._after_bytes)
+
+    def stored_boundaries(self) -> tuple[StoredRevision | bytes, ...]:
         return (self._before_bytes, self._after_bytes)
 
     def execute(self) -> None:
         """redo：從 after_bytes 還原文件，並重建 TextBlock 索引。"""
-        self._model._restore_doc_from_snapshot(self._after_bytes)
+        # ram_bytes_of: a non-RAM revision raises here, before it can reach fitz.open (6b, design 2.1)
+        self._model._restore_doc_from_snapshot(ram_bytes_of(self._after_bytes))
         if self._after_placeholder_active is not None:
             self._model._set_blank_placeholder_active(self._after_placeholder_active)
         # Structural redo avoids the old eager full rebuild and only restores the hot pages.
@@ -1332,12 +1702,79 @@ class SnapshotCommand(EditCommand):
 
     def undo(self) -> None:
         """撤銷：從 before_bytes 還原文件，並重建 TextBlock 索引。"""
-        self._model._restore_doc_from_snapshot(self._before_bytes)
+        self._model._restore_doc_from_snapshot(ram_bytes_of(self._before_bytes))
         if self._before_placeholder_active is not None:
             self._model._set_blank_placeholder_active(self._before_placeholder_active)
         # The remaining pages are rebuilt later through the model/controller lazy path.
         self._model.refresh_structural_indexes(self._index_pages or self._affected_pages)
         logger.debug(f"SnapshotCommand.undo(): {self._description}")
+
+
+class UnverifiedHistoryStep(RuntimeError):
+    """A :class:`VectorDeleteCommand` was asked to restore itself without the verified history step (B7 drafts 6a,
+    I-2): there is no unverified route to its snapshots."""
+
+
+class HistoryStepRefused(Exception):
+    """A verified Undo/Redo refused before publication (B7 drafts 6a): nothing was assigned, no revision moved, the
+    command stays on its stack.  ``reason`` is an ``ObjectOpRefusal`` the controller turns into a sentence."""
+
+    def __init__(self, reason: Any, detail: str = "") -> None:
+        super().__init__(detail or str(getattr(reason, "value", reason)))
+        self.reason = reason
+
+
+class HistoryStepStale(HistoryStepRefused):
+    """The published document or the history moved while the candidate was verified (refused at admission;
+    retryable)."""
+
+    def __init__(self, detail: str = "") -> None:
+        from model.object_op_refusal import ObjectOpRefusal
+
+        super().__init__(ObjectOpRefusal.VECTOR_HISTORY_STALE, detail)
+
+
+class VectorDeleteCommand(SnapshotCommand):
+    """The history record of a vector delete or move (B7 drafts 6a, card C1).  Its boundaries are restored only through
+    ``CommandManager.history_executor`` (``PDFModel._step_verified_history``): a private candidate is opened from the
+    snapshot, made exact with the boundary's sidecar (``exact_before`` / ``exact_after``) and verified against the
+    stored packed digest table (``vector_digest_before`` / ``vector_digest_after``) before one swap publishes it.
+    ``undo()`` / ``execute()`` raise.  Built only by model/vector_paths/commit.py."""
+
+    def __init__(
+        self,
+        model: Any,
+        command_type: str,
+        affected_pages: list,
+        before_bytes: StoredRevision | bytes,
+        after_bytes: StoredRevision | bytes,
+        description: str,
+        *,
+        digest_before: bytes,
+        digest_after: bytes,
+        exact_before: Any,
+        exact_after: Any,
+    ) -> None:
+        super().__init__(model, command_type, affected_pages, before_bytes, after_bytes, description)
+        self.vector_digest_before = digest_before
+        self.vector_digest_after = digest_after
+        self.exact_before = exact_before
+        self.exact_after = exact_after
+        self._sidecar_blob = exact_before.to_bytes() + b"\x00" + exact_after.to_bytes()
+
+    def _snapshot_chunks(self) -> tuple[StoredRevision | bytes, ...]:
+        # the packed tables and the sidecar are history memory too: eviction counts only chunks (design 2.7, I-15);
+        # a boundary contributes only while it is held in RAM (6b, design 2.1)
+        return (
+            *_ram_chunks(self._before_bytes, self._after_bytes),
+            self.vector_digest_before, self.vector_digest_after, self._sidecar_blob,
+        )
+
+    def execute(self) -> None:
+        raise UnverifiedHistoryStep("a vector delete is redone only through the verified history step")
+
+    def undo(self) -> None:
+        raise UnverifiedHistoryStep("a vector delete is undone only through the verified history step")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1353,6 +1790,12 @@ class HistoryOwnerMismatch(RuntimeError):
     session's history recorded.  Raised before anything is read or written (B7 drafts 3)."""
 
 
+SpillWriter = Callable[[StoredRevision | bytes], StoredRevision]
+"""Writes one RAM boundary to a new FILE revision (same content and metadata) for the spill before eviction (B7 drafts
+6b, design 2.7); built by the vector attempts (``model.vector_paths.history._spill_writer``), which reserve every file
+before it is written and release it themselves."""
+
+
 @dataclasses.dataclass(frozen=True)
 class PreparedHistory:
     """A record applied to private copies of a manager's stacks (``CommandManager.prepare_record``); installed
@@ -1363,6 +1806,7 @@ class PreparedHistory:
     redo: list
     saved_marker: object | None
     revision: int
+    rewound_since_saved: bool | None = None  # a prepared history step sets it (CF17); None = leave it as it is
 
 
 def _snapshot_metadata(snapshot: object) -> tuple:
@@ -1412,7 +1856,7 @@ class CommandManager:
         # or failed one (it may have written part of the document).  Unlike ``edit_count`` it
         # moves on undo and redo; the H22 slice guard compares it.  (The table cache keys on the
         # page's scratch-copy bytes instead: ``table_objects.PageInput``, H3.)
-        self.revision: int = next_revision()
+        self._revision: int = next_revision()
         # The saved marker identifies the saved STATE, not a stack length: the command
         # on top of the undo stack when mark_saved() ran (None = the empty base state).
         # A length can't tell "save -> undo -> a different edit" from the saved state,
@@ -1423,6 +1867,18 @@ class CommandManager:
         # place, possibly ones the file on disk holds (a saved edit undone), so
         # the next save back of an unsigned document must not append (CF17).
         self._rewound_since_saved = False
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    @revision.setter
+    def revision(self, value: int) -> None:
+        # Every history step moves it, so it also moves the gate's write_epoch (a step that fails half-way
+        # still counts: it may have written part of the document).
+        self._revision = value
+        if self.write_gate is not None:
+            self.write_gate.touch()
 
     @property
     def rewound_since_saved(self) -> bool:
@@ -1439,10 +1895,47 @@ class CommandManager:
     # manager, no owner check (B7 drafts 3).
     owner_id: Any = None
     active_owner: Callable[[], Any] | None = None
+    # B7 drafts 6b (design 2.2): called after a change of the live stacks that can make a stored boundary unreachable
+    # (record / execute / a legacy undo or redo, which evict and discard the redo stack; clear).  Set only on a REAL
+    # manager, by PDFModel.command_manager (the reachability sweep); a class attribute None, so the scratch manager of
+    # prepare_record / prepare_step never sweeps.  A verified step sweeps in its own publication instead.
+    on_mutated: Callable[[], Any] | None = None
+    # B7 drafts 6b (design 2.7): the spill writer of a scratch manager, set only by prepare_record / prepare_step for
+    # the duration of that preparation; None on every real manager, so a legacy record / execute / redo never spills.
+    _spill_writer: SpillWriter | None = None
+
+    # A4 (model.ocr_history), bound by PDFModel.command_manager on a REAL manager: what runs around one legacy step (the
+    # page's OCR layer comes off and goes back on) and when a finished operation is recorded.
+    step_scope: Callable[[Any, str, Any], Any] | None = None  # (command, direction, the caller's lease)
+    on_recorded: Callable[[Any], Any] | None = None
+
+    def _step_scope(self, cmd: EditCommand, direction: str, lease: Any) -> Any:
+        if self.step_scope is None:
+            return nullcontext(SimpleNamespace(done=False))
+        return self.step_scope(cmd, direction, lease)
+
+    def _notify_mutated(self) -> None:
+        hook = self.on_mutated
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:  # noqa: BLE001 - the history change is done; a failed sweep only leaves files for the next
+            logger.exception("the history sweep after a history change failed")
+
+    def stored_file_paths(self) -> list[Path]:
+        """The files of every stored boundary the LIVE history can still reach: the undo and redo stacks and the
+        saved marker (design 2.2).  A RAM boundary names none."""
+        commands: list[EditCommand] = [*self._undo_stack, *self._redo_stack]
+        marker = self._saved_marker
+        if isinstance(marker, EditCommand):
+            commands.append(marker)
+        return stored_file_paths_of(commands)
 
     def _check_gate(self, lease: Any = None) -> None:
         if self.write_gate is not None:
             self.write_gate.check(lease)
+            self.write_gate.prepare_write()
 
     def _check_owner(self, cmd: EditCommand | None = None) -> None:
         """Refuse a step through the history of a session that is not active, or of a command another
@@ -1469,7 +1962,9 @@ class CommandManager:
         self._check_owner(cmd)
         self._stamp_owner(cmd)
         try:
-            executed = cmd.execute()
+            with self._step_scope(cmd, "execute", lease) as step:
+                executed = cmd.execute()
+                step.done = executed is not False
         finally:
             self.revision = next_revision()
         if executed is False:
@@ -1493,6 +1988,7 @@ class CommandManager:
             f"CommandManager.execute(): {cmd.description}，"
             f"undo 堆疊大小={len(self._undo_stack)}"
         )
+        self._notify_mutated()
 
     def record(self, cmd: EditCommand, lease: Any = None) -> None:
         """
@@ -1511,6 +2007,8 @@ class CommandManager:
         self._check_gate(lease)
         self._check_owner(cmd)
         self._stamp_owner(cmd)
+        if self.on_recorded is not None:
+            self.on_recorded(cmd)
         # All-or-nothing: a failure in dedup, trim or the redo discard puts the history back as it was, and the
         # publish flag is the last thing set, so a lease that THIS method publishes always has a complete record
         # behind it.  (A history-free vector commit also publishes its lease, at the draft swap, with no record:
@@ -1520,6 +2018,9 @@ class CommandManager:
             self.revision = next_revision()
             self._undo_stack.append(cmd)
             self._dedup_top_snapshot_pair()
+            # 6b design 2.7: dedup, then the budget decision (a no-op unless prepare_record gave this scratch manager a
+            # spill writer), then trim
+            self._spill_top_if_over_budget(clone=False)
             self._trim_undo_stack_if_needed()
             if self._redo_stack:
                 logger.debug(
@@ -1540,23 +2041,50 @@ class CommandManager:
                 self.revision = next_revision()
 
             lease.undo_record = _undo_record
+            # D47 (1) (b): the commands ``_undo_record`` would put back (evicted, discarded redo, the old marker).  The
+            # reachability sweep keeps their files while the live lease can still take this record back.
+            lease.pending_restore = [*undo0, *redo0, *([marker0] if isinstance(marker0, EditCommand) else [])]
             lease.published = True
         logger.debug(
             f"CommandManager.record(): {cmd.description}，"
             f"undo 堆疊大小={len(self._undo_stack)}"
         )
+        if lease is None:
+            # Under a lease the transaction may still take this record back (``lease.undo_record`` restores the
+            # evicted commands and the discarded redo stack), so this call does not sweep.  Any OTHER sweep during the
+            # lease keeps those files too: ``PDFModel._reachable_temp_file_names`` adds the live lease's
+            # ``pending_restore`` commands while its ``undo_record`` is set (D47 (1) (b), pinned in
+            # test_vector_history_sweep.py); after the release the first sweep takes what the published record evicted.
+            self._notify_mutated()
 
     def _stamp_owner(self, cmd: EditCommand) -> None:
         if self.owner_id is not None and getattr(cmd, "history_owner", None) is None:
             cmd.history_owner = self.owner_id
 
-    def prepare_record(self, cmd: EditCommand, lease: Any = None) -> PreparedHistory:
+    def prepare_record(
+        self, cmd: EditCommand, lease: Any = None, *, spill: SpillWriter | None = None,
+    ) -> PreparedHistory:
         """``record(cmd)`` applied to private copies of the stacks (dedup, trim and the redo discard included):
         the live history is not touched until :meth:`install_prepared` (B7 drafts 3).  The commands themselves
         are shared, so nothing here may change an existing command: dedup only re-points ``cmd``'s own
-        before-image."""
+        before-image.  ``spill`` (B7 drafts 6b, design 2.7): the caller's writer of a RAM boundary to a FILE revision;
+        when the deduped history would exceed the byte budget, ``cmd`` (a vector delete, which no live stack holds yet)
+        has its RAM boundaries written to FILE before the trim (:meth:`_spill_top_if_over_budget`)."""
         self._check_gate(lease)
         self._check_owner(cmd)
+        draft = self._scratch_copy()
+        draft._spill_writer = spill
+        draft.record(cmd)
+        return PreparedHistory(self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, draft.revision)
+
+    # the methods a scratch manager takes over from this one when a test or a subclass replaced them on the instance
+    _SCRATCH_OVERRIDABLE = (
+        "_dedup_top_snapshot_pair", "_spill_top_if_over_budget", "_trim_undo_stack_if_needed", "_discard_redo_stack",
+    )
+
+    def _scratch_copy(self) -> CommandManager:
+        """A scratch manager over private copies of this one's stacks (``prepare_record`` / ``prepare_step``): no
+        write gate, no sweep hook, no history executor (class defaults)."""
         draft = CommandManager()
         draft._undo_stack = list(self._undo_stack)
         draft._redo_stack = list(self._redo_stack)
@@ -1566,11 +2094,10 @@ class CommandManager:
         draft.MAX_UNDO_STACK_SIZE = self.MAX_UNDO_STACK_SIZE
         draft.MAX_UNDO_STACK_BYTES = self.MAX_UNDO_STACK_BYTES
         # the class's methods, so a test or a subclass that replaces one on this manager is honoured
-        for name in ("_dedup_top_snapshot_pair", "_trim_undo_stack_if_needed", "_discard_redo_stack"):
+        for name in self._SCRATCH_OVERRIDABLE:
             if name in self.__dict__:
                 setattr(draft, name, self.__dict__[name])
-        draft.record(cmd)
-        return PreparedHistory(self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, draft.revision)
+        return draft
 
     def check_prepared(self, prepared: PreparedHistory) -> None:
         """Raise before anything is assigned when :meth:`install_prepared` may not run: another session is active
@@ -1585,79 +2112,123 @@ class CommandManager:
         self._redo_stack = prepared.redo
         self._saved_marker = prepared.saved_marker
         self.revision = prepared.revision
+        if prepared.rewound_since_saved is not None:
+            self._rewound_since_saved = prepared.rewound_since_saved
 
-    def undo(self, lease: Any = None) -> bool:
+    # The verified history step for a VectorDeleteCommand (B7 drafts 6a): bound by PDFModel.command_manager next to
+    # ``active_owner``; called as ``history_executor(manager, cmd, direction, on_yield, on_published)`` and only from
+    # this class (pinned by test_vector_history_candidate.py).  A class attribute: a scratch manager never inherits it.
+    history_executor: Callable[..., Any] | None = None
+
+    def prepare_step(self, direction: str, *, spill: SpillWriter | None = None) -> PreparedHistory:
+        """The undo (``"undo"``) or redo (``"redo"``) stack move applied to private copies of the stacks, for a
+        verified step that installs it in its publish swap (B7 drafts 6a, I-3).  Hand-written: it never calls the
+        command (a scratch manager's undo/redo would, and a vector command's undo/execute raise).  Redo runs the same
+        dedup and trim the live ``redo()`` runs, on the copies; dedup may re-point the command's own before-image to
+        an equal neighbour (same precedent as :meth:`prepare_record`).  ``spill`` (B7 drafts 6b, design 2.7): between
+        that dedup and the trim, a redo whose deduped history exceeds the byte budget puts a CLONE of the command with
+        FILE revisions on the draft's undo stack; the live command is never changed (B-2)."""
+        self._check_owner()
+        draft = self._scratch_copy()
+        if direction == "undo":
+            if not draft._undo_stack:
+                raise RuntimeError("nothing to undo")
+            draft._redo_stack.append(draft._undo_stack.pop())
+        elif direction == "redo":
+            if not draft._redo_stack:
+                raise RuntimeError("nothing to redo")
+            draft._undo_stack.append(draft._redo_stack.pop())
+            draft._dedup_top_snapshot_pair()
+            draft._spill_writer = spill
+            draft._spill_top_if_over_budget(clone=True)
+            draft._trim_undo_stack_if_needed()
+        else:
+            raise ValueError(direction)
+        draft._rewound_since_saved = True  # today's rule: every successful undo/redo (CF17)
+        return PreparedHistory(
+            self.revision, draft._undo_stack, draft._redo_stack, draft._saved_marker, next_revision(), True,
+        )
+
+    def _step(self, direction: str, lease: Any, on_yield: Any, on_published: Any) -> bool:
+        self._check_gate(lease)
+        stack = self._undo_stack if direction == "undo" else self._redo_stack
+        if not stack:
+            logger.debug("CommandManager.%s(): stack empty", direction)
+            return False
+        cmd = stack[-1]
+        self._check_owner(cmd)
+        if isinstance(cmd, VectorDeleteCommand):
+            if self.history_executor is None:
+                raise UnverifiedHistoryStep("no verified history step is bound to this history")
+            # the executor publishes document, stacks and revision in one swap and runs on_published itself; the
+            # manager moves nothing and bumps nothing afterwards (design 2.3 step 13)
+            self.history_executor(self, cmd, direction, on_yield, on_published)
+            try:
+                self._note_verified_step(cmd, direction)
+            except Exception:  # noqa: BLE001 - published and complete: never raised after the swap (I-14)
+                logger.exception("after a published %s: the history's own tail failed", direction)
+            return True
+        try:
+            with self._step_scope(cmd, direction, lease) as step:
+                done = cmd.undo() if direction == "undo" else cmd.execute()
+                step.done = done is not False
+        finally:
+            self.revision = next_revision()
+        if done is False:
+            logger.debug("CommandManager.%s(): command skipped: %s", direction, cmd.description)
+            return False
+        if direction == "undo":
+            self._undo_stack.pop()
+            self._redo_stack.append(cmd)
+            self._rewound_since_saved = True
+        else:
+            self._redo_stack.pop()
+            self._undo_stack.append(cmd)
+            self._rewound_since_saved = True
+            self._dedup_top_snapshot_pair()
+            self._trim_undo_stack_if_needed()
+        logger.debug(
+            f"CommandManager.{direction}(): {cmd.description}，"
+            f"undo 堆疊大小={len(self._undo_stack)}，"
+            f"redo 堆疊大小={len(self._redo_stack)}"
+        )
+        self._notify_mutated()  # a legacy redo may evict (a verified step sweeps in its publication)
+        if on_published is not None:  # one success routine for every step (design 2.4), after the stack move
+            try:
+                on_published(cmd)
+            except Exception:  # noqa: BLE001 - the step is done; a failed refresh is logged, never a modal
+                logger.exception("the refresh after a %s failed", direction)
+        return True
+
+    def _note_verified_step(self, cmd: EditCommand, direction: str) -> None:
+        logger.debug(
+            f"CommandManager.{direction}() [verified]: {cmd.description}，"
+            f"undo 堆疊大小={len(self._undo_stack)}，"
+            f"redo 堆疊大小={len(self._redo_stack)}"
+        )
+
+    def undo(self, lease: Any = None, *, on_yield: Any = None, on_published: Any = None) -> bool:
         """
         撤銷最近一次操作。
+
+        ``on_yield(done, total)`` pumps a long verified step; ``on_published(cmd)`` is the caller's one success
+        routine, run once after the step published (B7 drafts 6a).
 
         Returns:
             True 若成功撤銷，False 若 undo 堆疊為空，或 the command refused
             (e.g. high-fidelity STALE_UNDO — command retained on the stack).
+            A verified step that refuses raises ``HistoryStepRefused`` (nothing moved, no revision bump).
         """
-        self._check_gate(lease)
-        if not self._undo_stack:
-            logger.debug("CommandManager.undo(): undo 堆疊為空，無可撤銷")
-            return False
+        return self._step("undo", lease, on_yield, on_published)
 
-        cmd = self._undo_stack[-1]
-        self._check_owner(cmd)
-        try:
-            undone = cmd.undo()
-        finally:
-            self.revision = next_revision()
-        if undone is False:
-            logger.debug(
-                "CommandManager.undo(): command undo skipped: %s",
-                cmd.description,
-            )
-            return False
-        self._undo_stack.pop()
-        self._redo_stack.append(cmd)
-        self._rewound_since_saved = True
-
-        logger.debug(
-            f"CommandManager.undo(): {cmd.description}，"
-            f"undo 堆疊大小={len(self._undo_stack)}，"
-            f"redo 堆疊大小={len(self._redo_stack)}"
-        )
-        return True
-
-    def redo(self, lease: Any = None) -> bool:
+    def redo(self, lease: Any = None, *, on_yield: Any = None, on_published: Any = None) -> bool:
         """
         重做最近一次被撤銷的操作。
 
         Returns:
-            True 若成功重做，False 若 redo 堆疊為空。
+            True 若成功重做，False 若 redo 堆疊為空。  See :meth:`undo` for the keywords and the refusal.
         """
-        self._check_gate(lease)
-        if not self._redo_stack:
-            logger.debug("CommandManager.redo(): redo 堆疊為空，無可重做")
-            return False
-
-        cmd = self._redo_stack[-1]
-        self._check_owner(cmd)
-        try:
-            executed = cmd.execute()
-        finally:
-            self.revision = next_revision()
-        if executed is False:
-            logger.debug(
-                "CommandManager.redo(): command redo skipped: %s",
-                cmd.description,
-            )
-            return False
-        self._redo_stack.pop()
-        self._undo_stack.append(cmd)
-        self._rewound_since_saved = True
-        self._dedup_top_snapshot_pair()
-        self._trim_undo_stack_if_needed()
-
-        logger.debug(
-            f"CommandManager.redo(): {cmd.description}，"
-            f"undo 堆疊大小={len(self._undo_stack)}，"
-            f"redo 堆疊大小={len(self._redo_stack)}"
-        )
-        return True
+        return self._step("redo", lease, on_yield, on_published)
 
     def mark_saved(self) -> None:
         """
@@ -1706,6 +2277,7 @@ class CommandManager:
         logger.debug(
             f"CommandManager.clear(): 已清空 undo({undo_count}) + redo({redo_count}) 堆疊"
         )
+        self._notify_mutated()
 
     # ──────────────────────────────────────────────────────────────────────────
     # 狀態查詢
@@ -1725,19 +2297,87 @@ class CommandManager:
         curr = self._undo_stack[-1]
         if not isinstance(prev, SnapshotCommand) or not isinstance(curr, SnapshotCommand):
             return
-        if prev._after_bytes is curr._before_bytes:
+        if isinstance(prev, VectorDeleteCommand) and isinstance(curr, VectorDeleteCommand):
+            # the packed digest tables of one boundary too: the budget counts equal chunks once (content-keyed), so
+            # two equal tables must be one object in RAM (6a Carbon slice review 4)
+            if (
+                prev.vector_digest_after is not curr.vector_digest_before
+                and prev.vector_digest_after == curr.vector_digest_before
+            ):
+                curr.vector_digest_before = prev.vector_digest_after
+        shared, own = prev._after_bytes, curr._before_bytes
+        if shared is own:
             return
         # Equal bytes are not an equal boundary when the bookkeeping riding on them differs (a book or the
         # tools' page state changed between two captures of the same document, B7 drafts 3): sharing would
-        # make undo of ``curr`` restore ``prev``'s bookkeeping.
-        if prev._after_bytes == curr._before_bytes and _snapshot_metadata(prev._after_bytes) == _snapshot_metadata(
-            curr._before_bytes
-        ):
-            curr._before_bytes = prev._after_bytes
-            logger.debug(
-                "CommandManager: deduplicated adjacent snapshot boundary (%s bytes shared)",
-                len(prev._after_bytes),
+        # make undo of ``curr`` restore ``prev``'s bookkeeping.  Direction rule (6b design 2.7: dedup never re-points a
+        # FILE boundary at a RAM one, and a non-vector command stays RAM): two RAM sides compare bytes directly (a
+        # memcmp, measured 23x cheaper than two BLAKE2b passes on the GUI thread, 12-19); two non-RAM sides compare
+        # (size, BLAKE2b-256) through the revision API; a mixed pair is never deduplicated.
+        size = revision_size(shared)
+        shared_ram = getattr(shared, "is_ram", isinstance(shared, bytes))
+        own_ram = getattr(own, "is_ram", isinstance(own, bytes))
+        if shared_ram != own_ram:
+            return
+        if shared_ram:
+            same_content = size == revision_size(own) and shared == own
+        else:
+            same_content = size == revision_size(own) and revision_hash(shared) == revision_hash(own)
+        if same_content and _snapshot_metadata(shared) == _snapshot_metadata(own):
+            curr._before_bytes = shared
+            logger.debug("CommandManager: deduplicated adjacent snapshot boundary (%s bytes shared)", size)
+
+    def _spill_top_if_over_budget(self, *, clone: bool) -> None:
+        """The spill before eviction (B7 drafts 6b, design 2.7), after dedup and before the trim; a no-op without a
+        spill writer (every real manager).  When the top command is a vector delete with a RAM boundary and the
+        DEDUPED RAM total (``_unique_byte_total``) exceeds the byte budget, its RAM boundaries are written to FILE
+        revisions, the before-image too even when dedup aliased it to the neighbour's RAM ``after`` (un-aliased: the
+        neighbour may be evicted next); then dedup runs again, so a FILE boundary shares an equal FILE neighbour (by
+        size, hash and metadata; never a RAM one, D45).  ``clone``: a redo, whose command a live stack still holds, puts
+        a CLONE with the FILE revisions on this draft's undo stack (and moves the saved marker to it) instead of
+        changing the command (B-2).  A spill that cannot be written (a storage failure, or the file that cannot be read
+        back) leaves the command in RAM and today's eviction rule applies; an allocation failure propagates (the
+        attempt's: a restart on FILE, or MEMORY there); any other error propagates."""
+        spill = self._spill_writer
+        if spill is None or not self._undo_stack:
+            return
+        cmd = self._undo_stack[-1]
+        if not isinstance(cmd, VectorDeleteCommand):
+            return
+        before, after = cmd._before_bytes, cmd._after_bytes
+        if not (_holds_ram(before) or _holds_ram(after)):
+            return
+        # what the budget decision sees is what survives count eviction (5vi review F2: spilling a command whose
+        # older neighbours the count trim drops anyway is a needless full-document write)
+        total = self._unique_byte_total(skip=max(0, len(self._undo_stack) - self.MAX_UNDO_STACK_SIZE))
+        if total <= self.MAX_UNDO_STACK_BYTES:
+            return
+        try:
+            if _holds_ram(before):
+                before = spill(before)
+            if _holds_ram(after):
+                after = spill(after)
+        except Exception as exc:
+            if doc_bytes.is_out_of_memory(exc):
+                raise
+            if not (doc_bytes.is_storage_failure(exc) or isinstance(exc, doc_bytes.PrivateSourceReadError)):
+                raise
+            logger.warning(
+                "CommandManager: the vector delete's boundaries stay in RAM (the spill could not be written: %s)", exc,
             )
+            return
+        target = copy.copy(cmd) if clone else cmd
+        target._before_bytes = before
+        target._after_bytes = after
+        if target is not cmd:
+            self._undo_stack[-1] = target
+            if self._saved_marker is cmd:
+                self._saved_marker = target
+        logger.info(
+            "CommandManager: history RAM %s bytes over the budget %s; the newest vector delete's boundaries went to FILE",
+            total, self.MAX_UNDO_STACK_BYTES,
+        )
+        self._dedup_top_snapshot_pair()
 
     def _trim_undo_stack_if_needed(self) -> None:
         """Evict oldest undo entries when count or byte budget is exceeded."""
@@ -1773,7 +2413,8 @@ class CommandManager:
                 self.MAX_UNDO_STACK_BYTES,
             )
 
-    def _unique_byte_total(self) -> int:
+    def _unique_byte_total(self, skip: int = 0) -> int:
+        """RAM bytes of the stack; ``skip`` leaves out that many oldest commands (the ones count eviction drops)."""
         # Dedup by CONTENT, not id(): adjacent boundary pairs are aliased to one
         # object by _dedup_top_snapshot_pair, but byte-identical snapshots that are
         # *non-adjacent* (e.g. a fresh capture matching an earlier doc state) remain
@@ -1781,13 +2422,15 @@ class CommandManager:
         # and evicts prematurely. bytes are hashable (CPython caches the hash on the
         # object), so a content-keyed set is exact and amortized-cheap across the
         # repeated calls in the trim loop.
-        seen: set[bytes] = set()
+        # Chunks are what a command holds in RAM (a non-RAM revision is never a chunk, 6b design 2.1); a RAM
+        # revision is bytes, so the content-keyed set stays as it was.
+        seen: set[StoredRevision | bytes] = set()
         total = 0
-        for cmd in self._undo_stack:
+        for cmd in self._undo_stack[skip:]:
             for chunk in cmd._snapshot_chunks():
                 if chunk not in seen:
                     seen.add(chunk)
-                    total += len(chunk)
+                    total += revision_size(chunk)
         return total
 
     def can_undo(self) -> bool:

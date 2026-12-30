@@ -119,7 +119,7 @@ def check(root: Path, rev: str) -> tuple[bool, str]:
 
 def blocked_message(why: str) -> str:
     return (
-        f"{why}\n  run `python scripts/run_suite.py` on a clean checkout of exactly this tree first "
+        f"{why}\n  run `python scripts/run_suite.py --full` on a clean checkout of exactly this tree first "
         "(bypass deliberately: --no-verify)"
     )
 

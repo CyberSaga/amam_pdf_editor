@@ -13,10 +13,13 @@ from controller.vector_edit_coordinator import VectorEditCoordinator
 from controller.worker_registry import get_registry
 from test_scripts.test_worker_registry_gate import thread_site_violations
 from model.vector_paths import VectorPageRefused
+from model.vector_paths.extgstate import EMPTY_DIGEST, EMPTY_EXTGSTATE
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FRAME = (1.0, 0.0, 0.0, -1.0, 0.0, 100.0)
 STREAM = b"10 10 m 90 90 l S\n"
+# B7 drafts 6c: the page source also hands over the page's ExtGState capture (these pages have no table)
+EMPTY_CAPTURE = SimpleNamespace(table=EMPTY_EXTGSTATE, digest=EMPTY_DIGEST)
 
 
 class _Model:
@@ -29,7 +32,7 @@ class _Model:
         self.calls.append(page_num)
         if self.raises is not None:
             raise self.raises
-        return self.result
+        return (*self.result, EMPTY_CAPTURE)
 
 
 class _Recorder:

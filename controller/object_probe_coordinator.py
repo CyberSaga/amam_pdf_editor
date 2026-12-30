@@ -257,7 +257,7 @@ class ObjectProbeCoordinator(QObject):
                 "text",
                 int(page_num),
                 key,
-                (payload, str(int(page_num) - 1).encode("ascii")),
+                (payload, text_index_jobs.child_request(model, page_num)),
                 front=front,
                 flight=self._flight(page_num),
                 seq=self._seq,

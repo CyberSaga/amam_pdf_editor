@@ -154,6 +154,7 @@ markers = [
     "needs_fixtures: depends on gitignored test_files/ fixture PDFs; self-skips when absent",
     "ocr_heavy: exercises the heavy OCR stack (surya/torch); excluded from standard runs",
     "real_modal: the test runs a genuine modal exec() (QDialog/QMessageBox) on purpose; the modal guard stands down",
+    "qt_serial: module-level only (pytestmark, reason comment beside it); scripts/run_suite.py runs the file with no other Qt child alive",
 ]
 
 [tool.coverage.run]
@@ -165,6 +166,11 @@ source = ["model", "controller", "view"]
 branch = false
 
 [tool.coverage.report]
+# Guard tests compile probes under product paths that hold no file
+# (model/write_guard_probe.py, controller/mutant_site.py), and the report fails on a
+# missing source. Skip those with a warning; data whose paths match nothing at all
+# still fails ("No data to report").
+ignore_errors = true
 # R6.3 coverage FLOOR, set AT-OR-BELOW the measured baseline so it catches a real
 # regression without blocking unrelated PRs on a sub-percent dip. Measured combined
 # TOTAL = 78.7% on 2026-06-18 (15082 stmts / 3206 missed; 1443 passed / 20 skipped

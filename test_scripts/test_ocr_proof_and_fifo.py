@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import fitz
 import pytest
@@ -100,7 +100,7 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
     from controller.pdf_controller import PDFController
 
     monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
-    streams, frame = scan.vector_page_source(1)
+    streams, frame, _capture = scan.vector_page_source(1)
     scan.install_vector_index(1, scan_page(list(streams), frame))
     selected = scan.vector_select(VectorSelectionQuery(1, (170, 220, 170, 220), 1.0, "click", "replace"))
     snapshot = scan.capture_worker_snapshot_bytes()
@@ -143,14 +143,16 @@ def test_proof_fault_retains_fifo_until_vector_success_is_visible(scan, monkeypa
     monkeypatch.setattr(scan, "apply_ocr_spans", apply)
     controller = SimpleNamespace(
         model=scan,
-        view=SimpleNamespace(clear_vector_selection=lambda: None),
+        view=SimpleNamespace(clear_vector_selection=lambda: None, vector_delete_progress=lambda *_a: None, _show_toast=lambda *_a, **_k: None),
         _transaction_holds_document=lambda: False,
         _vector_pump=lambda *_: None,
         _invalidate_active_render_state=lambda: None,
         _refresh_after_command=refreshed,
         _update_undo_redo_tooltips=lambda: None,
     )
+    controller._record_vector_plan = MethodType(PDFController._record_vector_plan, controller)  # the real recorder
 
+    controller._delete_vector_selection = lambda token: PDFController._delete_vector_selection(controller, token)
     PDFController._on_vector_delete(controller, selected.token)
     assert trace == ["vector refresh", "prove"]
     assert scan.pending_ocr_count == 2
@@ -179,8 +181,9 @@ def test_notification_failure_cannot_reapply_an_acknowledged_head(scan):
     scan.drain_pending_ocr()
     scan.drain_pending_ocr()
     assert scan.pending_ocr_count == 0
-    assert scan.doc[1].get_text().split() == ["first", "second"]
-    assert receipts == [["first"], ["first", "second"]]
+    # each result was written once, in order; the page holds the one accepted last (A4: one managed layer per page)
+    assert receipts == [["first"], ["second"]]
+    assert scan.doc[1].get_text().split() == ["second"]
 
 
 @pytest.mark.parametrize("shared_contents", [False, True], ids=["private-contents", "shared-contents"])

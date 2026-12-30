@@ -1,0 +1,22 @@
+--- a/model/text_paint_state.py
++++ b/model/text_paint_state.py
+@@ -811,7 +811,7 @@
+                 ):
+                     matrix = tuple(float(v) for v in parsed)  # type: ignore[assignment]
+             oc_kind, oc_value = self.doc.xref_get_key(xref, "OC")
+-        except (PdfParseError, ValueError, RuntimeError):
++        except (PdfParseError, ValueError, RuntimeError, fitz.mupdf.FzErrorBase):
+             oc_kind, oc_value = "null", "null"
+         holder = _dict_holder(self.doc, xref, "Resources")
+         scope = _ResourceScope(self.doc, holder) if holder is not None else frame.scope
+--- a/controller/pdf_controller.py
++++ b/controller/pdf_controller.py
+@@ -6215,7 +6215,7 @@
+         before = self.model._capture_doc_snapshot()
+         try:
+             changed = self.model.set_toc(entries)
+-        except (TypeError, ValueError) as exc:
++        except (TypeError, ValueError, fitz.mupdf.FzErrorBase) as exc:
+             # The tree already shows the rejected edit; re-sync it with the document.
+             logger.warning("bookmark edit rejected: %s", exc)
+             self.load_toc()

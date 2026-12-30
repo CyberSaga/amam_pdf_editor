@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import model.page_content_text as pct  # noqa: E402
 import model.text_block as text_block  # noqa: E402
+import model.text_block_parsing as text_block_parsing  # noqa: E402
 from model.geometry import (  # noqa: E402
     unrotated_to_visual_point,
     unrotated_to_visual_rect,
@@ -167,6 +168,7 @@ def _count_interpretations(monkeypatch) -> list[int]:
 
     monkeypatch.setattr(pct, "content_textpage", counting)
     monkeypatch.setattr(text_block, "content_textpage", counting)
+    monkeypatch.setattr(text_block_parsing, "content_textpage", counting)
     return calls
 
 

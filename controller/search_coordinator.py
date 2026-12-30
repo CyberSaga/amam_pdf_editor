@@ -13,6 +13,7 @@ generation token, empty-query and worker-snapshot paths — is byte-identical.
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 import fitz
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
     from controller.pdf_controller import PDFController
 
 logger = logging.getLogger(__name__)
+
+#: The worker's pause after each page.  PyMuPDF holds the GIL through every call, so without a pause the
+#: GUI thread waits out a whole call each time it needs the GIL, many times per event-loop turn (402-page
+#: file: freezes of 0.5 to 1.6 s without it, about 0.1 s with it).
+PAGE_YIELD_SECONDS = 0.002
 
 
 class _SearchWorker(QObject):
@@ -75,6 +81,7 @@ class _SearchWorker(QObject):
                         hits = self._tool.search_page(page_num, self._query)
                     if hits:
                         self.hits_found.emit(self._gen, page_num, list(hits))
+                    time.sleep(PAGE_YIELD_SECONDS)
             finally:
                 if doc is not None:
                     doc.close()

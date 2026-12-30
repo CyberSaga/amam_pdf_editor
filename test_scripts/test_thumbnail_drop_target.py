@@ -15,6 +15,8 @@ from model.pdf_model import PDFModel
 from test_scripts.qt_teardown import dispose_pdf_view, leaked_gui_since, snapshot_visible_gui
 from view.pdf_view import PDFView, _ReorderableThumbnailList
 
+pytestmark = pytest.mark.qt_serial  # edge scroll needs >= 4 of ~10 30 ms timer ticks inside a fixed 300 ms pump
+
 
 def _make_pdf(path: Path, texts: list[str]) -> Path:
     doc = fitz.open()

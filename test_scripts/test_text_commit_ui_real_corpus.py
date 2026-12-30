@@ -68,6 +68,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import test_text_commit_real_corpus_acceptance as acc  # noqa: E402
+from qt_teardown import destroy_closed_view  # noqa: E402
 
 from model.edit_commands import EditTextResult  # noqa: E402
 from model.text_commit.dto import (  # noqa: E402
@@ -77,6 +78,7 @@ from model.text_commit.dto import (  # noqa: E402
     TextCommitSettings,
 )
 from model.text_commit.engine import TieredCommitEngine  # noqa: E402
+from test_scripts.form_oracles import pdftoppm as _pdftoppm  # noqa: E402
 
 pytestmark = pytest.mark.needs_fixtures
 
@@ -178,13 +180,6 @@ def _code_revision() -> dict:
         "dirty": bool(status.strip()) if status is not None else None,
         "dirty_diff_id": hasher.hexdigest() if diff is not None else "unknown",
     }
-
-
-def _pdftoppm() -> str | None:
-    configured = os.environ.get("PDF_EDITOR_PDFTOPPM")
-    if configured:
-        return configured if Path(configured).is_file() else None
-    return shutil.which("pdftoppm")
 
 
 def _tool_versions(pdftoppm: str | None) -> dict:
@@ -330,6 +325,7 @@ class _App:
         self.model = None
         monkeypatch.setattr(TieredCommitEngine, "commit", _commit_spy)
 
+        self._closed = False
         startup = main.run(argv=[str(pdf_path)], start_event_loop=False)
         self.app = startup["app"]
         self.view = view = startup["view"]
@@ -523,6 +519,9 @@ class _App:
 
     def close(self) -> None:
         """End preview work BEFORE destroying widgets (a running QThread aborts)."""
+        if self._closed:  # a test may close early; the fixture's teardown closes again (the view is gone)
+            return
+        self._closed = True
         try:
             try:
                 # Kept editor first (its armed debounce would restart a session).
@@ -558,6 +557,9 @@ class _App:
             self.model.close()
             self.app.setStyleSheet("")
             self.pump(50)
+            # close() only hid the window: destroy it, or it (timers, children) stays alive and every
+            # later test of this process services it (12-09 suite audit: per-test time grew along the file).
+            destroy_closed_view(self.view)
 
 
 # ------------------------------------------------------------------ phase matrix

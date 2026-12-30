@@ -37,6 +37,18 @@ class ObjectRef:
 
 
 @dataclass(frozen=True)
+class OcrTextHit:
+    """One line of the page managed OCR text.  ``digest`` names the layer it was read from: a later recognition or
+    rewrite makes the hit stale.  ``rect`` is in displayed space."""
+
+    page_num: int
+    index: int
+    digest: str
+    text: str
+    rect: fitz.Rect
+
+
+@dataclass(frozen=True)
 class ObjectHitInfo:
     object_kind: str
     object_id: str
@@ -113,13 +125,17 @@ class VectorSelectionQuery:
     tolerance: float
     mode: str
     combine: str = "replace"
+    # B7 drafts 5 (D32): the token the view has DRAWN when the click was made (0 = nothing drawn).  "add"/"toggle"
+    # extend the live selection only when its token equals this; otherwise they start from an empty mask, so a
+    # selection whose highlight was lost (scene rebuild) is never revived.  None = no view (model callers, tests).
+    base_token: int | None = None
 
 
 @dataclass(frozen=True)
 class VectorSelectionInfo:
     page_num: int
     token: int
-    stream_digest: bytes
+    stream_digest: bytes  # sha256(the index's stream digests + its ExtGState table digest) (B7 drafts 6c, C-4 (4))
     count: int
     skipped: int
     bbox: tuple[float, float, float, float] | None  # visual coordinates

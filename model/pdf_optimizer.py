@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING
 
 import fitz
 
-from model.doc_bytes import isolated_copy
+from model.doc_bytes import isolated_copy, refuse_lossy_rewrite
+from model.ocr_layer import without_layer
 from utils.path_staging import replace_file, staging_sibling
 from utils.pdf_object_source import exact_set_key
 
@@ -359,15 +360,15 @@ def resolve_optimize_execution_profile(
     )
 
 
-def _document_bytes(model: PDFModel, doc: fitz.Document, *, no_new_id: int = 0) -> bytes:
-    """``doc.tobytes(garbage=0, no_new_id=...)`` (decrypting, as before) via the native sink.
+def _document_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
+    """``doc.tobytes(garbage=0, no_new_id=1)`` (decrypting, as before) via the native sink.
 
     Always in memory: the optimizer's working documents are routinely decrypted
     copies of an encrypted source (``capture_optimize_source``), which must never be
     written to a temp file (H10-2 Part B).
     """
     return model.serialize_document_bytes(
-        doc, garbage=0, no_new_id=no_new_id, encryption=fitz.PDF_ENCRYPT_NONE, in_memory=True
+        doc, garbage=0, encryption=fitz.PDF_ENCRYPT_NONE, in_memory=True
     )
 
 
@@ -381,7 +382,7 @@ def _isolated_plain_bytes(model: PDFModel, doc: fitz.Document) -> bytes:
     with the owning session's password and closed before this returns.
     """
     with isolated_copy(doc, model.password_for_handle(doc)) as copy:
-        return _document_bytes(model, copy, no_new_id=1)
+        return _document_bytes(model, copy)
 
 
 def _session_doc(model: PDFModel, session_id: str | None) -> fitz.Document | None:
@@ -466,11 +467,15 @@ def make_active_audit_cache_key(model: PDFModel) -> tuple | None:
     session = model._sessions_by_id.get(session_id)
     if session is None:
         return None
+    # ``write_epoch``, not ``edit_count``: undo and redo never change the count, so a key ending in it
+    # served the pre-undo audit after an undo (test_audit_cache_follows_undo).  Not ``content_revision``
+    # either: it misses a gated write that records no command (an annotation).
+    revision = model.write_gate.write_epoch
     source_path = model._resolve_file_backed_optimize_source(session_id)
     if source_path is not None:
         stat = source_path.stat()
-        return ("file", session_id, stat.st_size, stat.st_mtime_ns, len(model.doc), model.edit_count)
-    return ("memory", session_id, len(model.doc), model.doc.xref_length(), model.edit_count)
+        return ("file", session_id, stat.st_size, stat.st_mtime_ns, len(model.doc), revision)
+    return ("memory", session_id, len(model.doc), model.doc.xref_length(), revision)
 
 
 def blank_metadata_dict(doc: fitz.Document) -> dict[str, str]:
@@ -600,10 +605,11 @@ def apply_optimize_options(
 
     if options.content_cleanup and execution_profile.run_content_cleanup:
         for page_index in range(len(working_doc)):
-            try:
-                working_doc[page_index].clean_contents()
-            except Exception as exc:
-                logger.warning("clean_contents 失敗（頁面 %s）: %s", page_index + 1, model._safe_exc_message(exc))
+            with without_layer(working_doc, working_doc.page_xref(page_index)):  # it would melt the OCR layer in (A4)
+                try:
+                    working_doc[page_index].clean_contents()
+                except Exception as exc:
+                    logger.warning("clean_contents 失敗（頁面 %s）: %s", page_index + 1, model._safe_exc_message(exc))
 
     if options.remove_metadata:
         with exact_set_key(working_doc):
@@ -1051,6 +1057,7 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
         raise PdfOptimizeError(f"optimize source session is closed or missing: {resolved_sid}")
 
     doc = session.doc
+    refuse_lossy_rewrite(doc)
     encryption = _capture_encryption_descriptor(model, resolved_sid)
     secure_required = bool(getattr(session, "secure_save_required", False))
     protected = model.damaged_protected_paths(resolved_sid)
@@ -1084,7 +1091,7 @@ def capture_optimize_source(model: PDFModel, session_id: str | None) -> Optimize
     try:
         prepared = model.tools.prepare_doc_for_save(resolved_sid, cloned)
         captured_doc = prepared if prepared is not None else cloned
-        payload = _document_bytes(model, captured_doc, no_new_id=1)
+        payload = _document_bytes(model, captured_doc)
     finally:
         if prepared is not None and prepared is not cloned:
             prepared.close()

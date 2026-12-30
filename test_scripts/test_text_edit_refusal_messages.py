@@ -58,15 +58,17 @@ DOWNSTREAM = "Downstream line stays"
 
 
 def _array_tj_pdf(path: Path) -> Path:
-    """Multi-item ``TJ`` page: structurally ineligible for Tier 0, so a
-    consented edit reaches the legacy rebuild (and its verification)."""
+    """``TJ`` page with a (zero) kern BEFORE its two strings: refused by every
+    tier (``tj_leading_kern_unproven``), so a consented edit reaches the legacy
+    rebuild (and its verification).  The second string alone did it until
+    T16-4X S4."""
     doc = fitz.open()
     page = doc.new_page(width=595, height=842)
     content_xref = doc.get_new_xref()
     doc.update_object(content_xref, "<<>>")
     head, tail = TARGET[: len(TARGET) // 2], TARGET[len(TARGET) // 2 :]
     stream = (
-        b"BT /F1 12 Tf 72 700 Td [(" + head.encode() + b") (" + tail.encode() + b")] TJ "
+        b"BT /F1 12 Tf 72 700 Td [0 (" + head.encode() + b") (" + tail.encode() + b")] TJ "
         b"0 -40 Td (" + DOWNSTREAM.encode() + b") Tj ET"
     )
     doc.update_stream(content_xref, stream)

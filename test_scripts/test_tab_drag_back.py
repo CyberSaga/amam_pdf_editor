@@ -3,8 +3,8 @@
 M3.8 only detached: releasing a dragged tab anywhere outside its own tab bar
 always opened a NEW window, so a tab could never return to the window it came
 from.  A release over another editor window now moves the tab into that window;
-a secondary window left without tabs closes (the primary keeps its empty shell,
-as with Ctrl+W).
+a window left without tabs by a drag closes (test_tab_merge_overlap.py covers the
+primary; Ctrl+W on the last tab keeps the empty shell).
 """
 from __future__ import annotations
 

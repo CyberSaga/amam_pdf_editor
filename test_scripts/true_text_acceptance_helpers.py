@@ -654,8 +654,12 @@ def growth_zone_checks(
     prepared: PreparedEdit | None,
     x_pre: float | None,
     k_inner: float | None,
+    after_doc: fitz.Document | None = None,
 ) -> tuple[int, str | None]:
     """``(glyphs already in the growth zone, raster/occupancy failure detail or None)`` from the product gates.
+
+    ``after_doc`` (the edited document): foreign ink BESIDE the zone then passes, as in the product, when it is
+    unchanged there.  Without it such ink fails, because nothing proves it was left alone.
 
     Moved in S3a from ``scripts/evidence_rederive.py`` ``_growth_checks`` (which is now a thin
     ``OracleContext`` wrapper over this): always judged on a copy of ``source_doc``, the PRE-edit state;
@@ -708,9 +712,21 @@ def growth_zone_checks(
                 pixmap_samples=bytes(pix.samples),
                 pixmap_meta=(pix.width, pix.height, pix.stride, pix.n),
             )
+        margin_ink: list[tuple[int, int]] | None = None if after_doc is None else []
         failure = verify._growth_probe_failure(
-            state, target_bbox=target, verify_bbox=grown, background_bbox=quad, page=page, doc=meas
+            state,
+            target_bbox=target,
+            verify_bbox=grown,
+            background_bbox=quad,
+            page=page,
+            doc=meas,
+            margin_ink=margin_ink,
         )
+        if failure is None and margin_ink and after_doc is not None:
+            with _measurement_copy(after_doc) as after:
+                return glyphs, verify.margin_ink_changed_detail(
+                    state, verify.observe_page(after, page_index).pixmap, margin_ink
+                )
         return glyphs, None if failure is None else getattr(failure, "detail", "growth probe failed")
     finally:
         meas.close()
@@ -728,6 +744,7 @@ def check_growth_zone_was_blank(
     prepared: PreparedEdit | None,
     x_pre: float | None,
     k_inner: float | None,
+    after_doc: fitz.Document | None = None,
 ) -> str | None:
     """The product's growth gates, read-only: ``None`` = blank or not applicable, else a detail.
 
@@ -748,6 +765,7 @@ def check_growth_zone_was_blank(
             prepared=prepared,
             x_pre=x_pre,
             k_inner=k_inner,
+            after_doc=after_doc,
         )
     except Exception as exc:  # noqa: BLE001 - an oracle that cannot run does not pass
         return f"oracle raised {type(exc).__name__}"

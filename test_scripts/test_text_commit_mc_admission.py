@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 
 import fitz
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -62,12 +63,14 @@ MC_WRAPPER_NOT_PURE_LAYER = "mc_wrapper_not_pure_layer"
 MC_LAYER_NOT_DEFAULT_VISIBLE = "mc_layer_not_default_visible"
 MC_MALFORMED_PAIRING = "mc_malformed_pairing"
 MC_SPLICE_CROSSES_WRAPPER_BOUNDARY = "mc_splice_crosses_wrapper_boundary"
+MC_PROPERTIES_UNRESOLVED = "mc_properties_unresolved"
 
 _ALL_MC_CODES = (
     MC_WRAPPER_NOT_PURE_LAYER,
     MC_LAYER_NOT_DEFAULT_VISIBLE,
     MC_MALFORMED_PAIRING,
     MC_SPLICE_CROSSES_WRAPPER_BOUNDARY,
+    MC_PROPERTIES_UNRESOLVED,
 )
 
 
@@ -190,9 +193,10 @@ def test_mc_reject_reason_constants_exist_verbatim() -> None:
         RejectReason.MC_SPLICE_CROSSES_WRAPPER_BOUNDARY
         == MC_SPLICE_CROSSES_WRAPPER_BOUNDARY
     )
-    # Four distinct codes, and none reuses an existing emission site's code
+    assert RejectReason.MC_PROPERTIES_UNRESOLVED == MC_PROPERTIES_UNRESOLVED
+    # Five distinct codes, and none reuses an existing emission site's code
     # (a reused code lets a test survive deletion of its own gate).
-    assert len(set(_ALL_MC_CODES)) == 4
+    assert len(set(_ALL_MC_CODES)) == 5
     assert RejectReason.UNSUPPORTED_TEXT_STATE not in _ALL_MC_CODES
     assert RejectReason.MALFORMED_STREAM not in _ALL_MC_CODES
 
@@ -277,24 +281,13 @@ def test_alt_wrapper_is_rejected() -> None:
     fixture.doc.close()
 
 
-def test_artifact_wrapper_is_rejected() -> None:
+@pytest.mark.parametrize("wrapper", ["/Artifact BMC", "/P <</MCID 0>> BDC", "/P BMC"])
+def test_render_inert_wrappers_are_admitted(wrapper: str) -> None:
+    """Refused until T16-4X S2; the full gate matrix is in
+    test_text_commit_mc_struct_admission.py."""
     fixture = build_identity_h_fixture()
-    wrap_content_in_marked_content(fixture, "/Artifact BMC")
-    _assert_rejected(_prepare(fixture), MC_WRAPPER_NOT_PURE_LAYER, "artifact")
-    fixture.doc.close()
-
-
-def test_struct_content_mcid_wrapper_is_rejected() -> None:
-    fixture = build_identity_h_fixture()
-    wrap_content_in_marked_content(fixture, "/P <</MCID 0>> BDC")
-    _assert_rejected(_prepare(fixture), MC_WRAPPER_NOT_PURE_LAYER, "struct_content")
-    fixture.doc.close()
-
-
-def test_bare_bmc_wrapper_is_rejected() -> None:
-    fixture = build_identity_h_fixture()
-    wrap_content_in_marked_content(fixture, "/P BMC")
-    _assert_rejected(_prepare(fixture), MC_WRAPPER_NOT_PURE_LAYER, "bmc_bare")
+    wrap_content_in_marked_content(fixture, wrapper)
+    _assert_prepared(_prepare(fixture))
     fixture.doc.close()
 
 

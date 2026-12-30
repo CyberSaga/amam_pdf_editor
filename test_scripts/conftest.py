@@ -27,7 +27,61 @@ if str(ROOT) not in sys.path:
 # PDF_EDITOR_TEST_HEARTBEAT is set.  Registered here, not via addopts "-p", because
 # this initial conftest has already put the repo root on sys.path for every launcher
 # (python -m pytest, bare pytest, any cwd).
-pytest_plugins = ("scripts.pytest_heartbeat", "scripts.pytest_leak_guards")
+pytest_plugins = ("scripts.pytest_heartbeat", "scripts.pytest_leak_guards", "scripts.pytest_write_guard")
+
+
+_SETTINGS_DIR_PREFIX = "pdf_editor_test_settings_"
+
+
+def _sweep_stale_settings_dirs(parent: Path, now: float | None = None) -> None:
+    """Remove the per-process settings dirs of children that never reached atexit (run_suite kills a stalled or
+    over-ceiling child's tree).  Only dirs a day old or older: a live run's concurrent children keep theirs."""
+    import shutil
+    import time
+
+    stale_before = (time.time() if now is None else now) - 24 * 3600
+    for old in parent.glob(f"{_SETTINGS_DIR_PREFIX}*"):
+        try:
+            if old.is_dir() and old.stat().st_mtime < stale_before:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _isolate_preferences_store() -> None:
+    """Point the app's preferences at per-process INI files (plans/suite-runtime-step6-qt-parallel.md 2.4).
+
+    ``utils.preferences._make_default_store`` is ``QSettings(ORG, APP)``: on Windows the user's real HKCU key.  A
+    test that opens a repository file through the controller adds it to the recent-files list, so every suite run
+    wrote the owner's real list, and concurrent Qt children (run_suite --qt-workers) read-modified-wrote one store.
+    Each test process now starts from its own empty store, the legacy migration source included; a test that
+    injects or monkeypatches a store of its own still gets that one.
+    """
+    import atexit
+    import shutil
+    import tempfile
+
+    from utils import preferences
+
+    _sweep_stale_settings_dirs(Path(tempfile.gettempdir()))
+    root = Path(tempfile.mkdtemp(prefix=f"{_SETTINGS_DIR_PREFIX}{os.getpid()}_"))
+
+    def ini_store(name: str):
+        def make():
+            from PySide6.QtCore import QSettings
+
+            return QSettings(str(root / f"{name}.ini"), QSettings.Format.IniFormat)
+
+        return make
+
+    for factory, name in (("_make_default_store", "preferences"), ("_make_legacy_store", "legacy_preferences")):
+        if not callable(getattr(preferences, factory, None)):  # a rename must not silently un-isolate the suite
+            raise RuntimeError(f"utils.preferences.{factory} is gone: update conftest._isolate_preferences_store")
+        setattr(preferences, factory, ini_store(name))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+
+
+_isolate_preferences_store()
 
 
 @pytest.fixture(scope="session")
@@ -111,6 +165,20 @@ def share_lock_disabled(monkeypatch):
     from utils import file_share_lock
 
     monkeypatch.setattr(file_share_lock, "platform_supported", lambda: False)
+
+
+@pytest.fixture
+def contained_probe_assumed(monkeypatch):
+    """Run as if the memory-contained object-probe child can be launched here.
+
+    For tests that stub the child and check what we do with its answers: that
+    code is ours and must hold on every platform the suite runs on.  A test
+    that launches the real child uses ``platform_marks.needs_contained_child``
+    instead.  On Windows this changes nothing.
+    """
+    from utils import object_probe_platform
+
+    monkeypatch.setattr(object_probe_platform, "contained_probe_supported", lambda: True)
 
 
 @pytest.fixture(autouse=True)

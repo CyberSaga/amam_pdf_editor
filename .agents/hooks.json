@@ -1,0 +1,37 @@
+{
+  "pdf-editor-rules": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python ../scripts/hooks/agy_hook.py SessionStart",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ../scripts/hooks/agy_hook.py PreInvocation",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|invoke_subagent|schedule|run_workflow",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ../scripts/hooks/agy_hook.py PreToolUse",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ../scripts/hooks/agy_hook.py Stop",
+        "timeout": 45
+      }
+    ]
+  }
+}

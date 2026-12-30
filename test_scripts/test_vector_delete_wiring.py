@@ -1,6 +1,6 @@
 """Card B7, last step: the View/Controller wiring of the internal vector delete (Del key and the right-click
-entry).  A real window (main.run).  The feature stays behind PDF_EDITOR_VECTOR_EDIT until the activation list is
-done (WatermarkTool.on_session_open and the pdf_object_ops free functions still take no lease).  Red first."""
+entry).  A real window (main.run).  On by default since OA-20261223-02 = A; PDF_EDITOR_VECTOR_EDIT=0 turns it off.
+Red first."""
 
 from __future__ import annotations
 
@@ -54,12 +54,13 @@ def _wait(qapp, predicate, ms: int = 6000) -> bool:
     return predicate()
 
 
-def _start(qapp, monkeypatch, tmp_path, enabled: bool = True):
+def _start(qapp, monkeypatch, tmp_path, env: str | None = None):
+    """``env``: the value of PDF_EDITOR_VECTOR_EDIT; None = not set, which is what a user has (on since 12-23)."""
     monkeypatch.setenv("PDF_EDITOR_RENDER_WORKER", "thread")
-    if enabled:
-        monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", "1")
-    else:
+    if env is None:
         monkeypatch.delenv("PDF_EDITOR_VECTOR_EDIT", raising=False)
+    else:
+        monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", env)
     startup = main.run(argv=[_make_pdf(tmp_path / "a.pdf")], start_event_loop=False)
     controller, view, model = startup["controller"], startup["view"], startup["model"]
     view.show()
@@ -96,10 +97,34 @@ def _close(view, model, qapp) -> None:
     view.close()
     _pump(qapp, 10)
     qapp.setStyleSheet("")
+    from test_scripts.qt_teardown import destroy_closed_view
+
+    destroy_closed_view(view)  # close() only hides it (12-09 suite audit)
+
+
+@pytest.mark.parametrize("value, on", [
+    (None, True), ("", True), ("1", True), ("true", True), ("on", True),
+    ("0", False), ("off", False), ("OFF", False), (" 0 ", False), ("false", False), ("No", False),
+])
+def test_vector_editing_is_on_unless_the_variable_says_off(value, on):
+    """OA-20261223-02 = A: on by default, the environment variable still turns it off."""
+    from utils.feature_flags import VECTOR_EDIT_ENV, vector_edit_enabled
+
+    assert vector_edit_enabled({} if value is None else {VECTOR_EDIT_ENV: value}) is on
+
+
+def test_the_vector_mode_is_offered_by_default(qapp, monkeypatch, tmp_path):
+    _controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        assert view._mode_actions["vector"].text() == "編輯向量物件"
+        view._mode_actions["vector"].trigger()
+        assert view.current_mode == "vector"
+    finally:
+        _close(view, model, qapp)
 
 
 def test_the_vector_mode_does_not_exist_while_the_flag_is_off(qapp, monkeypatch, tmp_path):
-    controller, view, model = _start(qapp, monkeypatch, tmp_path, enabled=False)
+    controller, view, model = _start(qapp, monkeypatch, tmp_path, env="0")
     try:
         view.set_mode("vector")
         assert view.current_mode == "browse"
@@ -173,6 +198,128 @@ def test_a_stale_refusal_keeps_the_selection_the_model_kept_on_screen(qapp, monk
         qapp.processEvents()
         assert model.vector_selection_presentation() is not None
         assert _selected_token(view) is not None  # what the model holds is what the user sees
+    finally:
+        _close(view, model, qapp)
+
+
+@pytest.mark.parametrize("name", ["VECTOR_MEMORY", "VECTOR_DISK_FULL"])
+def test_a_memory_or_disk_refusal_keeps_the_selection_drawn_and_says_why(qapp, monkeypatch, tmp_path, name):
+    """B7 drafts 6b (design 4, controller B-12): a delete refused for memory or disk keeps the model's selection
+    (``commit.KEEPS_SELECTION``), so the view keeps it drawn and Del can retry; the toast is the code's sentence.
+    The refusal itself is produced by the rungs (steps iv/v); here the model's answer is stubbed."""
+    from controller.object_op_refusals import REASON_SENTENCES
+    from model.object_op_refusal import ObjectOpRefusal, ObjectOpRefused
+
+    reason = ObjectOpRefusal[name]
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    toasts: list[str] = []
+    monkeypatch.setattr(controller, "_vector_toast", toasts.append)
+
+    def refused_in_the_draft(plan, token, **_kw):
+        model.last_object_op_refusal = ObjectOpRefused(reason)
+        return None  # nothing published; the model kept its selection (KEEPS_SELECTION)
+
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, fitz.Point(170, 220))
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        token = _selected_token(view)
+        before = _stream(model)
+        monkeypatch.setattr(model, "record_vector_delete", refused_in_the_draft)
+        controller._on_vector_delete(token)
+        qapp.processEvents()
+        assert toasts == [REASON_SENTENCES[reason]]
+        assert model.vector_selection_presentation() is not None
+        assert _selected_token(view) == token  # still drawn: what the model holds is what the user sees
+        assert _stream(model) == before and model.command_manager.undo_count == 0
+    finally:
+        _close(view, model, qapp)
+
+
+def test_overlap_selection_and_nonmodal_delete(qapp, monkeypatch, tmp_path):
+    line = b"20 370 m 120 370 l S "
+    nearby = b"20 370.25 m 120 370.25 l S "
+    monkeypatch.setattr(sys.modules[__name__], "BODY", nearby + line * 2 + b"120 370 m 20 370 l S ")
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    stages = []
+    progress = view.vector_delete_progress
+
+    def observe(stage=0, *args):
+        progress(stage, *args)
+        if stage:
+            assert view._vector_progress.isVisible()
+            stages.append(stage)
+
+    monkeypatch.setattr(view, "vector_delete_progress", observe)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        assert "重合共 3 條" in view._vector_toast_label.text()
+        assert view._vector_toast_label.testAttribute(Qt.WA_TransparentForMouseEvents)
+        _press_delete(view)
+        assert "仍有 2 條重合線" in view._vector_toast_label.text()
+        assert list(dict.fromkeys(stages)) == [1, 2, 3]
+        assert view._vector_progress.isHidden()
+        _pump(qapp)
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        QTest.keyClick(view, Qt.Key_O)
+        assert view._ensure_vector_selection_manager().count == 2
+        assert model.command_manager.undo_count == 1
+        _press_delete(view)
+        assert "已刪除 2 個" in view._vector_toast_label.text()
+        assert _stream(model).strip() == nearby.strip()
+        assert model.command_manager.undo_count == 2
+        controller.undo()
+        assert _stream(model).count(b" l S") == 3
+    finally:
+        _close(view, model, qapp)
+
+
+@pytest.mark.parametrize("route", ["key", "after_o", "menu"])
+def test_shift_o_takes_the_nearby_parallel_lines_with_the_coincident_ones(qapp, monkeypatch, tmp_path, route):
+    line = b"20 370 m 120 370 l S "
+    nearby = b"20 370.25 m 120 370.25 l S "
+    apart = b"20 371 m 120 371 l S 20 370.25 m 90 370.25 l S "  # 1 pt away; another length: neither is the same stroke
+    monkeypatch.setattr(sys.modules[__name__], "BODY", apart + nearby + b"120 370 m 20 370 l S " + line)
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        assert "Shift+O" in view._vector_toast_label.text()
+        manager = view._ensure_vector_selection_manager()
+        if route == "menu":
+            menu = manager.build_menu()  # keeps its actions alive
+            next(a for a in menu.actions() if "Shift+O" in a.text()).trigger()
+        else:
+            if route == "after_o":
+                QTest.keyClick(view, Qt.Key_O)
+                assert manager.count == 2 and "Shift+O" in view._vector_toast_label.text()
+            QTest.keyClick(view, Qt.Key_O, Qt.ShiftModifier)
+        assert manager.count == 3
+        assert "已選取 3 條" in view._vector_toast_label.text()
+        QTest.keyClick(view, Qt.Key_O, Qt.ShiftModifier)  # nothing more within 0.5 pt
+        assert manager.count == 3 and "沒有其他平行線" in view._vector_toast_label.text()
+        assert model.command_manager.undo_count == 0
+        _press_delete(view)
+        assert _stream(model).strip() == apart.strip()
+        controller.undo()
+        assert _stream(model).count(b" l S") == 5
+    finally:
+        _close(view, model, qapp)
+
+
+def test_shift_o_on_a_line_with_no_neighbour_changes_nothing(qapp, monkeypatch, tmp_path):
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        token = _selected_token(view)
+        QTest.keyClick(view, Qt.Key_O, Qt.ShiftModifier)
+        assert _selected_token(view) == token and view._ensure_vector_selection_manager().count == 1
     finally:
         _close(view, model, qapp)
 
@@ -279,6 +426,37 @@ def test_a_click_that_picks_nothing_for_a_reason_keeps_the_selection_and_says_wh
         assert event.isAccepted()
         assert _wait(qapp, lambda: b"150 160 40 40 re f" not in _stream(model))
         assert b"20 370 m 120 370 l S" in _stream(model) and model.command_manager.undo_count == 1
+    finally:
+        _close(view, model, qapp)
+
+
+def test_every_pump_of_a_delete_keeps_user_input_out(qapp, monkeypatch, tmp_path):
+    """The contract: keys and clicks made while a delete works queue until it is done (verification review, mutant 1).  Every
+    ``processEvents`` made between the key press and the publication carries ``ExcludeUserInputEvents``."""
+    from PySide6.QtCore import QEventLoop
+
+    from controller import pdf_controller as controller_module
+    from model.vector_paths import commit_state as cs
+
+    controller, view, model = _start(qapp, monkeypatch, tmp_path)
+    try:
+        view.set_mode("vector")
+        _click_visual(qapp, view, LINE_VISUAL)
+        assert _wait(qapp, lambda: _selected_token(view) is not None)
+        monkeypatch.setattr(cs, "PACE_MS", 0.0)
+        flags: list = []
+
+        class Recorder(controller_module.QApplication):
+            @staticmethod
+            def processEvents(*args):  # noqa: N802 - Qt's name
+                if model.write_gate.drafting:
+                    flags.append(args[0] if args else QEventLoop.ProcessEventsFlag.AllEvents)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(controller_module, "QApplication", Recorder)
+            controller._on_vector_delete(_selected_token(view))
+        assert model.command_manager.undo_count == 1 and flags
+        assert all(flag & QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents for flag in flags)
     finally:
         _close(view, model, qapp)
 

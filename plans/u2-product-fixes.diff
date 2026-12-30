@@ -1,0 +1,175 @@
+--- a/model/pdf_model.py
++++ b/model/pdf_model.py
+@@ -626,6 +626,9 @@
+     # session-local and must travel with SnapshotCommand undo/redo state.
+     blank_placeholder_active: bool = False
+     transferred_dirty: bool = False
++    # Recognised text was written since the last save.  OCR is not history (B7 plan A), so the command manager's saved
++    # marker cannot see it (U2-1).  Conservative: an undo that drops the text leaves it set.
++    ocr_unsaved: bool = False
+     # Identity of the live document's xref numbering (see ``_next_xref_epoch``).
+     xref_epoch: int = field(default_factory=_next_xref_epoch)
+     # Identity of the live handle ``doc`` (see ``_next_handle_generation``).
+@@ -897,6 +900,7 @@
+             return False
+         return bool(
+             session.transferred_dirty
++            or session.ocr_unsaved
+             or session.command_manager.has_pending_changes()
+             or self.tools.has_unsaved_changes(session_id)
+         )
+@@ -4556,19 +4560,18 @@
+             visual_rect = fitz.Rect(*bbox)
+             unrot_rect = self._visual_rect_to_unrotated_rect(page, visual_rect)
+             unrot_rect = clamp_rect_to_page(unrot_rect, unrot_bounds)
+-            height = float(unrot_rect.height)
+-            width = float(unrot_rect.width)
+-            if height < 1.0 or width < 1.0:
++            # The line is upright on the DISPLAYED page: its height and its start are read there (U2-6).
++            shown_rect = unrotated_to_visual_rect(page, unrot_rect)
++            height = float(shown_rect.height)
++            if height < 1.0 or shown_rect.width < 1.0:
+                 continue
+ 
+             font_name = self._pick_ocr_font(text)
+             font_size = max(1.0, height * 0.9)
+-            baseline_x = float(unrot_rect.x0)
+-            baseline_y = float(unrot_rect.y1 - height * 0.12)
+ 
+             insert_text_page_space(
+                 page,
+-                fitz.Point(baseline_x, baseline_y),
++                visual_to_unrotated_point(page, fitz.Point(shown_rect.x0, shown_rect.y1 - height * 0.12)),
+                 text,
+                 fontname=font_name,
+                 fontsize=font_size,
+@@ -5062,6 +5065,9 @@
+             inserted = self.apply_ocr_spans(page_num, spans, write_lease=lease)
+             if private_contents is not None and not inserted:
+                 xref_set_key_exact(doc, page.xref, "Contents", contents)
++            session = self._sessions_by_id.get(self.get_active_session_id() or "")
++            if inserted and session is not None:
++                session.ocr_unsaved = True
+             return Applied(inserted)
+         except Exception:
+             try:
+@@ -8346,6 +8352,7 @@
+         self.edit_count = 0
+         if active_sid:
+             self._sessions_by_id[active_sid].transferred_dirty = False
++            self._sessions_by_id[active_sid].ocr_unsaved = False
+         if active_sid:
+             self.tools.on_session_saved(active_sid)
+ 
+--- a/model/pdf_text_edit.py
++++ b/model/pdf_text_edit.py
+@@ -3185,8 +3185,13 @@
+     # cluster (never replayed, never validated).  It still bounds the
+     # annotation save above and the dirty region below.
+     _glyphs_before = _page_glyphs(page)
+-    _cluster_rects = [
+-        fitz.Rect(s.bbox) for s in resolve_result.overlap_cluster if not fitz.Rect(s.bbox).is_empty
++    # Line art: under the edited runs only.  A replayed neighbour comes back as
++    # text alone, so a drawing under its box (a table rule under recognised
++    # text) would be lost for good (U2-7).
++    _replayed = {s.span_id for s in resolve_result.protected_spans}
++    _line_art_rects = [
++        fitz.Rect(s.bbox) for s in resolve_result.overlap_cluster
++        if s.span_id not in _replayed and not fitz.Rect(s.bbox).is_empty
+     ]
+     _redaction = _redact_owned_glyphs(
+         page,
+@@ -3194,7 +3199,7 @@
+         _glyphs_owned_by_runs(
+             _glyphs_before, resolve_result.overlap_cluster, resolve_result.redact_rect
+         ),
+-        _cluster_rects or [fitz.Rect(resolve_result.redact_rect)],
++        _line_art_rects or ([] if _replayed else [fitz.Rect(resolve_result.redact_rect)]),
+     )
+     _survivors = _redaction.survivors
+     if _survivors:
+--- a/test_scripts/test_ocr_model_insert.py
++++ b/test_scripts/test_ocr_model_insert.py
+@@ -198,6 +198,29 @@
+         assert sizes and sizes[0] == pytest.approx(0.9 * requested.height, rel=0.1), (geometry, sizes)
+     finally:
+         model.close()
++
++
++@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
++def test_apply_ocr_spans_writes_the_line_where_it_was_recognised_on_a_turned_page(tmp_path, rotation):
++    """U2-6: the size came from the UNROTATED height, which is the line's width at 90 and 270 degrees."""
++    path = tmp_path / "turned.pdf"
++    with fitz.open() as doc:
++        doc.new_page(width=420, height=560).set_rotation(rotation)
++        doc.save(path)
++    model = PDFModel()
++    try:
++        model.open_pdf(str(path))
++        box = fitz.Rect(40, 200, 120, 210)  # displayed space, as OcrTool returns it
++        assert model.apply_ocr_spans(1, [OcrSpan(bbox=tuple(box), text="OCRWORD", confidence=1.0)]) == 1
++        page = model.doc[0]
++        (span,) = page.get_texttrace()
++        drawn = fitz.Rect(span["bbox"]) * page.rotation_matrix
++        start = fitz.Point(span["chars"][0][2]) * page.rotation_matrix
++    finally:
++        model.close()
++    assert span["size"] == pytest.approx(9.0, abs=0.01)
++    assert (start.x, start.y) == pytest.approx((40.0, 208.8), abs=0.01)
++    assert drawn in fitz.Rect(38, 198, 122, 212)
+ 
+ 
+ def test_apply_ocr_spans_rejects_invalid_page(model_with_scan):
+@@ -326,6 +349,42 @@
+         doc.close()
+ 
+ 
++@pytest.mark.parametrize("neighbour", ["recognised", "visible"])
++def test_a_rebuild_keeps_the_drawings_under_a_neighbour_it_writes_again(tmp_path, neighbour):
++    """U2-7: the rebuild erased line art under every run on the edited text, and wrote only their text again."""
++    path = tmp_path / "drawings.pdf"
++    under, beside = fitz.Rect(105, 103, 120, 108), fitz.Rect(300, 103, 315, 108)
++    with fitz.open() as doc:
++        page = doc.new_page(width=420, height=300)
++        page.insert_text((50, 100), "Edited", fontsize=12)
++        if neighbour == "visible":
++            page.insert_text((45, 110), "neighbour-that-runs-on", fontsize=12)
++        for rect in (under, beside):
++            page.draw_rect(rect, width=0.5)
++        doc.new_page(width=420, height=300)
++        for key in ("Contents", "Resources"):  # shared by two pages: no edit in place
++            doc.xref_set_key(doc.page_xref(1), key, doc.xref_get_key(doc.page_xref(0), key)[1])
++        doc.save(path)
++    model = PDFModel()
++    try:
++        model.open_pdf(str(path))
++        if neighbour == "recognised":
++            model.apply_ocr_spans(1, [OcrSpan(bbox=(76, 99, 236, 113), text="recognised-line", confidence=1.0)])
++        model.ensure_page_index_built(1)
++        (run,) = [r for r in model.block_manager.get_runs(0) if r.text.strip() == "Edited"]
++        result = model.edit_text(
++            1, fitz.Rect(run.bbox), "New", font="helv", size=12.0, color=(0.0, 0.0, 0.0), original_text=run.text,
++            target_span_id=run.span_id, target_mode="run", allow_rebuild=True, confirm_fallback=_accept_rebuild)
++        assert result.name == "SUCCESS"
++        assert model.last_commit_outcome.tier is CommitTier.TIER2_LEGACY
++        text = model.doc[0].get_text()
++        assert "New" in text and ("recognised-line" if neighbour == "recognised" else "neighbour-that-runs-on") in text
++        left = [fitz.Rect(d["rect"]) for d in model.doc[0].get_drawings()]
++    finally:
++        model.close()
++    assert [any(abs(d.x0 - rect.x0) < 1 for d in left) for rect in (under, beside)] == [True, True]
++
++
+ def test_dragging_ocr_text_on_its_page_keeps_it_invisible(tmp_path):
+     model = PDFModel(text_commit_settings=TextCommitSettings(engine="tiered"))
+     model.open_pdf(_ocr_scan(tmp_path))
+--- a/test_scripts/vector_reentrancy_harness.py
++++ b/test_scripts/vector_reentrancy_harness.py
+@@ -401,6 +401,7 @@
+             model.activate_session(sid)
+             model.command_manager.mark_saved()
+             model.edit_count = 0
++            model._sessions_by_id[sid].ocr_unsaved = False
+             model.secure_save_required = False
+         if view.isVisible():
+             view.close()

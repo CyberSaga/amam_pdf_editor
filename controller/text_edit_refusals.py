@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 
+from model.doc_bytes import EncryptedRewriteError
 from model.text_edit_refusal import TextEditRefusal, TextEditRefused
 
 logger = logging.getLogger(__name__)
@@ -154,7 +155,7 @@ def user_message_for_exception(
         if document_restored and exc.reason == TextEditRefusal.ROLLBACK_FAILED:
             return refusal_message(TextEditRefusal.EDIT_FAILED, cross_page_move=cross_page_move)
         return refusal_message(exc.reason, cross_page_move=cross_page_move)
-    if isinstance(exc, UserFacingEditError) and str(exc):
+    if isinstance(exc, (UserFacingEditError, EncryptedRewriteError)) and str(exc):
         return str(exc)
     return GENERIC_REFUSAL_MESSAGE
 

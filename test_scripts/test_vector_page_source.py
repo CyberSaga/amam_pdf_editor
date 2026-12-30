@@ -47,7 +47,7 @@ def _two_streams(doc: fitz.Document) -> None:
 
 def test_returns_decoded_streams_and_the_page_frame(tmp_path):
     model = _model(tmp_path, _one_stream)
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     assert streams == (STREAM,)
     assert isinstance(streams, tuple) and all(type(s) is bytes for s in streams)
     assert frame == page_user_space_matrix(model.doc[0])
@@ -56,7 +56,7 @@ def test_returns_decoded_streams_and_the_page_frame(tmp_path):
 
 def test_stream_order_and_boundaries_are_kept(tmp_path):
     model = _model(tmp_path, _two_streams)
-    streams, _ = model.vector_page_source(1)
+    streams, _, _capture = model.vector_page_source(1)
     assert streams == (b"q 1 0 0 1 5 5 cm\n", b"10 10 m 90 90 l S Q\n")
 
 
@@ -73,19 +73,19 @@ def test_a_flate_stream_is_returned_decoded(tmp_path):
     xref = model.doc[0].get_contents()[0]
     assert model.doc.xref_get_key(xref, "Filter")[1] == "/FlateDecode"
     assert model.doc.xref_stream_raw(xref) != STREAM
-    streams, _ = model.vector_page_source(1)
+    streams, _, _capture = model.vector_page_source(1)
     assert streams == (STREAM,)
 
 
 def test_the_index_scanner_accepts_the_source_unchanged(tmp_path):
     model = _model(tmp_path, _one_stream)
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     assert len(scan_page(streams, frame).paths) == 1
 
 
 def test_a_page_without_contents_yields_no_streams_and_a_frame(tmp_path):
     model = _model(tmp_path, lambda doc: doc.new_page(width=200, height=300))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     assert streams == ()
     assert frame == page_user_space_matrix(model.doc[0])
 
@@ -134,7 +134,7 @@ def test_the_cap_counts_every_stream_of_the_page(tmp_path, monkeypatch):
 def test_a_stream_exactly_at_the_cap_is_accepted(tmp_path, monkeypatch):
     model = _model(tmp_path, _one_stream)
     monkeypatch.setattr(limits_mod, "MAX_DECODED_BYTES", len(STREAM))
-    streams, _ = model.vector_page_source(1)
+    streams, _, _capture = model.vector_page_source(1)
     assert streams == (STREAM,)
 
 

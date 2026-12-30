@@ -653,7 +653,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     for k, s in enumerate(streams):
         stream_table[k] = (-1, int(sstarts[k]), len(s), b"")
     if n == 0:
-        return _finish_empty(frame, digests, stream_table, len(joined))
+        return _finish_empty(frame, digests, stream_table, len(joined), extgstate)
 
     def stream_of(off: np.ndarray) -> np.ndarray:
         return np.searchsorted(sstarts, off, side="right") - 1
@@ -799,6 +799,10 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     gs_p = sticky(g_pos, np.ones(len(g_pos)), pscope, paint_pos, 0.0) > 0
     unknown_pos = g_pos[np.array([u is S.UNKNOWN_PEN for u in pen_updates], dtype=np.bool_)] if pen_updates else g_pos
     unknown_stroke = sticky(unknown_pos, np.ones(len(unknown_pos)), pscope, paint_pos, 0.0) > 0
+    # 6c alpha: only gs sets it; an unknown state also sets G's sticky soft_unknown, the same scopes as unknown_stroke
+    no_literal = np.empty(0, np.int64)
+    fill_alpha_p = np.where(unknown_stroke, np.nan, pen_at(no_literal, 4, 1.0))
+    stroke_alpha_p = np.where(unknown_stroke, np.nan, pen_at(no_literal, 5, 1.0))
     dash_pos = np.flatnonzero(code == D_)
     dash_val = np.array([_EMPTY_DASH.match(joined, of[o]) is None for o in dash_pos])
     dashed = sticky(dash_pos, dash_val, pscope, paint_pos, 0.0) > 0
@@ -831,7 +835,13 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         rp = np.where(ri >= 0, resets[np.maximum(ri, 0)], -1)
         clip_ev.append(ets[(np.searchsorted(qual, ets, side="left") - np.searchsorted(qual, rp, side="right")) > 0])
     clip_pos = np.concatenate(clip_ev)
-    clipped_p = sticky(clip_pos, np.ones(len(clip_pos)), pscope, paint_pos, 0.0) > 0 if len(clip_pos) else np.zeros(npath, np.bool_)
+    clip_by_p = np.full(npath, S._NO_CLIP, np.int64)  # the path row whose W last changed the clip in force (G's clip_by)
+    if len(clip_pos):
+        setter = np.full(len(clip_pos), S.CLIP_UNKNOWN, np.int64)  # an ET, or a W on a paint without a path
+        rows = pid_of_group[:K][has_w_g]
+        setter[: len(rows)] = np.where(rows >= 0, rows, S.CLIP_UNKNOWN)
+        clip_by_p = sticky(clip_pos, setter.astype(np.float64), pscope, paint_pos, float(S._NO_CLIP)).astype(np.int64)
+    clipped_p = clip_by_p != S._NO_CLIP
     del clip_ev, clip_pos, show, qual, ets, tr_pos, tr_val
     btet = np.flatnonzero((code == BT_) | (code == ET_)) if hist[BT_] else np.empty(0, np.int64)
     if len(btet):
@@ -897,7 +907,8 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
             val_l.append(np.ones(len(sp_)))
     csf_p = sticky(np.concatenate(fill_pos), np.concatenate(fill_val), pscope, paint_pos, 0.0) > 0 if fill_pos else np.zeros(npath, np.bool_)
     css_p = sticky(np.concatenate(stroke_pos), np.concatenate(stroke_val), pscope, paint_pos, 0.0) > 0 if stroke_pos else np.zeros(npath, np.bool_)
-    anchored = gs_p | csf_p | css_p
+    colour_space_p = csf_p | css_p
+    anchored = gs_p | colour_space_p
     del fill_pos, fill_val, stroke_pos, stroke_val, csf_p
 
     seg_chunks: list[np.ndarray | None] = []
@@ -1168,6 +1179,7 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
     flags |= np.where(spans, S._FL_SPANS_STREAMS, 0)
     flags |= np.where(singular, S._FL_CTM_SINGULAR, 0)
     flags |= np.where(anchored, S._FL_PAGE_ANCHORED, 0)
+    flags |= np.where(colour_space_p, S._FL_COLOUR_SPACE, 0)
     flags |= np.where(degenerate, S._FL_DEGENERATE, 0)
     blockers = S._FL_IMPURE | S._FL_SETS_CLIP | S._FL_SPANS_STREAMS | S._FL_IN_OC | S._FL_CTM_SINGULAR
     flags |= np.where((paint_code != 10) & ((flags & blockers) == 0), S._FL_EDITABLE, 0)
@@ -1186,6 +1198,8 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         & (np.abs(det_p) > S._SINGULAR_DET * np.maximum(1.0, sigma * sigma))
     )
     pens, pen_id = _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys)
+    paints, paint_id = _paint_rows(fill_alpha_p, stroke_alpha_p)
+    clips = _clip_rows(clip_by_p, stroke, unknown_stroke, width_p, cap_p, join_p, miter_p)
     struct = np.flatnonzero(isq | isQ)
     pair = np.flatnonzero((code[struct[:-1]] == Q_) & (code[struct[1:]] == QQ_)) if len(struct) > 1 else np.empty(0, np.int64)
     bq = struct[pair]
@@ -1289,7 +1303,51 @@ def _build(streams, joined, frame, sstarts, ops: _Ops, cancel, extgstate: S.ExtG
         dots["path"], dots["x"], dots["y"] = dp, ddx, ddy
         dots["subpath"] = np.arange(len(dp)) - np.searchsorted(dp, dp, side="left")
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes + dots.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes, tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, pens, pen_id)
+    return S.VectorIndex(
+        paths, cubics, segments, blocks, stream_table, len(joined), False, frame, digests, nbytes,
+        tuple(tuple(res.get(i, ())) for i in range(nb)), "F", True, dots, pens, pen_id, paints, paint_id,
+        extgstate, S.table_digest(extgstate), clips,
+    )
+
+
+def _clip_rows(clip_by, stroke, unknown_stroke, width_p, cap_p, join_p, miter_p) -> np.ndarray:
+    """G's clip table: the same reach as ``scan._Scanner._spike``, vectorised."""
+    rows = np.flatnonzero(clip_by != S._NO_CLIP)
+    width, cap, join, miter = width_p[rows], cap_p[rows], join_p[rows], miter_p[rows]
+    known = (
+        ~unknown_stroke[rows] & np.isfinite(width) & np.isin(cap, (0.0, 1.0, 2.0)) & np.isin(join, (0.0, 1.0, 2.0))
+        & ((join != 0.0) | np.isfinite(miter))
+    )
+    reach = np.where(cap == 2.0, S._SQRT2, 1.0)
+    reach = np.where((join == 0.0) & known, np.maximum(reach, np.where(known, miter, 0.0)), reach)
+    clips = np.zeros(len(rows), dtype=S._CLIP_DT)
+    clips["path"], clips["by"] = rows, clip_by[rows]
+    clips["spike"] = np.where(stroke[rows], np.where(known, reach, np.inf), 0.0)
+    return clips
+
+
+def _paint_rows(fill_alpha: np.ndarray, stroke_alpha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """G's paint table in G's first-use order: float32, one NaN bit pattern, -0.0 folded, deduplicated on the bits."""
+    halves = []
+    for alpha in (fill_alpha, stroke_alpha):
+        a32 = alpha.astype(np.float32) + np.float32(0.0)  # -0.0 + 0.0 is 0.0
+        bits = a32.view(np.uint32).copy()
+        bits[np.isnan(a32)] = S._NAN32_BITS
+        halves.append(bits)
+    paint_id = np.zeros(len(fill_alpha), np.int32)
+    if not len(fill_alpha):
+        return np.zeros(0, dtype=S._PAINT_DT), paint_id
+    key = (halves[0].astype(np.uint64) << np.uint64(32)) | halves[1].astype(np.uint64)
+    _unique, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+    order = np.argsort(first, kind="stable")
+    rank = np.empty(len(order), np.int32)
+    rank[order] = np.arange(len(order), dtype=np.int32)
+    paint_id[:] = rank[inverse.reshape(-1)]
+    rows = first[order]
+    paints = np.zeros(len(rows), dtype=S._PAINT_DT)
+    paints["fill_alpha"] = halves[0][rows].view(np.float32)
+    paints["stroke_alpha"] = halves[1][rows].view(np.float32)
+    return paints, paint_id
 
 
 def _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys: dict[tuple, int]) -> tuple[np.ndarray, np.ndarray]:
@@ -1320,13 +1378,16 @@ def _pen_rows(visible, width_p, cap_p, join_p, miter_p, dash_p, dash_keys: dict[
     return S._pen_table(keys), pen_id
 
 
-def _finish_empty(frame, digests, stream_table, total: int) -> S.VectorIndex:
+def _finish_empty(frame, digests, stream_table, total: int, extgstate: S.ExtGStateTable) -> S.VectorIndex:
     paths = np.zeros(0, dtype=S._PATH_DT)
     cubics = np.zeros(0, dtype=S._CUBIC_DT)
     segments = np.zeros(0, dtype=S._SEG_DT)
     blocks = np.zeros(0, dtype=S._BLOCK_DT)
     nbytes = int(paths.nbytes + cubics.nbytes + segments.nbytes + blocks.nbytes + stream_table.nbytes)
-    return S.VectorIndex(paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True)
+    return S.VectorIndex(
+        paths, cubics, segments, blocks, stream_table, total, False, frame, digests, nbytes, (), "F", True,
+        extgstate=extgstate, extgstate_digest=S.table_digest(extgstate),
+    )
 
 
 def run(

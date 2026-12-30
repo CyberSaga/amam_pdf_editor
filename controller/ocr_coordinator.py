@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QProgressDialog
 
 from controller.worker_registry import get_registry
 from model.write_gate import Applied
+from utils.qt_deferred import call_later
 from utils.qt_workers import retire_worker_with
 from view.message_boxes import plain_text, show_error
 from view.pdf_view import PDFView
@@ -147,6 +148,7 @@ class OcrCoordinator:
         self._ocr_worker_bridge: _OcrBridge | None = None
         self._ocr_gen = 0
         self._ocr_session_id: str | None = None
+        self._ocr_refused_pages: list[int] = []  # not told to the user yet
         self._ocr_sources: dict[int, tuple | None] = {}  # page -> source proof taken when the run started
 
     def connect_bridge(self) -> None:
@@ -297,6 +299,38 @@ class OcrCoordinator:
     def attach_model_hook(self) -> None:
         """Let the model tell us when it wrote OCR itself (a transaction's drain), so the snapshot cache drops."""
         self._c.model.on_ocr_applied = self._after_ocr_applied
+        self._c.model.on_ocr_refused = self._on_ocr_refused
+
+    def _on_ocr_refused(self, page_num: int) -> None:
+        """The model kept a page's earlier OCR text.  Said once for all pages, after the drain: a dialog inside it
+        would hold the pages behind back."""
+        if not self._ocr_refused_pages:
+            self._later(self._tell_refused_pages)
+        self._ocr_refused_pages.append(page_num)
+
+    def _later(self, callback, delay_ms: int = 0) -> None:
+        """Run ``callback`` (it shows a message) after this turn, and never while a transaction holds the document: a
+        vector pass pumps events, and a message box must not open in the middle of it."""
+        def run() -> None:
+            if getattr(getattr(self._c.model, "write_gate", None), "active", False) is True:
+                self._later(callback, 200)
+            else:
+                callback()
+
+        view = self._c.view
+        if isinstance(view, QObject):
+            call_later(view, delay_ms, run)
+        else:  # no window to wait for
+            callback()
+
+    def _tell_refused_pages(self) -> None:
+        pages, self._ocr_refused_pages = sorted(set(self._ocr_refused_pages)), []
+        named = "、".join(str(page) for page in pages)
+        show_error(
+            self._c.view,
+            f"第 {named} 頁保留原有的 OCR 文字，新的辨識結果沒有套用。\n"
+            "這個加密檔的加密設定比較特殊，取代已有的 OCR 文字後將無法儲存。",
+        )
 
     def drain_pending_ocr(self) -> None:
         """Apply the OCR pages queued during a write transaction; call once that transaction published."""
@@ -309,6 +343,9 @@ class OcrCoordinator:
         # (searchable!) but is pixel-identical, so it does NOT bump render_revision.
         # Drop the worker snapshot cache or a later search reads stale pre-OCR bytes.
         self._c._invalidate_worker_snapshot_cache()
+        needs = getattr(self._c.model, "edits_need_a_refused_write", None)
+        if callable(needs) and needs() is True:
+            self._later(self._c._warn_of_an_unsavable_edit)
 
     @Slot(int, object)
     def _on_ocr_failed(self, gen: int, exc) -> None:

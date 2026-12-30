@@ -152,12 +152,19 @@ def test_oracle_sees_a_form_xobject_only_change(form_model):
     assert table_objects.frame_key(form_model, 1) != key
 
 
-def test_failed_ocr_cannot_reuse_pre_ocr_tables(grid_model):
+def _ocr(model: PDFModel) -> None:
+    assert model.apply_ocr_spans(1, [_Span()]) == 1
+
+
+def test_failed_ocr_changes_no_table_and_a_written_one_cannot_reuse_pre_ocr_tables(grid_model):
     assert _tables(grid_model) == []
     old_key = table_objects.frame_key(grid_model, 1)
     assert table_objects.store_table_rects(grid_model, old_key, [])
     assert table_objects.cached_table_rects(grid_model, 1) == []
     _ocr_with_failing_rebuild(grid_model)
+    assert _tables(grid_model) == []  # all or nothing (A4): the failed write was taken back
+    assert table_objects.cached_table_rects(grid_model, 1) in (None, [])
+    _ocr(grid_model)
     assert len(_tables(grid_model)) == 1  # the real write happened
     assert table_objects.cached_table_rects(grid_model, 1) is None
     assert table_objects.store_table_rects(grid_model, old_key, []) is False
@@ -232,7 +239,8 @@ def _run_ops(model, ops) -> tuple[list[str], int]:
 
 
 def test_a_failed_ocr_write_never_keeps_its_frame_key(grid_model):
-    failures, changed = _run_ops(grid_model, [("ocr, index rebuild fails", _ocr_with_failing_rebuild)])
+    assert _run_ops(grid_model, [("ocr, index rebuild fails", _ocr_with_failing_rebuild)]) == ([], 0)
+    failures, changed = _run_ops(grid_model, [("ocr", _ocr)])
     assert changed == 1  # no table -> one table: the check is not vacuous
     assert failures == []
 

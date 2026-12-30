@@ -42,7 +42,7 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import _hookkit as kit
@@ -92,26 +92,27 @@ def is_fable(model: str | None) -> bool:
 # --------------------------------------------------------------------------- agent definitions
 
 
-def pinned_model(project_dir: Path, subagent_type: str) -> str | None:
+def pinned_model(project_dir: Path, subagent_type: str, extra_dirs: Iterable[Path] = ()) -> str | None:
     """The `model:` value in the frontmatter of .claude/agents/<subagent_type>.md, or None."""
     if not _NAME.fullmatch(subagent_type):
         return None
-    agents = project_dir / ".claude" / "agents"
-    try:
-        if f"{subagent_type}.md" not in {p.name for p in agents.iterdir()}:  # exact case, even on Windows
+    for agents in (project_dir / ".claude" / "agents", *extra_dirs):
+        try:
+            if f"{subagent_type}.md" not in {p.name for p in agents.iterdir()}:  # exact case, even on Windows
+                continue
+            lines = (agents / f"{subagent_type}.md").read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not lines or lines[0].strip() != "---":
             return None
-        lines = (agents / f"{subagent_type}.md").read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, UnicodeDecodeError):
+        for line in lines[1:]:
+            if line.strip() == "---":
+                return None
+            m = re.match(r"model\s*:\s*(.*)$", line)
+            if m:
+                value = m.group(1).split(" #")[0].strip().strip("'\"").strip()
+                return value or None
         return None
-    if not lines or lines[0].strip() != "---":
-        return None
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return None
-        m = re.match(r"model\s*:\s*(.*)$", line)
-        if m:
-            value = m.group(1).split(" #")[0].strip().strip("'\"").strip()
-            return value or None
     return None
 
 
@@ -525,9 +526,11 @@ def decide(
     main_model: str = "",
     claim: Claim | None = None,
     plugin_cache: Path | None = None,
+    user_agents_dir: Path | None = None,
 ) -> str | None:
     """A deny reason, or None to allow.  *main_model* is "" for subagent payloads / an unknown model."""
-    agent_dirs = [project_dir / ".claude" / "agents", Path.home() / ".claude" / "agents"]
+    user_agents = (Path.home() / ".claude" / "agents") if user_agents_dir is None else user_agents_dir
+    agent_dirs = [project_dir / ".claude" / "agents", user_agents]
     cache = PLUGIN_CACHE if plugin_cache is None else plugin_cache
     if tool_name == "Workflow":
         if not isinstance(tool_input, dict):
@@ -547,7 +550,7 @@ def decide(
     fable_reason = decide_agent(tool_input, main_model, agent_dirs, cache, record if claim is not None else None)
     if fable_reason:
         return fable_reason
-    reason = _no_model_reason(tool_input, project_dir)
+    reason = _no_model_reason(tool_input, project_dir, (user_agents,))
     if reason:
         return reason
     if wanted and claim is not None:
@@ -555,7 +558,7 @@ def decide(
     return None
 
 
-def _no_model_reason(tool_input: dict, project_dir: Path) -> str | None:
+def _no_model_reason(tool_input: dict, project_dir: Path, extra_dirs: Iterable[Path] = ()) -> str | None:
     model = tool_input.get("model")
     if isinstance(model, str) and model.strip():
         return None  # explicit and not Fable (a Fable intent was handled above)
@@ -564,7 +567,7 @@ def _no_model_reason(tool_input: dict, project_dir: Path) -> str | None:
         return DENY_NO_MODEL
     if sub == "fork" or sub.startswith("codex:"):
         return None
-    pin = pinned_model(project_dir, sub)
+    pin = pinned_model(project_dir, sub, extra_dirs)
     if pin is None or pin.lower() == "inherit":
         return DENY_NO_MODEL
     return None

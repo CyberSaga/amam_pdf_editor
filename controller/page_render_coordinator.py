@@ -3,10 +3,10 @@ from __future__ import annotations
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import fitz
-from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Signal, Slot
 from PySide6.QtGui import QImage
 
 from controller.worker_registry import get_registry
@@ -14,6 +14,7 @@ from model.page_raster import rasterize_page
 from src.render_worker.outcomes import RenderTimedOut, RenderTransportLost
 from src.render_worker.process_client import DocSource, RenderJob, count_fallback
 from utils.helpers import qimage_from_samples
+from utils.qt_deferred import call_later
 from utils.qt_workers import retire_worker_with
 
 
@@ -32,6 +33,9 @@ class PageRenderIdentity:
     target_scale: float
     color_profile: str
     device_pixel_ratio: float
+    # Device px (x0, y0, x1, y1).  In a request: this part alone will do.  In a result: the part the image covers;
+    # None = the image is the full page, also when a part was asked for.
+    view: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +157,7 @@ class PageRenderCoordinator(QObject):
         device_pixel_ratio: float,
         snapshot_bytes: bytes | None = None,
         document: DocSource | None = None,
+        view: tuple[int, int, int, int] | None = None,
     ) -> str | None:
         """Queue or start a render; the token, or ``None`` when shutdown refused the thread start."""
         identity = PageRenderIdentity(
@@ -166,6 +171,7 @@ class PageRenderCoordinator(QObject):
             target_scale=float(target_scale),
             color_profile=color_profile,
             device_pixel_ratio=float(device_pixel_ratio),
+            view=view,
         )
         request = PageRenderRequest(identity=identity, snapshot_bytes=snapshot_bytes, document=document)
         if self._active is not None:
@@ -225,7 +231,7 @@ class PageRenderCoordinator(QObject):
                 identity.token, self._owner, 'page', request.document,
                 identity.page_index, identity.rendered_scale * identity.device_pixel_ratio,
                 identity.color_profile, foreground_intent=str(identity.generation),
-                promotion_allowed=identity.quality == 'high',
+                promotion_allowed=identity.quality == 'high', view=identity.view,
             ))
             return True
         return self._start_thread(request)
@@ -245,7 +251,7 @@ class PageRenderCoordinator(QObject):
                 self._accept_failure(identity, exc)
                 self._thread_finished(identity.token)
                 return True
-        thread = QThread(self)
+        thread = QThread()  # no parent: the registry owns it until its OS thread has left (U3, 0xC0000409)
         worker = _PageRenderWorker(request)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -253,12 +259,11 @@ class PageRenderCoordinator(QObject):
         worker.failed.connect(self._accept_failure)
         worker.finished.connect(thread.quit)
         retirement = retire_worker_with(thread, worker)
-        # GATE15-3: never connect a child thread's signal to a lambda that captures
-        # ``self``.  The connection lives on a child QThread of this QObject, so the
-        # lambda kept this coordinator's Python wrapper alive until the thread was
-        # destroyed -- and the thread's own deleteLater then dropped the last
-        # reference from inside the thread's destruction (the wrapper deleted the
-        # C++ coordinator, which deleted the very thread being destroyed: native
+        # GATE15-3: never connect the thread's signal to a lambda that captures
+        # ``self``.  The connection lives on the QThread, so the lambda kept this
+        # coordinator's Python wrapper alive until the thread was destroyed (while
+        # the thread was still this object's child, its own destruction then freed
+        # the coordinator, which deleted the very thread being destroyed: native
         # abort in an unrelated later processEvents).  A bound-slot connection
         # holds no strong reference and is severed with the receiver; the token
         # travels on the thread itself and is read back through ``sender()``.
@@ -316,10 +321,10 @@ class PageRenderCoordinator(QObject):
                 return
         if self._is_current(identity):
             if outcome.status == 'image':
-                self._accept_result(identity, outcome.image)
+                self._accept_result(identity, outcome.image, outcome.region)
             elif outcome.status == 'capacity':
                 self._capacity_waiting.add(token)
-                QTimer.singleShot(100, lambda: self._retry_capacity(request))
+                call_later(self, 100, lambda: self._retry_capacity(request))
                 return
             elif outcome.status in {'unavailable', 'oversize', 'error'}:
                 count_fallback(self._backend.metrics, outcome)
@@ -359,10 +364,12 @@ class PageRenderCoordinator(QObject):
         )
 
     @Slot(object, object)
-    def _accept_result(self, identity: PageRenderIdentity, image: QImage) -> None:
+    def _accept_result(self, identity: PageRenderIdentity, image: QImage,
+                       region: tuple[int, int, int, int] | None = None) -> None:
+        # The in-App thread always renders the full page, so its signal carries no region.
         if self._is_current(identity):
             self._answered.add(identity.token)
-            self._result_consumer(identity, image)
+            self._result_consumer(identity if identity.view == region else replace(identity, view=region), image)
 
     @Slot(object, object)
     def _accept_failure(self, identity: PageRenderIdentity, exc: Exception) -> None:

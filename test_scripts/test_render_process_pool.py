@@ -150,6 +150,15 @@ def test_pending_limit_is_explicit_and_does_not_start_more_children(qapp):
     pool.shutdown()
 
 
+def _wait_until(predicate, timeout_ms: int = 2000) -> bool:
+    """Poll the event loop until predicate() holds; a fixed wait races CPU contention from concurrent children."""
+    for _ in range(timeout_ms // 10):
+        if predicate():
+            return True
+        QTest.qWait(10)
+    return predicate()
+
+
 def test_cancelled_native_work_still_owns_its_slot(qapp):
     pool, owner, replies = make(qapp)
     pool.submit(job(owner, 'a'))
@@ -159,8 +168,7 @@ def test_cancelled_native_work_still_owns_its_slot(qapp):
     assert child._active.job_id == 'a'
     assert not child._queue
     child.finish()
-    QTest.qWait(40)
-    assert child._active.job_id == 'b'
+    assert _wait_until(lambda: child._active is not None and child._active.job_id == 'b')
     assert replies.count(('a', 'cancelled')) == 1
     pool.shutdown()
 
@@ -407,10 +415,9 @@ def test_deferred_job_is_served_by_the_primary_and_not_reported_as_done(qapp):
     assert 'b' in pool._jobs and pool._jobs['b'][1] is None, 'the deferred job waits in the pool'
     first.finish()
     pool.result_consumed('a')
-    QTest.qWait(80)
-    assert first._active is not None and first._active.job_id == 'b'
+    assert _wait_until(lambda: first._active is not None and first._active.job_id == 'b')
     first.finish()
-    QTest.qWait(40)
+    assert _wait_until(lambda: len(replies) >= 2)
     assert [(token, status) for token, status in replies] == [('a', 'image'), ('b', 'image')]
     pool.shutdown()
 

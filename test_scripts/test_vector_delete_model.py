@@ -13,12 +13,14 @@ import sys
 from pathlib import Path
 
 import fitz
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from controller.object_op_refusals import REASON_SENTENCES  # noqa: E402
+from model.edit_commands import StoredRevision  # noqa: E402
 from model.object_op_refusal import ObjectOpRefusal  # noqa: E402
 from model.object_requests import VectorSelectionQuery  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
@@ -47,7 +49,7 @@ def _pdf(tmp_path: Path, *, pages: int = 1, shared: bool = False) -> Path:
 def _model(tmp_path: Path, **kw) -> PDFModel:
     model = PDFModel()
     model.open_pdf(str(_pdf(tmp_path, **kw)))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -101,7 +103,8 @@ def test_exclusive_stream_is_written_in_place_and_bookkeeping_moves_once(tmp_pat
     assert _decoded(model) == plan.new_streams[0] and b"150 160 40 40 re f" not in _decoded(model)
     assert model.edit_count == edits + 1 and model.content_revision != rev
     assert model.secure_save_required is True
-    assert isinstance(result.before_bytes, bytes) and result.digest_before != result.digest_after
+    assert isinstance(result.before_bytes, StoredRevision) and result.before_bytes.is_ram  # 6b design 2.1
+    assert result.digest_before != result.digest_after
     assert model.vector_index(1) is plan.derived  # installed under the new revision
     assert "FlateDecode" in model.doc.xref_object(xref_before) and "DecodeParms" not in model.doc.xref_object(xref_before)
     assert model.commit_vector_plan(plan, info.token) is None  # the token is consumed
@@ -198,7 +201,7 @@ def test_undo_and_redo_restore_the_digest_tables_and_a_tampered_one_latches(tmp_
     result = model.commit_vector_plan(plan, info.token)
     assert result is not None
     after_bytes = model._capture_doc_snapshot()
-    cmd = SnapshotCommand(model, "vector_delete", [1], result.before_bytes, after_bytes, "delete")
+    cmd = SnapshotCommand(model, "vector_delete", [1], result.before_bytes.ram_snapshot(), after_bytes, "delete")
     cmd.vector_digest_before, cmd.vector_digest_after = result.digest_before, result.digest_after
     assert model.verify_vector_digest(cmd.vector_digest_after)
     cmd.undo()
@@ -232,7 +235,7 @@ def test_an_authenticated_encrypted_document_is_refused(tmp_path):
     src.close()
     model = PDFModel()
     model.open_pdf(str(enc), password="u")
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     info = _select_row(model, 1)
     plan = _plan(model, info.token)
@@ -317,7 +320,7 @@ def test_a_copied_stream_with_a_non_scalar_reference_is_refused_before_anything_
     doc.close()
     model = PDFModel()
     model.open_pdf(str(out))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     info = _select_row(model, 1)
     plan = _plan(model, info.token)
@@ -336,3 +339,32 @@ def test_after_a_non_scalar_refusal_a_clean_document_still_commits(tmp_path):
     model = _model(tmp_path)
     info = _select_row(model, 1)
     assert model.commit_vector_plan(_plan(model, info.token), info.token) is not None
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [("VECTOR_MEMORY", True), ("VECTOR_DISK_FULL", True), ("VECTOR_COMMIT_REJECTED", False)],
+)
+def test_a_memory_or_disk_refusal_inside_the_draft_keeps_the_selection(tmp_path, monkeypatch, name, kept):
+    """B7 drafts 6b (design 2.4 B-4, 2.8): the rungs refuse MEMORY / DISK_FULL from inside the draft (step v); the
+    selection stays so Del retries it.  ``_Refused`` cleared it for every code before; a commit rejection still
+    clears it (the control).  The refusal is injected at the first draft step (``_match_source``)."""
+    from model.vector_paths import commit
+
+    model = _model(tmp_path)
+    info = _select_row(model, 1)
+    plan = _plan(model, info.token)
+    source, before = model.doc, _objects(model)
+    reason = ObjectOpRefusal[name]
+
+    def refuse(_source, _draft, _pace=None):
+        raise commit._Refused(reason)
+
+    monkeypatch.setattr(commit, "_match_source", refuse)
+    assert model.commit_vector_plan(plan, info.token) is None
+    assert model.last_object_op_refusal.reason is reason
+    assert model.doc is source and _objects(model) == before and model.edit_count == 0
+    assert (model.vector_selection_presentation() is not None) is kept
+    if kept:
+        monkeypatch.undo()  # the kept selection is the live one: pressing Del again deletes it
+        assert model.commit_vector_plan(_plan(model, info.token), info.token) is not None

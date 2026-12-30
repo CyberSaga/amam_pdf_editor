@@ -20,6 +20,8 @@ from utils import object_probe_platform
 from test_scripts import gui_stall_probe
 from test_scripts.gui_stall_probe import CombinedAnswerWatch, run_gesture
 
+pytestmark = pytest.mark.qt_serial  # asserts per-gesture GUI heartbeat gaps against a 100 ms limit
+
 LIMIT_MS = 100.0
 PATHS = 200_000
 

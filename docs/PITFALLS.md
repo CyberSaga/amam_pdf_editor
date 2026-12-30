@@ -5,6 +5,69 @@
 
 > Note: Entries already guarded by named regression tests were pruned on 2026-12-05 (preserved in git history); only untested/irreducible pitfalls remain here.
 
+## A finished QThread deleted before its owner heard `finished`
+
+- Symptom: closing a window raised `Internal C++ object (PySide6.QtCore.QThread) already deleted` in `PageRenderCoordinator._cancel_active`, once in a full suite run and never alone.
+- Cause: `WorkerRegistry` sweeps on any start and on every quit poll. A sweep could see the exited thread while its `finished` calls were still queued and queued the deletion at once. `QTest.qWait` delivers `DeferredDelete` ahead of queued calls, so the thread died first: `sender()` was gone, lambdas connected to it were dropped, and the owner kept a dead wrapper with its slot taken. A plain event loop keeps the order (0 of 100 tries).
+- Fix: the registry requests the deletion through its own queued call, posted after `wait(0)` succeeded and therefore behind every `finished` call. Do not guard the owners with `isValid`: that hides the error and leaves the slot taken. Test: `test_worker_finish_before_delete.py`.
+
+## A dialog that is already hidden may still be inside its `exec()`
+- Area: work that waits for "no modal is up" (`PDFController._run_when_session_activation_allowed`)
+- Symptom: Save As wrote the forwarded file's pages into the name the user chose for the open file; only on a loaded machine (Ubuntu CI, WSL; found 2026-12-28).
+- Cause: `accept()` hides the dialog, then the nested loop still runs the timers due in the same pass. "No visible modal" is true there, but the caller of `exec()` has not resumed.
+- Fix: remember that a modal was seen (on arrival or in a drain) and wait one more timer turn after it is gone.
+- File: `controller/pdf_controller.py`, `test_scripts/test_m3_forwarded_cli_focus.py`
+
+## Deduplicating history boundaries: RAM compares bytes, FILE compares hash, a mixed pair never dedups
+- Area: B7 drafts 6b storage ladder (D45); `CommandManager._dedup_top_snapshot_pair`
+- Symptom: dedup re-pointed a command's before-image at a FILE revision held by its neighbour, and the plain (non-vector) command's undo then raised `TypeError` (reviewer reproduced, D45); the other direction would point a spilled boundary back at a RAM one and undo the spill (design 2.7).
+- Cause: dedup makes `curr._before_bytes` the same object as `prev._after_bytes` when they are equal. A non-vector `SnapshotCommand` restores through `fitz.open("pdf", bytes)` and cannot open a FILE revision; a FILE boundary aliased to a RAM neighbour keeps that RAM alive.
+- Fix: the direction rule. Two RAM sides compare the bytes directly (a memcmp: 1.8 ms vs 46.5 ms for two BLAKE2b passes at 25 MiB, measured 12-19, D45); two non-RAM sides compare `(revision_size, revision_hash)`; a RAM/FILE pair is never deduplicated. In every case `_snapshot_metadata` must be equal too. Pinned by `test_stored_revision.py::test_dedup_direction_rule_ram_bytes_file_hash_mixed_never`.
+- File: `model/edit_commands.py`
+
+## MuPDF disk errors are `FzErrorSystem`, not `OSError`, and a failed remove replaces the fwrite text
+- Area: writes of private files (`doc_bytes.save_private`, the FILE rung, design 2.8, probe P-2)
+- Symptom: `except OSError` around `Document.save` does not catch a failed write; matching "No space left on device" or "cannot fwrite" in the message misses it too.
+- Cause: MuPDF raises `fitz.mupdf.FzErrorSystem` (neither `OSError` nor `RuntimeError`). After a failed write it removes the partial file, and when that remove fails its message ("code=2: cannot remove file '<path>': Invalid argument", P-2 12-09) REPLACES the original "cannot fwrite: ..." / "cannot fclose: ..." text. `FzErrorSystem` is also MuPDF's native allocation failure ("realloc (N bytes) failed", P-1), so the class alone decides nothing.
+- Fix: ask `doc_bytes.is_out_of_memory` first, then `doc_bytes.is_storage_failure` (`OSError` except ENOMEM, or `FzErrorSystem` whose text names a file operation, including "cannot remove file"), and only around a write of the caller's own private path (`commit._writing`). A read of our own file is `doc_bytes.PrivateSourceReadError` (not an `OSError`), never the disk refusal. Open: the real full-disk text is not measured (P-2 owed), and `f?seek` also matches MuPDF's input-side "cannot seek" (D46 d). Pinned in `test_vector_storage_primitives.py`.
+- File: `model/doc_bytes.py`, `model/vector_paths/commit.py`
+
+## Wrapping `fitz.Document.save` breaks the /PageMode prelude install
+- Area: test harnesses and guards that replace PyMuPDF methods (`scripts/pytest_write_guard.py`)
+- Symptom: wrapping `Document.save` broke `doc_bytes.install_page_mode_preserving_prelude` (doc-mutation-gate plan, item 3; the failure text was not kept).
+- Cause: the install (and `test_catalog_page_mode.py`) reach the prelude through `fitz.Document.save.__globals__` (`save` looks `JM_embedded_clean` up as a module global at call time). A wrapper's `__globals__` is the wrapper module's namespace, not PyMuPDF's: the install finds no `JM_embedded_clean` there, logs "not found", returns `False` and leaves the stock prelude (and its `/PageMode /UseAttachments` write) live; `test_catalog_page_mode.py` indexes the same namespace.
+- Fix: never wrap `Document.save`. `save` / `saveIncr` / `ez_save` are deliberately not in the write guard's `MUTATORS` (a serialization is a read; the purity matrix in `test_live_handle_isolation.py` owns it); a test double of the FILE rung's write replaces `doc_bytes._save_to_path`.
+- File: `model/doc_bytes.py`, `scripts/pytest_write_guard.py`
+
+## Under the write guard, a PyMuPDF method's `__code__` is the guard's: use `inspect.unwrap`
+- Area: tests that read PyMuPDF's own source through a method (`test_exact_object_text.py::test_the_guarded_methods_are_every_pymupdf_caller_of_xref_set_key`)
+- Symptom: `fitz.Document.xref_set_key.__code__.co_filename` names `scripts/pytest_write_guard.py`, not PyMuPDF's module, so a test that parses that file parses the guard.
+- Cause: the guard replaces every listed mutator for the whole test process with a `functools.wraps` wrapper (installed at `pytest_configure`).
+- Fix: `inspect.unwrap(fitz.Document.xref_set_key)` first (`functools.wraps` sets `__wrapped__`), as the test does since 8d5750f4.
+- File: `test_scripts/test_exact_object_text.py`, `scripts/pytest_write_guard.py`
+
+## `content_textpage` dirties the live handle on a rotated page
+- Area: text reads (`model/page_content_text.py` `content_textpage`, reached by `ensure_page_index_built`, `get_text_selection_lines`, `get_char_context_at_point` and the view's prewarm; `text_commit/interpretation.py` `interpret_page` has the same pattern)
+- Symptom: after a pure read of a page whose `/Rotate` is not 0, `doc.is_dirty` flips False -> True; the page object's text is identical (doc-mutation-gate plan 9.1, reproduced).
+- Cause: it calls `page.set_rotation(0)` and back on the LIVE page to run the contents unrotated. PyMuPDF's own readers do the same inside the library (`Page.get_textpage`, so `get_text` / `search_for`, and `get_texttrace`, `get_cdrawings`, `get_bboxlog`, `find_tables`).
+- Worse than dirty (D62, measured 1.27.1): the page object comes back CHANGED when `/Rotate` was inherited (an own entry appears), indirect, or not one of 0/90/180/270 (-90, 450). Between two pumps of a vector delete that is a write to the published handle under the comparison: the delete was refused as `VECTOR_COMMIT_REJECTED`. `PDFModel.ensure_page_index_built` therefore puts off a rotated page while `write_gate.drafting`, and the write guard reports any such read made by production code inside an unpublished vector transaction.
+- Fix: the text read itself is not fixed (text-fidelity scope; TODOS). The write guard lists both sites in `_KNOWN_UNGATED_SITES`; pinned by `test_write_guard.py::test_a_read_that_writes_the_live_handle_is_a_finding_and_flips_is_dirty`. Do not read `doc.is_dirty` as "unsaved changes"; the purity matrix's fixtures have no rotated page, so it does not see this.
+- File: `model/page_content_text.py`, `scripts/pytest_write_guard.py`
+
+## A spilled redo replaces the stack command with a clone
+- Area: B7 drafts 6b spill before eviction (D50); `CommandManager.prepare_step(spill=)`, `_spill_top_if_over_budget(clone=True)`
+- Symptom: after a redo that spilled (its history went over the byte budget and the FILE write succeeded), `manager._undo_stack[-1] is cmd` is False: the stack holds a `copy.copy` clone with FILE revisions (and the saved marker moved to the clone when it was that command), while `on_published(cmd)` and `PreparedHistoryStep.command` carry the live (original) command.
+- Cause: `prepare_step` may never change a command a live stack holds (B-2): writing FILE revisions into the popped command in place would change the live `_redo_stack[-1]`, and a refused step's `finally` would then retire the files that live command names.
+- Fix: by design. Code after a redo must not assume the command passed to `on_published` is the object on the undo stack (D50 (7): no identity reader in `model/` or `controller/` today). Pinned by `test_vector_spill_before_eviction.py::test_a_spilled_redo_refused_at_admission_leaves_the_live_command_and_then_works` and `test_a_spilled_redo_back_to_the_saved_state_reads_clean`.
+- File: `model/edit_commands.py`, `model/vector_paths/history.py`
+
+## close() only hides a PDFView; an application event filter makes every hidden one cost per event
+- Area: test harnesses that launch `main.run` / build a `PDFView`; A6.5 interaction epoch
+- Symptom: each test of a Qt file slower than the one before (12-09: `test_text_commit_finalize_policy.py` 2 s -> 50 s per test, 282 s -> 2,170 s per file) with no failure anywhere.
+- Cause: views are not WA_DeleteOnClose and something keeps every closed one alive; A6.5 installed an application-level event filter per view in `__init__` and never removed it, so every later event of the process ran through every leaked view's filter (WSL: 3.7 k -> 318 k filter calls per launch over ten launches).
+- Fix: the view arms the filter only while shown (`_arm_interaction_epoch_filter`: showEvent / accepted close); harnesses destroy their view (`qt_teardown.destroy_closed_view`, never `close()` twice, never under a running QThread); the report-only `view` leak guard names the next leaker.  An A6.5 test that drives input must show its view.
+- File: `view/pdf_view.py`, `test_scripts/qt_teardown.py`, `scripts/pytest_leak_guards.py`
+
 ## Cancelling a page render restarted its worker and selected in-App fallback
 - Area: process raster lifecycle and performance measurement
 - Symptom: rapid navigation reloads a healthy document; requests arriving during startup rasterize in an App thread; GUI cancellation waits for the old child.
@@ -325,8 +388,8 @@
 
 **Area:** `view/pdf_view.py` — right toolbar  
 **Symptom:** Redo button hidden behind `»` overflow; increasing right margin does not help.  
-**Cause:** `setMaximumWidth(320)` on the right block too small; stretch widget squeezes the toolbar to minimum.  
-**Fix:** `setMaximumWidth(420)`; remove stretch widget from `right_layout`; add `toolbar_right.setMinimumWidth(100)`.  
+**Cause:** a fixed `setMaximumWidth` on the right block (320, then 420, then 520) is smaller than its size hint for some font or theme, and the layout then shrinks the toolbar to its explicit minimum (100).  
+**Fix:** no width cap and no explicit minimum: `toolbar_right` has a `Fixed` horizontal size policy, so it is always as wide as its size hint and the ribbon gives way. No stretch widget in `right_layout`.  
 **File:** `view/pdf_view.py`
 
 ---
@@ -2067,8 +2130,8 @@ make it a named function the whole pipeline consults, not a local of stage one.
 - Area: Model, `model/pdf_optimizer.py` (`current_document_size_bytes`, `build_working_doc_for_optimized_copy`, `build_pdf_audit_report`, `capture_optimize_source`), `model/pdf_model.py` (merge with the "current" source), the overlay render / print copy
 - Symptom: opening the optimize dialog or the PDF audit report on an AES file, or merging the current document, changed the live handle's trailer `/ID` although nothing was written; on an encrypted handle the next save with `encryption=KEEP` could write streams that no longer decrypt (blank pages).
 - Cause: `tobytes`/`save` with `encryption=NONE` on the live handle runs the same identity/crypt setup as a write (P5): the trailer `/ID` the KEEP crypt key derives from changes in the SOURCE. `no_new_id=1` alone is not enough for a decrypting read of an encrypted handle.
-- Fix: every reader serializes a private copy: `doc_bytes.isolated_copy` (KEEP, `no_new_id=1`, authenticated with the session password), then decrypts that copy (`pdf_optimizer._isolated_plain_bytes`). Per-page readers borrow one copy via `PDFModel.cached_isolated_copy`, keyed on (handle id, handle generation, `content_revision`, `write_gate.admissions`): `content_revision` alone misses annotation-tool writes that bump no revision, so the gate's admission counter is part of the key. `admissions` moves when a `@gated` / `@gated_free` call is admitted and when it returns (`write_gate._admit`), not on `DocumentWriteGate.begin()` and not on a direct write to the handle: a command's execute / undo / redo is covered by `content_revision` (the command manager moves it), a write outside both legs would be served a stale copy. `test_live_handle_isolation.py` READERS matrix checks trailer, every object and `is_dirty` before/after (READERS + EXEMPT_READERS must equal the reader inventory); an AST guard fails any decrypting serializer whose source is not a `with isolated_copy(...)` handle. The worker / print snapshot bytes decrypt an `isolated_copy` on every branch (1b review r1: the plain branch serialized the live handle with `encryption=NONE`, the secure print with `garbage=1`).
-- File: model/doc_bytes.py (`open_isolated_copy`, `IsolatedCopyCache`), model/pdf_optimizer.py, model/pdf_model.py (`cached_isolated_copy`, `_decrypted_snapshot_bytes`), model/write_gate.py (`admissions`, `_admit`), test_scripts/test_live_handle_isolation.py
+- Fix: every reader serializes a private copy: `doc_bytes.isolated_copy` (KEEP, `no_new_id=1`, authenticated with the session password), then decrypts that copy (`pdf_optimizer._isolated_plain_bytes`). Per-page readers borrow one copy via `PDFModel.cached_isolated_copy`, keyed on (handle id, handle generation, `write_gate.write_epoch`): `content_revision` misses annotation-tool writes that bump no revision, so the gate's own counter is the key. `write_epoch` moves on every admission (entry and exit), lease begin and release, every `CommandManager` step, an `edit_count` write and a handle swap (doc-mutation-gate proposal 4.1), not on a direct write to the handle: such a write would be served a stale copy, and `scripts/pytest_write_guard.py` fails the test that makes one. `test_live_handle_isolation.py` READERS matrix checks trailer, every object and `is_dirty` before/after (READERS + EXEMPT_READERS must equal the reader inventory); an AST guard fails any decrypting serializer whose source is not a `with isolated_copy(...)` handle. The worker / print snapshot bytes decrypt an `isolated_copy` on every branch (1b review r1: the plain branch serialized the live handle with `encryption=NONE`, the secure print with `garbage=1`); an unencrypted document with nothing to prune returns the copy's own bytes, one KEEP serialization (D62).
+- File: model/doc_bytes.py (`open_isolated_copy`, `IsolatedCopyCache`), model/pdf_optimizer.py, model/pdf_model.py (`cached_isolated_copy`, `_decrypted_snapshot_bytes`), model/write_gate.py (`write_epoch`), test_scripts/test_live_handle_isolation.py
 
 ## `xref_object` / `xref_get_key` raise on a slot a sparse xref table does not list; the serializer raises on an unloadable object (B7 drafts 2)
 - Area: Model, `model/vector_paths/commit_state.py` (`digest_table`), any loop over `range(1, doc.xref_length())`
@@ -2120,8 +2183,67 @@ make it a named function the whole pipeline consults, not a local of stage one.
 - File: controller/page_render_coordinator.py, controller/thumbnail_coordinator.py, controller/pdf_controller.py, test_scripts/test_published_reads.py
 
 ## A retry of the window release could not repair an earlier registry pop (B7 drafts 4b, D30)
-- Area: main.py `run` window registry (`release_context`, `release_primary`, `_try_promote_secondary`, `hand_off_session`, `_close_if_emptied_secondary`, `handle_forwarded_paths`)
+- Area: main.py `run` window registry (`release_context`, `release_primary`, `_try_promote_secondary`, `hand_off_session`, `_close_if_emptied`, `handle_forwarded_paths`)
 - Symptom: while a draft held a window, `release_context` removed the secondary from `secondary_windows` although `_release_window` had refused (its 100 ms retry released it later, outside the registry); promotion popped `secondaries[0]` and rebound `startup_ctx` while the closing primary or the candidate held a draft; a candidate closed during its draft could be promoted and torn down a tick later; a hand-off from a source holding a draft opened a new window; independent retry timers kept running after shutdown began.
 - Cause: the release and the registry membership change were separate steps; only `_release_window` asked the write gate and each caller moved membership regardless of its answer, each through its own timer.
 - Fix: one registry sequence in `run` (`_schedule_registry_drain`, one timer token, re-checked at each run: releases -> emptied closes -> promotion; promotion waits while any release is pending). A release and its membership removal complete together, once, keyed by the controller; `_try_promote_secondary` returns False with `startup_ctx` untouched while the old primary or the candidate holds a draft; `hand_off_session` refuses before the new-window path; a forwarded open during a waiting promotion is held and delivered to the promoted window (else it opened into the hidden, retired primary); `_begin_shutdown`, `QCoreApplication.closingDown()` or a replaced run drops pending transitions.
 - File: main.py, test_scripts/test_window_registry_drafts.py, test_scripts/test_vector_reentrancy_sites.py
+
+## A scene rebuild drops the vector highlight while the model selection stays live (B7 drafts 5, D32)
+- Area: view/vector_selection.py, controller/pdf_controller.py (`change_scale`, `_on_request_rerender`, `_render_active_session`, `change_page` in single-page mode), `PDFModel.vector_select`
+- Symptom: after a zoom (continuous `scene.clear()`, the Ctrl+wheel debounced `_on_request_rerender`), a single-page page round trip (`display_page` clears the scene) or a tab round trip, the red box was gone but the model selection was still live; Del still sent the old token, and a Shift-click toggled into the hidden mask (`[True, True]`), so the next Del deleted a path the user never saw selected. A pending scan of a click made before a tab open/close round trip was applied afterwards (and a late refusal toasted in the other tab).
+- Cause: the view's token and the model's selection outlived the scene item that showed them; each rebuild path would have needed its own clear, and the scan answer was matched only on session and handle.
+- Fix: the view acts only on `_displayed_token()` (item valid per shiboken6 and in the current scene) for Del, the menu and Clear, and every click carries it (`sig_vector_select(..., drawn_token)`, `VectorSelectionQuery.base_token`): add/toggle extend only a live selection with that token, else start empty. A zoom (`change_scale`, `_on_request_rerender`) keeps the selection and redraws it at the new scale (`_redraw_vector_selection`; OA-20261201-01 = A, owner 12-08) and keeps a pending scan; in single-page mode the scene holds only the shown page (page offsets 0), so the view never draws another page's selection and a scan answer for a page no longer shown drops its click (else page 1's box landed on page 2 and Del deleted on page 1); the session render and switches invalidate actively and advance the intent sequence (cancelling the pending scan); a scan answer counts only for the latest intent and its published revision. General rule: a selection the user cannot see must not be extendable or deletable; gate on what is drawn, not on what is stored.
+- File: view/vector_selection.py, view/pdf_view.py, controller/pdf_controller.py, model/pdf_model.py, model/object_requests.py, test_scripts/test_vector_selection_model_owned.py
+
+## Undo of a vector delete published bytes nobody checked, and a raise mid-restore split document and history (B7 drafts 6a, D34)
+- Area: model/edit_commands.py (`CommandManager.undo/redo`, `SnapshotCommand`), model/pdf_model.py (`_restore_doc_from_snapshot`, `doc` setter), model/vector_paths/history.py
+- Symptom: Undo/Redo of a vector delete reopened the stored snapshot and assigned it with no check (direct `/Length`, sometimes the writer's trailer); a raise after the old handle closed left the session on a new handle while the stack still said the step was applied, and the modal said the step was retryable
+- Cause: the restore closed the published handle before the setter, and the setter's retire calls ran before the assignment; the digest tables stored at delete time were never read in production
+- Fix: `VectorDeleteCommand.undo()/execute()` raise; the manager routes the command to `history_executor`, which verifies a private candidate (exactness sidecar put back first, packed digest compare), prepares the stack move privately (`prepare_step`, never calling the command) and publishes through `_publish_candidate` (admission, plain assignments, guarded after-swap duties). A failure before the swap is a typed refusal (toast, step kept, OA-20261208-01 = A), never the generic "document may be damaged" modal
+- File: model/vector_paths/history.py, model/edit_commands.py, model/pdf_model.py, controller/pdf_controller.py, test_scripts/test_vector_history_candidate.py
+
+## Undo/Redo keys deferred during a pumped step replay after it, and a 0 ms timer does not stop them (B7 drafts 6a, D34)
+- Area: controller/pdf_controller.py (`undo`/`redo`, `_end_history_step`), controller/history_key_filter.py
+- Symptom: Ctrl+Z held through a multi-second verification queued many key events under `ExcludeUserInputEvents`; after the step they would start one step each, long after the user let go
+- Cause: the pump DEFERS user input; Qt 6 on Windows delivers the 0 ms settle timer BEFORE the deferred keys (review probe 12-08), so a same-turn guard never sees them, and a deferred key can carry the very tick the step ended in
+- Fix: an application event filter (installed only from a step's start to 1 s after its end) drops Undo/Redo KeyPress/ShortcutOverride whose window-system timestamp is AT OR BEFORE the step's end (`_at_or_before`, 32-bit wrap-safe; GetTickCount equals Qt's key timestamp on Windows). Auto-repeat stays on, so a held key keeps undoing one step per completed verification (owner 12-08). QTest/synthesised key events have timestamp 0 and pass the filter: a test of the ordering needs a stamped QKeyEvent, and only a real keyboard proves it (acceptance row)
+- File: controller/history_key_filter.py, controller/pdf_controller.py, test_scripts/test_vector_history_controller.py
+
+## Tests wrote the user's real QSettings store (recent files) on Windows
+
+**Area:** Test isolation, `utils/preferences.py` store factories, `test_scripts/conftest.py`
+
+**Symptom:** Every suite run added repository test files to the user's real recent-files list: `test_no_jump_editor_geometry` alone wrote `files/recent` 12 times per run (QSettings spy, suite-runtime step 6 audit). With `run_suite --qt-workers` two Qt children could also read-modify-write the same store at once.
+
+**Cause:** `utils.preferences._make_default_store` is `QSettings(_ORG, _APP)`, and the legacy migration opened `QSettings(_LEGACY_ORG, _LEGACY_APP)` inline. On Windows that constructor is always the native registry store under HKCU; `QSettings.setDefaultFormat` does not affect the `(organization, application)` constructor, so a test-side default format never isolated it.
+
+**Fix:** `test_scripts/conftest.py::_isolate_preferences_store` replaces both factories (`_make_default_store` and the new `_make_legacy_store`) with per-process `IniFormat` files in a temp directory, and raises if a factory is renamed; pinned by `test_scripts/test_preferences_store_isolation.py`. Rule: a pytest process must never reach the user's real settings store; any new QSettings store must be built through a factory in `utils.preferences` and added to the conftest isolation, never constructed inline. Not covered: a subprocess child that calls `main.run` (`test_launch_fault_traps.py`, `test_quit_gate_process.py`) loads no conftest, so it still reads the real store, and the legacy-settings migration may write it once.
+
+## Serializing the open document rewrites its object-stream xref entries, so a file proof read afterwards reads the wrong bytes (B7 drafts 6c, D40)
+- Area: model/doc_bytes.py (`serialize_in_memory`, `open_isolated_copy`), model/vector_paths/extgstate.py (the duplicate-key file proof)
+- Symptom: after any snapshot of the open document (commit draft, `cached_isolated_copy`, text-commit snapshot, Save), a fresh ExtGState capture of a page in an object-stream PDF was bytes-only ("expected integer in ExtGState source"); `before.pdf` and `hvac-dwg.pdf` lost their tables and the S5a pens with them
+- Cause: MuPDF's write on the LIVE handle turns the xref entries of compressed objects from `o` (container, ordinal) into `n` with the container number as the offset, so a proof that lexes "the holder at its offset" reads the wrong place; and an object stream already held in memory (`stm_buf`) is not the file's bytes either
+- Fix: a holder the file cannot prove is decided by the attestation map (name plus print digest, recorded while the entries were the file's), or the page is bytes-only; never lex a holder at an offset the entry no longer proves. A page first captured after a serialization cannot be proved, so `open_pdf` captures every page at open (D42 (c), flag on, bounded by a 2 s budget and the attestation map's room)
+- Second effect (D60): the same o -> n move breaks every STORED capture's identity, because the dependency records include the xref entry type, and nothing bumps `(handle_generation, content_revision)`: any MuPDF write of the live handle that publishes nothing (worker/search/OCR/print snapshot, `_capture_doc_snapshot`, `cached_isolated_copy`, `save_private`, the delete's before-image, also a refused delete) left a selection made before it stale ("selection out of date" on Del). In `thread` render mode the first paint already serializes the live handle, so the exposure closes before any click; the shipping `process` mode renders an unedited file from the file and leaves it open. Fix: `PDFModel.vector_page_capture` re-captures once per stored capture when an `o` record now reads `n` (`extgstate.layout_moved`) and keeps the result only if it verifies, its digest is the stored one and `extgstate.layout_only_drift` holds (strict o -> n, same offset, reals and print; the emptied object stream may drop out); anything else stays stale and is not retried (a weak per-session mark). Never drop the entry type from `_fingerprint` instead
+- File: model/vector_paths/extgstate.py, model/pdf_model.py, test_scripts/test_vector_extgstate_capture.py, test_scripts/test_vector_extgstate_wiring.py, test_scripts/test_vector_refusal_controller.py
+
+## A MuPDF write retypes integral reals, so an untouched /LC or /LJ renders differently after Save, delete or undo (B7 drafts 6c, D41)
+- Area: every MuPDF write path (Save As, `serialize_in_memory`, the commit draft), model/vector_paths/extgstate.py
+- Symptom: after any write, a source `/LC 1.0` state prints as `/LC 1`; MuPDF renders `1.0` as a butt cap and `1` as a round cap, so an untouched line's end caps change; the 6c resolver refuses `/LC 1.0` at the source but admits `/LC 1` on the draft, the attestation map misses and the page table is empty
+- Cause: the writer prints integral reals as integers; D23's canonical-text exactness compares printed text, which is `/LC 1` on both sides, so it cannot see it
+- Fix: not fixed (TODOS, owner). Never normalise 1.0 to 1 in the resolver (it would be wrong for the source). A page that hits it is bytes-only until a rescan, logged
+- File: model/vector_paths/extgstate.py, test_scripts/test_vector_extgstate_wiring.py
+
+## A background PyMuPDF loop freezes the GUI thread unless it pauses, and a growing `QListWidget` re-measures every row
+- Area: Controller + View, search (`_SearchWorker`, `search_results_list`), any worker thread that loops over PyMuPDF calls
+- Symptom: searching a 402-page file (6486 hits) froze the window for up to 5 s offscreen, 1.7 to 2.5 s in the real window, although the search ran on a worker thread. Timing each part alone showed no stall.
+- Cause: (1) a `QListWidget` lays out all its rows after every batch added: 402 batches cost 6.2 s, 0.5 s with uniform sizes. (2) PyMuPDF holds the GIL through every call; the GUI thread needs the GIL many times per event-loop turn (event filters, slots) and each time waits out one whole call of the worker.
+- Fix: `setUniformItemSizes(True)` (rows are then as wide as the first one, so give a row that may be cut off a tooltip) and a real pause of 2 ms after each page; `time.sleep(0)` is not enough. Measure with a GUI-thread timer while the real worker runs.
+- File: controller/search_coordinator.py (`PAGE_YIELD_SECONDS`), view/pdf_view.py, test_scripts/test_search_enter_navigation.py, test_scripts/test_search_worker_flow.py
+
+## MuPDF writes an encrypted file with the wrong method when `/StmF` and `/StrF` differ, or a stream has `/Crypt` (2026-12-27)
+- Symptom: after Save, Save As or print of `bug1782186.pdf` the pages are blank; four other files lose their XMP metadata. No error is raised. An incremental save has the first fault too, for every stream it writes.
+- Cause (1.27.1): the writer encrypts streams with the string method (`/StrF`), readers decrypt them with `/StmF`; and it encrypts a stream that has a `/Crypt` filter, which readers take as it is. An empty stream gets `/Length 32` with no bytes.
+- Fix: `doc_bytes.encrypted_rewrite_loss` detects both shapes; content shape = view only, metadata shape = appends only. Prove a save of an encrypted file by pixels or decoded streams, never by page text alone: an annotation's blank appearance does not show in the text.
+- File: model/doc_bytes.py, model/pdf_model.py (`_before_write`, `refuse_unsavable_rewrite`), test_scripts/test_encrypted_rewrite_refusal.py

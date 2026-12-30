@@ -10,6 +10,15 @@ from controller.pdf_controller import PDFController
 from view.canvas_view import CanvasView
 
 
+def _wait_until(predicate, timeout_ms: int = 2000) -> bool:
+    """Poll the event loop until predicate() holds; a fixed wait races CPU contention from concurrent children."""
+    for _ in range(timeout_ms // 10):
+        if predicate():
+            return True
+        QTest.qWait(10)
+    return predicate()
+
+
 def test_canvas_notification_follows_actual_scene_paint(qapp):
     order = []
 
@@ -24,8 +33,7 @@ def test_canvas_notification_follows_actual_scene_paint(qapp):
     view.painted.connect(lambda: order.append('notified'))
     try:
         view.show()
-        QTest.qWait(30)
-        assert 'notified' in order
+        assert _wait_until(lambda: 'notified' in order)
         assert order.index('paint') < order.index('notified')
     finally:
         view.close()

@@ -23,6 +23,8 @@ from model.object_requests import OBJECT_LOOKUP_PENDING
 from model.pdf_model import PDFModel
 from test_scripts.test_object_probe import TABLE_RECT, StubRunner, _complete, _controller, _table_pdf
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 ROOT = Path(__file__).resolve().parent.parent
 ISSUE18208 = ROOT / "test_files" / "mozilla-pdf" / "issue18208.pdf"
 

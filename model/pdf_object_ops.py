@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import fitz
 
-from model import table_objects
+from model import ocr_history, table_objects
 from model.annot_geometry import annot_page_rect, raw_rect_to_page, set_annot_page_rect
 from model.font_stream_compaction import font_compaction_scope, insert_htmlbox_tracked
 from model.geometry import (
@@ -274,14 +274,29 @@ def _annot_rect_is_scaled_wrong(page: fitz.Page) -> bool:
     frame = page_visual_frame_or_none(page)
     return frame is not None and abs(frame.user_unit - 1.0) > 1e-9
 
-def _page_annots(page: fitz.Page) -> list[fitz.Annot]:
-    """``page``'s annotations, ``[]`` when they cannot be listed.
+def _marker_annots(page: fitz.Page, subject: str = _APP_OBJECT_SUBJECT_PREFIX) -> list[fitz.Annot]:
+    """``page``'s annotations that may be this app's markers (their ``/Subj`` begins with ``subject``), ``[]`` when they
+    cannot be listed.
 
-    The caller keeps ``page`` alive while it uses them: an annotation's ``parent`` is a
-    weak reference to the ``fitz.Page`` that listed it.
+    ``/Subj`` is read from the raw object before anything is loaded: ``load_annot`` walks the page's annotation list
+    from its start, so loading all 1,079 annotations of a CAD page cost 1.8 s of every click (lane A5).  A ``/Subj``
+    that is not a plain string stays a candidate; ``_load_app_object_payload`` decides.  The caller keeps ``page`` alive
+    while it uses them: an annotation's ``parent`` is a weak reference to the ``fitz.Page`` that listed it.
     """
+    skipped = (fitz.PDF_ANNOT_LINK, fitz.PDF_ANNOT_POPUP, fitz.PDF_ANNOT_WIDGET)  # as ``Page.annots`` does
     try:
-        return list(page.annots() or [])
+        doc = page.parent
+        found = []
+        for xref, kind, _name in page.annot_xrefs():
+            if xref <= 0 or kind in skipped:
+                continue
+            value_kind, value = doc.xref_get_key(xref, "Subj")
+            if value_kind == "null" or (value_kind == "string" and not value.startswith(subject)):
+                continue
+            annot = page.load_annot(xref)
+            if annot is not None:
+                found.append(annot)
+        return found
     except Exception:
         return []
 
@@ -289,10 +304,10 @@ def _page_annots(page: fitz.Page) -> list[fitz.Annot]:
 def _app_object_annots(model: PDFModel, page: fitz.Page) -> list[tuple[fitz.Annot, dict]]:
     """``(annot, payload)`` of ``page``'s app-object markers whose payload loads.
 
-    The caller keeps ``page`` alive while it uses them (see ``_page_annots``).
+    The caller keeps ``page`` alive while it uses them (see ``_marker_annots``).
     """
     pairs: list[tuple[fitz.Annot, dict]] = []
-    for annot in _page_annots(page):
+    for annot in _marker_annots(page):
         payload = _load_app_object_payload(model, annot)
         if payload is not None:
             pairs.append((annot, payload))
@@ -1952,6 +1967,7 @@ def _redact_and_restore_textbox_region(
         filtered_annots.append(saved)
     page.add_redact_annot(redact_rect)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+    ocr_history.revoke(model, page.number, [redact_rect])
     if filtered_annots:
         model.tools.annotation._restore_annots(page, filtered_annots)
     return True
@@ -2104,9 +2120,8 @@ def sync_textbox_markers_after_text_edit(
     if not centres:
         return
     page = model.doc[page_num - 1]
-    for annot in _page_annots(page):
-        payload = _load_app_object_payload(model, annot)
-        if payload is None or payload.get("kind") != "textbox":
+    for annot, payload in _app_object_annots(model, page):
+        if payload.get("kind") != "textbox":
             continue
         box = model._visual_rect_to_unrotated_rect(page, _app_object_true_rect(annot, payload)) + (-1, -1, 1, 1)
         if not any(box.contains(c) for c in centres):
@@ -2187,7 +2202,8 @@ def textbox_page_words(model: PDFModel, page_num: int) -> list | None:
     if not model.doc or page_num < 1 or page_num > len(model.doc):
         return None
     page = model.doc[page_num - 1]
-    if not any((annot.info or {}).get("subject") == _TEXTBOX_OBJECT_SUBJECT for annot in _page_annots(page)):
+    markers = _marker_annots(page, _TEXTBOX_OBJECT_SUBJECT)
+    if not any((annot.info or {}).get("subject") == _TEXTBOX_OBJECT_SUBJECT for annot in markers):
         return None
     return list(content_text(page, "words"))
 
@@ -2648,6 +2664,7 @@ def _delete_table_object(
         return _refuse(model, ObjectOpRefusal.OBJECT_NOT_FOUND)
     page_idx = request.page_num - 1
     unrotated = table_objects.erase_table(doc[page_idx], table)
+    ocr_history.revoke(model, page_idx, [unrotated])
     model.block_manager.rebuild_page(page_idx, model.doc)
     _register_mutation(model, page_idx, unrotated)
     return True

@@ -241,7 +241,7 @@ def test_names_that_look_like_text_or_image_words_start_nothing() -> None:
 
 def test_inline_image_stops_the_scan_at_its_bi_and_leaves_rows_before_it_intact() -> None:
     before = b"0 0 m 5 5 l S q 1 1 m 2 2 l f Q "
-    body = before + b"BI /W 1 /H 1 /IM true /BPC 1 ID \x00 EI \x00 EI Q\n 7 7 m 8 8 l S"
+    body = before + b"BI /W 8 /H 1 /IM true /F /CCF ID \x00 EI \x00 EI Q\n 7 7 m 8 8 l S"  # no provable end (lane A5)
     idx = _scan(body)
     assert idx.indexed_end == len(before) and idx.stopped_at_inline_image is True
     assert len(idx.paths) == 2 and int(idx.paths["paint_end"][-1]) <= idx.indexed_end
@@ -262,14 +262,8 @@ def test_bi_inside_a_string_or_comment_does_not_stop_the_scan() -> None:
     assert len(idx2.paths) == 1 and idx2.stopped_at_inline_image is False
 
 
-def test_the_text_commit_payload_scanner_is_never_reached(monkeypatch: pytest.MonkeyPatch) -> None:
-    from model.text_commit import pdf_lexer
-
-    def boom(*a: object, **k: object) -> None:
-        raise AssertionError("scan_page must not call _scan_inline_image_payload")
-
-    monkeypatch.setattr(pdf_lexer, "_scan_inline_image_payload", boom)
-    idx = _scan(b"0 0 m 1 1 l S BI /W 1 /H 1 ID \x00 EI Q 2 2 m 3 3 l S")
+def test_an_image_without_a_sample_layout_is_not_searched_for_an_ei() -> None:
+    idx = _scan(b"0 0 m 1 1 l S BI /W 1 /H 1 ID \x00 EI Q 2 2 m 3 3 l S")  # no colour space, no depth: no length
     assert len(idx.paths) == 1 and idx.stopped_at_inline_image
 
 
@@ -427,8 +421,11 @@ def test_page_anchored_from_gs_and_non_device_colour_spaces_scoped_by_q() -> Non
 
 def test_every_flag_value_is_distinct_and_fits_uint16() -> None:
     vals = [int(f) for f in PathFlag]
-    assert len(set(vals)) == len(vals) == 9 and max(vals) < 2**16
-    assert [f.name for f in PathFlag] == ["EDITABLE", "DEGENERATE", "SETS_CLIP", "CLIPPED", "IMPURE", "SPANS_STREAMS", "IN_OC", "CTM_SINGULAR", "PAGE_ANCHORED"]
+    assert len(set(vals)) == len(vals) == 10 and max(vals) < 2**16
+    assert [f.name for f in PathFlag] == [
+        "EDITABLE", "DEGENERATE", "SETS_CLIP", "CLIPPED", "IMPURE", "SPANS_STREAMS", "IN_OC", "CTM_SINGULAR",
+        "PAGE_ANCHORED", "COLOUR_SPACE",
+    ]
 
 
 # ----------------------------------------------------------------------------- path lifetime and blocks (D17)

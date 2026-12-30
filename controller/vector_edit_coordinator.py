@@ -8,8 +8,11 @@ Default path (H21, rule 2): the scan runs in the one-shot ``object-probe`` child
 through the application-wide ``ObjectProbeRunner`` (admission, the resource ledger, the quit gate's
 service list and ``start_owned_child`` all apply there).  The parent makes a private directory in the
 application temp, hands the streams (one concatenated payload plus a manifest of their lengths), the
-frame and that directory in, the child writes ONE ``numpy.save`` file ``index.npy`` and prints its name.
-The parent then loads and validates it (``model.vector_paths.transport``) on a registry-owned
+frame and that directory in, plus (job schema 2, B7 drafts 6c) the page capture's ExtGState rows and their
+digest (a head over ``limits.MAX_JOB_HEAD_BYTES`` is refused ``TOO_LARGE`` before submit); the child writes ONE
+``numpy.save`` file ``index.npy`` and prints its name.  The in-process worker scans with the same table.
+The parent then loads and validates it (``model.vector_paths.transport``; an index whose ExtGState digest is not
+the one the job sent is refused) on a registry-owned
 ``QThread`` (never on the GUI thread; a generation check drops the answer of a superseded request) and
 the directory is deleted on every terminal path: by the loading worker, on cancel, and when the runner
 reports the job retired (``ObjectProbeRunner.retired``: also at shutdown and after a killed child has
@@ -57,12 +60,15 @@ class _IndexWorker(QThread):
     done = Signal(object, int)  # VectorIndex, generation
     refused = Signal(str, int)  # VectorPageRefused.code, generation
 
-    def __init__(self, streams: tuple[bytes, ...], frame: tuple[float, ...], generation: int) -> None:
+    def __init__(
+        self, streams: tuple[bytes, ...], frame: tuple[float, ...], generation: int, extgstate: Any = None,
+    ) -> None:
         super().__init__()
         self._streams: tuple[bytes, ...] | None = streams
         self._frame = frame
         self._generation = int(generation)
         self._cancelled = False
+        self._extgstate = extgstate  # the page capture's immutable table (None: the scanner's EMPTY default)
 
     def request_cancel(self) -> None:
         """Non-blocking and idempotent: the scanner polls the flag every few thousand tokens."""
@@ -81,12 +87,14 @@ class _IndexWorker(QThread):
         try:
             from model.vector_paths.limits import ACCELERATE_ABOVE_BYTES
 
+            extra = {} if self._extgstate is None else {"extgstate": self._extgstate}
             index = scan_page(
                 streams or (),
                 self._frame,  # type: ignore[arg-type]
                 cancel=self._is_cancelled,
                 progress=self._report,
                 accelerated=sum(len(s) for s in streams or ()) > ACCELERATE_ABOVE_BYTES,
+                **extra,
             )
         except VectorScanCancelled:
             return
@@ -116,11 +124,12 @@ class _LoadWorker(QThread):
     done = Signal(object, int, int, float)  # VectorIndex, page_num, generation, load seconds
     failed = Signal(int, int)  # page_num, generation
 
-    def __init__(self, directory: Path, page_num: int, generation: int) -> None:
+    def __init__(self, directory: Path, page_num: int, generation: int, extgstate_digest: bytes | None = None) -> None:
         super().__init__()
         self.directory = directory
         self.page_num = int(page_num)
         self._generation = int(generation)
+        self._extgstate_digest = extgstate_digest  # the digest the job sent: the loaded index must carry it (2.6)
 
     def request_cancel(self) -> None:
         """The read is bounded by the payload budget and cannot be interrupted; the answer is dropped by
@@ -133,6 +142,10 @@ class _LoadWorker(QThread):
         started = time.perf_counter()
         try:
             index = transport.load_index(self.directory / _INDEX_FILE_NAME)
+            expected = self._extgstate_digest
+            if expected is not None and bytes(index.extgstate_digest) != bytes(expected):
+                logger.warning("vector-scan index refused: its ExtGState table digest is not the one the job sent")
+                index = None
         except Exception:
             logger.warning("vector-scan index file could not be loaded", exc_info=True)
         finally:
@@ -147,6 +160,7 @@ class _LoadWorker(QThread):
 class _ChildJob:
     page_num: int
     directory: Path
+    extgstate_digest: bytes | None = None  # what the job head sent (job schema 2)
 
 
 class VectorEditCoordinator(QObject):
@@ -195,7 +209,9 @@ class VectorEditCoordinator(QObject):
             return False
         generation = self._generation
         try:
-            streams, frame = self._c.model.vector_page_source(page_num)
+            # B7 drafts 6c (design 2.6, 9.1): the page's ExtGState capture comes from the same GUI-thread read, and its
+            # table goes to the scan (D4 retires for the scan path)
+            streams, frame, capture = self._c.model.vector_page_source(page_num)
         except Exception as exc:
             code = getattr(exc, "code", None)
             if not isinstance(code, str):
@@ -205,8 +221,8 @@ class VectorEditCoordinator(QObject):
             return False
         self._page_num = int(page_num)
         if self._in_process:
-            return self._start_in_process(streams, frame, generation)
-        return self._start_child(int(page_num), streams, frame)
+            return self._start_in_process(streams, frame, generation, capture.table)
+        return self._start_child(int(page_num), streams, frame, capture)
 
     def cancel(self) -> None:
         """Drop the answer of the running request and ask its worker or child to stop (never waits)."""
@@ -229,8 +245,10 @@ class VectorEditCoordinator(QObject):
 
     # ------------------------------------------------------------- in-process path
 
-    def _start_in_process(self, streams: tuple[bytes, ...], frame: tuple[float, ...], generation: int) -> bool:
-        worker = _IndexWorker(streams, frame, generation)
+    def _start_in_process(
+        self, streams: tuple[bytes, ...], frame: tuple[float, ...], generation: int, extgstate: Any = None,
+    ) -> bool:
+        worker = _IndexWorker(streams, frame, generation, extgstate)
         worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_done)
         worker.refused.connect(self._on_refused)
@@ -289,11 +307,21 @@ class VectorEditCoordinator(QObject):
                 retired.connect(self._on_runner_retired)
             self._runner_connected = True
 
-    def _start_child(self, page_num: int, streams: tuple[bytes, ...], frame: tuple[float, ...] | None) -> bool:
+    def _start_child(
+        self, page_num: int, streams: tuple[bytes, ...], frame: tuple[float, ...] | None, capture: Any,
+    ) -> bool:
         if len(streams) > limits.MAX_STREAMS:
             # The manifest of stream lengths is bounded: refuse typed, before a job or a directory exists.
             logger.info("vector-scan refused: %d content streams (cap %d)", len(streams), limits.MAX_STREAMS)
             self.index_refused.emit(page_num, "TOO_LARGE")
+            return False
+        from model.vector_paths.extgstate import table_rows
+
+        try:
+            rows, digest = table_rows(capture.table), bytes(capture.digest)
+        except (ValueError, TypeError, AttributeError):
+            logger.exception("vector-scan refused: the page's ExtGState capture cannot be sent")
+            self.index_refused.emit(page_num, "SCAN_ERROR")
             return False
         runner = self._child_runner()
         if runner is None:
@@ -305,16 +333,26 @@ class VectorEditCoordinator(QObject):
             logger.exception("vector-scan temp directory could not be made")
             self.index_refused.emit(page_num, "SCAN_ERROR")
             return False
+        # job schema 2 (B7 drafts 6c, design 2.6): + the ExtGState rows and their digest; the child validates the rows
+        # and recomputes the digest, and the loaded index must carry the digest sent here
         head = json.dumps(
             {
+                "schema": 2,
                 "frame": list(frame) if frame is not None else None,
                 "dir": str(directory),
                 "lengths": [len(s) for s in streams],
+                "extgstate": rows,
+                "extgstate_digest": digest.hex(),
             }
-        )
+        ).encode("ascii")
+        if len(head) > limits.MAX_JOB_HEAD_BYTES:
+            logger.info("vector-scan refused: a job head of %d bytes (cap %d)", len(head), limits.MAX_JOB_HEAD_BYTES)
+            self._discard(directory)
+            self.index_refused.emit(page_num, "TOO_LARGE")
+            return False
         # ONE stream payload and a manifest: the runner's wire header lists one size per payload, and the
         # child reads at most 64 KiB of it, so a page of many small streams must not widen it.
-        payloads = (head.encode("ascii"), b"".join(streams))
+        payloads = (head, b"".join(streams))
         self._adopt_runner(runner)
         self._submitting = True
         self._early = []
@@ -327,7 +365,7 @@ class VectorEditCoordinator(QObject):
             self._discard(directory)
             self.index_refused.emit(page_num, "SCAN_ERROR")
             return False
-        self._jobs[job_id] = _ChildJob(page_num, directory)
+        self._jobs[job_id] = _ChildJob(page_num, directory, digest)
         early, self._early, self._submitting = self._early, [], False
         for kind, early_id, answer in early:
             if kind == "retired":
@@ -393,7 +431,7 @@ class VectorEditCoordinator(QObject):
         """Read and validate the child's file on a registry-owned worker, which also deletes the directory.
 
         Admission closed (shutdown): nothing starts, the directory is deleted and nothing is announced."""
-        worker = _LoadWorker(job.directory, job.page_num, self._generation)
+        worker = _LoadWorker(job.directory, job.page_num, self._generation, job.extgstate_digest)
         worker.done.connect(self._on_load_done)
         worker.failed.connect(self._on_load_failed)
         worker.finished.connect(self._on_load_finished)

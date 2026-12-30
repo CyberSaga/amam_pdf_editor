@@ -14,9 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 # Text the harness itself puts into a prompt or a queued message: task
-# notifications, messages from other sessions, slash-command echoes.  None of
-# it is the owner speaking.
+# notifications, messages from other sessions, slash-command echoes, REPL
+# evaluation results queued as `<event kind="repl-eval" ...>`.  None of it is
+# the owner speaking.
 HARNESS_PREFIXES = (
+    "<event kind=",
     "<task-notification",
     "[SYSTEM NOTIFICATION",
     "<agent-message",

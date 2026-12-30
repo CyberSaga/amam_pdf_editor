@@ -13,6 +13,8 @@ import pytest
 from PIL import Image
 from PySide6.QtWidgets import QApplication, QDialog
 
+pytestmark = pytest.mark.qt_serial  # asserts start_optimize_pdf_copy returns in < 0.15 s
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))

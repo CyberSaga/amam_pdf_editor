@@ -10,6 +10,7 @@ repeated renders).
 from __future__ import annotations
 
 import logging
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from model.text_commit.cid_fonts import PdfRef as CidPdfRef
 from model.text_commit.cid_fonts import resolve_descendant as cid_resolve_descendant
 from model.text_commit.dto import (
     SPLICE_KIND_STRING_TOKEN,
+    SPLICE_KIND_TJ_RUN,
     SPLICE_KIND_WHOLE_OPERATOR,
     CommitTier,
     RejectReason,
@@ -36,6 +38,7 @@ from model.text_commit.inspect import (
 )
 from model.text_commit.interpretation import PageInterpretation, interpret_page
 from model.text_commit.pdf_lexer import (
+    StreamToken,
     TokenKind,
     decode_hex_string,
     decode_literal_string,
@@ -43,6 +46,7 @@ from model.text_commit.pdf_lexer import (
 )
 from model.text_commit.replay import DEFAULT_MAX_REPLAY_BYTES, replay_page_streams
 from model.text_commit.stroke_occupancy import strokes_provably_clear
+from model.text_commit.tj_run import item_bytes
 from model.text_commit.transforms import (
     UnsupportedPageGeometryError,
     page_visual_frame,
@@ -107,6 +111,10 @@ class PageState:
     # verify_tier1_strategy's test fixtures hand-build ``PageState`` and
     # never reach this comparison.
     page_count: int = 0
+    # Second opinion for ``nontarget_origins`` (:func:`_only_spans_regrouped`):
+    # every non-target character with its own origin.  ``None`` (hand-built
+    # states) = no second opinion.
+    nontarget_glyphs: tuple[tuple[str, float, float], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -159,6 +167,7 @@ class PreStateBaseline:
     pixmap_meta: tuple[int, int, int, int]
     span_origins: tuple[tuple[float, float], ...]
     chars: tuple[tuple[str, float, float, float, float], ...]
+    glyph_origins: tuple[tuple[str, float, float], ...] = ()
 
 
 class PreStateBaselineCache:
@@ -237,6 +246,7 @@ class PreStateBaselineCache:
                 ),
                 span_origins=_iter_span_origins(rawdict),
                 chars=_iter_nonspace_chars(rawdict),
+                glyph_origins=_iter_glyph_origins(rawdict),
             )
             state = _page_state_from_baseline(
                 page,
@@ -315,6 +325,61 @@ def _iter_nonspace_chars(
     return tuple(chars)
 
 
+def _iter_glyph_origins(
+    rawdict: Mapping[str, object],
+) -> tuple[tuple[str, float, float], ...]:
+    """Every character, spaces included, with its own origin (dict space)."""
+    glyphs: list[tuple[str, float, float]] = []
+    for block in cast(list[dict[str, object]], rawdict["blocks"]):
+        for line in cast(list[dict[str, object]], block.get("lines", [])):
+            for span in cast(list[dict[str, object]], line["spans"]):
+                for char in cast(list[dict[str, object]], span["chars"]):
+                    ox, oy = cast(tuple[float, float], char["origin"])
+                    glyphs.append((cast(str, char["c"]), ox, oy))
+    return tuple(glyphs)
+
+
+def _nontarget_glyphs(
+    page: fitz.Page,
+    exclude_bbox: tuple[float, float, float, float],
+    glyphs: tuple[tuple[str, float, float], ...],
+) -> tuple[tuple[str, float, float], ...]:
+    """``glyphs`` outside the box :func:`_span_origins_from_values` excludes."""
+    x0, y0, x1, y1 = _visual_bbox_to_dict_space(page, exclude_bbox)
+    return tuple(
+        sorted(
+            (value, round(ox, 1), round(oy, 1))
+            for value, ox, oy in glyphs
+            if not (x0 - 1.0 <= ox <= x1 + 1.0 and y0 - 1.0 <= oy <= y1 + 1.0)
+        )
+    )
+
+
+def _only_spans_regrouped(
+    pre: PageState,
+    post_origins: tuple[tuple[float, float], ...],
+    post_glyphs: tuple[tuple[str, float, float], ...],
+) -> bool:
+    """True when the span LISTS differ but no non-target glyph moved.
+
+    Two proofs: every non-space glyph is where it was, and every span start
+    only one side reports is a character position the other side knows too (a
+    start neither text explains is a real difference, not a regrouping).
+    """
+    pre_glyphs = pre.nontarget_glyphs
+    if pre_glyphs is None:
+        return False
+    if [g for g in pre_glyphs if not g[0].isspace()] != [
+        g for g in post_glyphs if not g[0].isspace()
+    ]:
+        return False
+    lost = set(pre.nontarget_origins) - set(post_origins)
+    gained = set(post_origins) - set(pre.nontarget_origins)
+    return lost <= {(x, y) for _, x, y in post_glyphs} and gained <= {
+        (x, y) for _, x, y in pre_glyphs
+    }
+
+
 def _span_origins_from_values(
     page: fitz.Page,
     exclude_bbox: tuple[float, float, float, float],
@@ -367,6 +432,9 @@ def _page_state_from_baseline(
         nontarget_origins=_span_origins_from_values(
             page, prepared.target_bbox_page, baseline.span_origins
         ),
+        nontarget_glyphs=_nontarget_glyphs(
+            page, prepared.target_bbox_page, baseline.glyph_origins
+        ),
         pixmap_samples=baseline.pixmap_samples,
         pixmap_meta=baseline.pixmap_meta,
         growth_zone_glyphs=growth_zone_glyphs,
@@ -416,6 +484,8 @@ def capture_page_state(
         if prepared.has_ink_growth
         else 0
     )
+    if rawdict is None:
+        rawdict = cast(dict[str, object], visible_text(view, "rawdict"))
     return PageState(
         streams=tuple(read_page_streams(doc, page)),
         fonts=tuple(page.get_fonts(full=True)),
@@ -425,6 +495,9 @@ def capture_page_state(
         # neighbour span could then move undetected inside the growth band).
         nontarget_origins=_span_origins(
             view, prepared.target_bbox_page, rawdict=rawdict
+        ),
+        nontarget_glyphs=_nontarget_glyphs(
+            view, prepared.target_bbox_page, _iter_glyph_origins(rawdict)
         ),
         pixmap_samples=bytes(pixmap.samples),
         pixmap_meta=(pixmap.width, pixmap.height, pixmap.stride, pixmap.n),
@@ -470,6 +543,34 @@ def _first_diff_outside_halo(
                 continue
             if row_pre[x * n : (x + 1) * n] != row_post[x * n : (x + 1) * n]:
                 return (x, y)
+    return None
+
+
+def margin_ink_changed_detail(
+    pre: PageState, post: fitz.Pixmap, margin_ink: Sequence[tuple[int, int]]
+) -> str | None:
+    """Why the foreign ink beside a grown line is not proven untouched.
+
+    The 8 neighbours count too: a glyph ending ON a solid rule of its own
+    colour changes no pixel of the rule, only the ones beside it.
+    """
+    if not margin_ink:
+        return None
+    width, height, stride, n = pre.pixmap_meta
+    if (post.width, post.height, post.stride, post.n) != (width, height, stride, n):
+        return "raster: the page raster changed its geometry"
+    post_samples = bytes(post.samples)
+    guarded = {
+        (nx, ny)
+        for x, y in margin_ink
+        for nx in range(max(0, x - 1), min(width, x + 2))
+        for ny in range(max(0, y - 1), min(height, y + 2))
+    }
+    for x, y in sorted(guarded):
+        if _pixel_rgb_at(post_samples, pre.pixmap_meta, x, y) != _pixel_rgb_at(
+            pre.pixmap_samples, pre.pixmap_meta, x, y
+        ):
+            return f"raster: the new text touches neighbouring ink at {(x, y)}"
     return None
 
 
@@ -519,18 +620,121 @@ def _string_token_range_detail(
     spans = tj_item_spans(pre_bytes, show)
     if spans is None:
         return "target operator operand does not re-lex to the recorded show"
-    strings = [span for span in spans if span.kind == "string"]
-    if len(strings) != 1:
+    if not any(
+        span.kind == "string" and (start, replacement.end) == (span.start, span.end)
+        for span in spans
+    ):
         return (
-            f"target operator range covers a {len(strings)}-item TJ array; the "
-            "string_token splice proves exactly one"
-        )
-    if (start, replacement.end) != (strings[0].start, strings[0].end):
-        return (
-            "target operator replacement range is not the recorded TJ array's "
-            "single string item"
+            "target operator replacement range is not one string item of the "
+            "recorded TJ array"
         )
     return None
+
+
+# The kern is written with 6 decimals, so the written number may differ from
+# the exact one by half a unit there (plus float noise on a large kern).
+_KERN_WRITE_TOL = 5.1e-7
+
+
+def _payload_tokens(raw: bytes) -> list[StreamToken]:
+    return [
+        token
+        for token in lex_content_stream(raw)
+        if token.kind not in (TokenKind.WHITESPACE, TokenKind.COMMENT)
+    ]
+
+
+def _compensation_detail(prepared: PreparedEdit, written: bytes) -> str | None:
+    """Why the kern Tier 1 WROTE is not the one its advance change needs.
+
+    Derived from the recorded show and the advance pair, never from
+    ``kern_adjustment`` or from the builder's own arithmetic: a page whose
+    only show is the target has no neighbour whose movement would expose a
+    wrong kern.
+    """
+    size = prepared.binding.show.font_size
+    delta = prepared.replacement_advance - prepared.source_advance
+    try:
+        kern = float(written)
+        needed = 1000.0 * delta / size
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return "target operator compensation is not a number"
+    tolerance = _KERN_WRITE_TOL + 1e-12 * abs(needed)
+    if not math.isfinite(kern) or not abs(kern - needed) <= tolerance:
+        return "target operator compensation does not equal the advance change"
+    return None
+
+
+def _tj_run_detail(prepared: PreparedEdit, post_bytes: bytes) -> str | None:
+    """Why this is not ``STRING <kept items, verbatim> NUMBER`` in place of a
+    run of the array's items that ends at its LAST string.
+
+    The run is re-derived from the recorded show and the reconstructed
+    pre-splice stream, never from the planner: the range starts at a string
+    item and ends at the last one, and what follows the new string is byte for
+    byte what followed one of the old strings in that range.
+    """
+    show = prepared.binding.show
+    replacement = prepared.replacement
+    if show.operator != "TJ":
+        return f"target operator {show.operator} carries no tj_run splice"
+    if show.stream_xref != replacement.stream_xref:
+        return "target operator replacement range names another stream"
+    raw = replacement.replacement_bytes
+    start, end = replacement.start, replacement.end
+    if post_bytes[start : start + len(raw)] != raw:
+        return "target operator replacement is not at the declared range"
+    pre_bytes = (
+        post_bytes[:start] + replacement.expected_bytes + post_bytes[start + len(raw) :]
+    )
+    spans = tj_item_spans(pre_bytes, show)
+    if spans is None:
+        return "target operator operand does not re-lex to the recorded show"
+    strings = [span for span in spans if span.kind == "string"]
+    if not strings or end != strings[-1].end or all(s.start != start for s in strings):
+        return (
+            "target operator replacement range is not a run of string items "
+            "ending at the recorded TJ array's last one"
+        )
+    tokens = _payload_tokens(raw)
+    if (
+        len(tokens) < 2
+        or tokens[0].kind not in (TokenKind.STRING, TokenKind.HEXSTRING)
+        or tokens[-1].kind is not TokenKind.NUMBER
+        or tokens[0].start != 0
+        or tokens[-1].end != len(raw)
+    ):
+        return "target operator replacement is not one string, kept items and a kern"
+    run = [s for s in strings if s.start >= start]
+    new = [t for t in tokens if t.kind in (TokenKind.STRING, TokenKind.HEXSTRING)]
+    old_sizes = [len(item_bytes(pre_bytes, span)) for span in run]
+    new_sizes = [
+        len(
+            decode_hex_string(raw[token.start : token.end])
+            if token.kind is TokenKind.HEXSTRING
+            else decode_literal_string(raw[token.start : token.end])
+        )
+        for token in new
+    ]
+    proven = False
+    for last, old in enumerate(run):
+        kept = pre_bytes[old.end : end] + b" "
+        # One new string for ``run[:last + 1]`` only when the length changed (an
+        # equal-length edit keeps every boundary, and ``K`` counts on the kerns
+        # there); otherwise one each, of the old lengths, with the old gaps.
+        if raw[new[0].end : tokens[-1].start] == kept:
+            proven = last == 0 or new_sizes[0] != sum(old_sizes[: last + 1])
+        elif len(new) > last and raw[new[last].end : tokens[-1].start] == kept:
+            proven = new_sizes[: last + 1] == old_sizes[: last + 1] and all(
+                raw[new[i].end : new[i + 1].start]
+                == pre_bytes[run[i].end : run[i + 1].start]
+                for i in range(last)
+            )
+        if proven:
+            break
+    if not proven:
+        return "target operator replacement alters a TJ item outside the rewritten run"
+    return _compensation_detail(prepared, raw[tokens[-1].start : tokens[-1].end])
 
 
 def _target_operator_failure(
@@ -554,7 +758,9 @@ def _target_operator_failure(
     two dispatch keys disagreed about the same edit: the tier said
     whole-operator, the label said string token, and only the ``is
     TIER0_...`` test above kept the wrong arm from running.  Both halves now
-    have to agree or nothing is proven.
+    have to agree or nothing is proven.  Both Tier 1 grammars
+    (``"whole_operator"``, and ``"tj_run"`` for an array that already carries
+    kerns) also prove the kern they WROTE (:func:`_compensation_detail`).
     """
     replacement = prepared.replacement
     post_bytes = post_streams.get(replacement.stream_xref)
@@ -601,6 +807,10 @@ def _target_operator_failure(
                 RejectReason.VERIFICATION_FAILED,
                 "target operator replacement is not one valid string operand",
             )
+    elif prepared.splice_kind == SPLICE_KIND_TJ_RUN:
+        run_detail = _tj_run_detail(prepared, post_bytes)
+        if run_detail is not None:
+            return VerificationFailure(RejectReason.VERIFICATION_FAILED, run_detail)
     else:
         if prepared.splice_kind != SPLICE_KIND_WHOLE_OPERATOR:
             return VerificationFailure(
@@ -626,6 +836,16 @@ def _target_operator_failure(
                 RejectReason.VERIFICATION_FAILED,
                 "target operator replacement did not replay as one show",
             )
+        tokens = _payload_tokens(raw)
+        # ``[ STRING NUMBER ] TJ`` in this order: a kern BEFORE the string
+        # moves the text itself (review finding 3).
+        kern_detail = (
+            _compensation_detail(prepared, raw[tokens[2].start : tokens[2].end])
+            if len(tokens) == 5 and tokens[2].kind is TokenKind.NUMBER
+            else "target operator transplant is not one string and one kern after it"
+        )
+        if kern_detail is not None:
+            return VerificationFailure(RejectReason.VERIFICATION_FAILED, kern_detail)
     return None
 
 
@@ -640,8 +860,13 @@ def _verify_patch_postconditions(
     reopen_probe: bool = True,
     cached_reopen_probe_ok: bool | None = None,
     observed: ObservedPage | None = None,
+    margin_ink: Sequence[tuple[int, int]] = (),
 ) -> tuple[str, ...] | VerificationFailure:
     """Prove the V0 post-conditions; return the verified-property list.
+
+    ``margin_ink`` (Tier 1 growth): halo pixels V0d would exempt but that
+    carry foreign ink; each, and its 8 neighbours, must be unchanged after
+    the patch.
 
     ``observed`` (commit only): the post-patch state as an isolated
     ``tobytes`` snapshot (:class:`ObservedPage`).  V0c's extraction and
@@ -757,15 +982,23 @@ def _verify_patch_postconditions(
     if operator_failure is not None:
         return operator_failure
     post_rawdict = interpretation.rawdict() if interpretation is not None else None
-    if (
-        _span_origins(
-            view, prepared.target_bbox_page, rawdict=post_rawdict
-        )
-        != pre_state.nontarget_origins
-    ):
-        return VerificationFailure(
-            RejectReason.VERIFICATION_FAILED, "non-target span geometry changed"
-        )
+    if post_rawdict is None:
+        post_rawdict = cast(dict[str, object], visible_text(view, "rawdict"))
+    post_origins = _span_origins(view, prepared.target_bbox_page, rawdict=post_rawdict)
+    if post_origins != pre_state.nontarget_origins:
+        # MuPDF merges a neighbour into the target's span while they abut, and
+        # reports it as a span of its own once shorter text leaves a gap: the
+        # span LIST changes and no glyph moved.  Only then ask glyph by glyph.
+        if not _only_spans_regrouped(
+            pre_state,
+            post_origins,
+            _nontarget_glyphs(
+                view, prepared.target_bbox_page, _iter_glyph_origins(post_rawdict)
+            ),
+        ):
+            return VerificationFailure(
+                RejectReason.VERIFICATION_FAILED, "non-target span geometry changed"
+            )
 
     # V0d — raster identity outside the halo (exact; calibrated ε = 0).
     if interpretation is not None:
@@ -780,6 +1013,9 @@ def _verify_patch_postconditions(
             RejectReason.VERIFICATION_FAILED,
             f"pixels changed outside the target halo at {diff}",
         )
+    margin_detail = margin_ink_changed_detail(pre_state, post_pixmap, margin_ink)
+    if margin_detail is not None:
+        return VerificationFailure(RejectReason.GROWTH_REGION_NOT_BLANK, margin_detail)
 
     # V0e — the mutated document still reopens.
     #
@@ -1347,6 +1583,41 @@ def _occupancy_failure(
     return None
 
 
+def _ink_beside_growth(
+    pre_state: PageState,
+    target_bbox: tuple[float, float, float, float],
+    verify_bbox: tuple[float, float, float, float],
+    region: tuple[int, int, int, int],
+    background_rgb: tuple[int, ...],
+    *,
+    skip_inside: bool = False,
+) -> list[tuple[int, int]] | None:
+    """The non-background pixels of ``region`` when ALL of them are beside the
+    text line (outside the verified box ACROSS the growth direction), else
+    ``None``.  ``skip_inside`` ignores the ones in the line instead."""
+    zone = _growth_zone_rect(target_bbox, verify_bbox)
+    if zone is None:
+        return None
+    along_x = (verify_bbox[2] - verify_bbox[0]) - (target_bbox[2] - target_bbox[0]) >= (
+        verify_bbox[3] - verify_bbox[1]
+    ) - (target_bbox[3] - target_bbox[1])
+    box = _bbox_pixels(verify_bbox)
+    low, high = (box[1], box[3]) if along_x else (box[0], box[2])
+    x0, y0, x1, y1 = region
+    found: list[tuple[int, int]] = []
+    for y in range(y0, y1 + 1):
+        for x in range(x0, x1 + 1):
+            rgb = _pixel_rgb_at(pre_state.pixmap_samples, pre_state.pixmap_meta, x, y)
+            if rgb == background_rgb:
+                continue
+            if low <= (y if along_x else x) <= high:
+                if skip_inside:
+                    continue
+                return None
+            found.append((x, y))
+    return found
+
+
 def _growth_probe_failure(
     pre_state: PageState,
     *,
@@ -1355,7 +1626,16 @@ def _growth_probe_failure(
     background_bbox: tuple[float, float, float, float] | None = None,
     page: fitz.Page | None,
     doc: fitz.Document | None,
+    margin_ink: list[tuple[int, int]] | None = None,
 ) -> _GrowthProbeFailure | None:
+    """Why the growth zone is not proven blank, or ``None``.
+
+    ``margin_ink`` (Tier 1 commit only) collects the pixels of foreign ink
+    that lie BESIDE the zone, in the halo above/below the text line, instead
+    of refusing on them: a rule 0.7 pt under the text is not in the way of
+    wider text.  The caller must then prove those pixels unchanged after the
+    patch.  Ink inside the zone, or past its forward end, still refuses.
+    """
     regions = growth_probe_regions(target_bbox, verify_bbox, pre_state.pixmap_meta)
     if not regions:
         return None
@@ -1397,6 +1677,13 @@ def _growth_probe_failure(
         )
 
     for region in regions:
+        if margin_ink is not None:
+            beside = _ink_beside_growth(
+                pre_state, target_bbox, verify_bbox, region, background_rgb
+            )
+            if beside is not None:
+                margin_ink.extend(beside)
+                continue
         if not _region_is_uniform_pixels(
             pre_state.pixmap_samples, pre_state.pixmap_meta, region, erode_px=0
         ):
@@ -1412,6 +1699,18 @@ def _growth_probe_failure(
                 "not the target's own background colour",
             )
 
+    if margin_ink:
+        # A rule beside the growth zone usually runs under the OLD text too, and
+        # the replacement may put a descender there: guard the whole line's
+        # margin.  Old ink of the target itself out there (a tight box) makes
+        # the edit refuse, as every edit beside such a rule used to.
+        line = _clamp_pixels(pre_state.pixmap_meta, _halo_pixels(verify_bbox))
+        margin_ink.extend(
+            _ink_beside_growth(
+                pre_state, target_bbox, verify_bbox, line, background_rgb, skip_inside=True
+            )
+            or ()
+        )
     return None
 
 
@@ -1571,6 +1870,7 @@ def verify_tier1_commit(
     except UnsupportedPageGeometryError as exc:
         return VerificationFailure(RejectReason.PAGE_GEOMETRY_UNSUPPORTED, str(exc))
 
+    margin_ink: list[tuple[int, int]] = []
     if prepared.has_ink_growth:
         if pre_state.growth_zone_glyphs > 0:
             return VerificationFailure(
@@ -1588,6 +1888,7 @@ def verify_tier1_commit(
             background_bbox=prepared.background_bbox_page,
             page=occupancy_page,
             doc=occupancy_doc,
+            margin_ink=margin_ink,
         )
         if probe_failure is not None:
             return VerificationFailure(
@@ -1605,11 +1906,15 @@ def verify_tier1_commit(
         reopen_probe=reopen_probe,
         cached_reopen_probe_ok=cached_reopen_probe_ok,
         observed=observed,
+        margin_ink=margin_ink,
     )
     if isinstance(result, VerificationFailure):
         return result
     if prepared.has_ink_growth:
-        return (*result, "growth_region_blank_pre_edit")
+        return (
+            *result,
+            "growth_margin_ink_unchanged" if margin_ink else "growth_region_blank_pre_edit",
+        )
     return result
 
 

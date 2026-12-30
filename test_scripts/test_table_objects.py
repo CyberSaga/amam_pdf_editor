@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 from model import table_objects
 from model.object_requests import DeleteObjectRequest
 from model.pdf_model import PDFModel
+from test_scripts import platform_marks
 
 TABLE = fitz.Rect(100, 200, 460, 320)
 
@@ -148,6 +149,7 @@ def _pump(ms: int = 200) -> None:
         time.sleep(0.01)
 
 
+@platform_marks.needs_contained_child
 def test_controller_table_delete_is_one_undo_step_and_objects_mode_offers_it(qapp, tmp_path, monkeypatch):
     from controller.pdf_controller import PDFController
     from test_scripts.qt_teardown import dispose_pdf_view

@@ -89,9 +89,10 @@ def _write_legacy_only_pdf(path: Path) -> Path:
     ``insert_text`` writes a SINGLE-item ``[<hex>] TJ``, which T16-4X S1
     admits — the three degrade/consent tests below would then commit at
     Tier 0 and never reach the legacy fallback whose behaviour they exist
-    to pin. Splitting the SAME hex codes across two array items keeps the
-    page ordinary (same glyphs, same origin, same font) and keeps the
-    refusal, now ``tj_multi_item_array``.
+    to pin.  Splitting the array across two items did the job until S4
+    admitted that too; a ``0`` kern BEFORE the SAME hex codes keeps the page
+    ordinary (same glyphs, same origin, same font) and is refused
+    ``tj_leading_kern_unproven``.
     """
     doc = fitz.open()
     try:
@@ -99,15 +100,10 @@ def _write_legacy_only_pdf(path: Path) -> Path:
         page.insert_text((72, 200), TARGET, fontname="helv", fontsize=12.0)
         xref = page.get_contents()[0]
 
-        def _split(match: "re.Match[bytes]") -> bytes:
-            digits = match.group(1)
-            cut = (len(digits) // 4) * 2 or 2
-            return b"[<" + digits[:cut] + b"> <" + digits[cut:] + b">] TJ"
-
         rewritten, count = re.subn(
-            rb"\[<([0-9A-Fa-f]+)>\]\s*TJ", _split, doc.xref_stream(xref)
+            rb"\[<([0-9A-Fa-f]+)>\]\s*TJ", rb"[0 <\1>] TJ", doc.xref_stream(xref)
         )
-        assert count == 1, f"expected one array TJ to split, found {count}"
+        assert count == 1, f"expected one array TJ to respell, found {count}"
         doc.update_stream(xref, rewritten)
         doc.save(str(path), garbage=0)
     finally:

@@ -41,6 +41,8 @@ TAIL_BYTES = 30_000_000
 AWAY_RE = re.compile(
     r"我(?:要|先|去)睡|要睡了|先睡了|去睡了|睡覺了|晚安|我要出門|先出門|我(?:要|先)離開|離開電腦|不在電腦|再叫我|叫醒我"
     r"|持續工作|繼續工作到"
+    r"|(?:到)?(?:晨報|明早|早上|天亮)[^。\n]{0,16}?(?:不要停|別停|不停|持續|繼續)"
+    r"|(?:不要|別)(?:在中途)?停下(?:來)?[^。\n]{0,16}?(?:直到|到)(?:晨報|明早|早上|天亮|\d{1,2}\s*點|\d{1,2}\s*[:：]\s*\d{2})"
     r"|\bgoing to (?:bed|sleep)\b|\bgood ?night\b|\bkeep working\b|\bwake me\b|\bi'?m (?:off|away)\b",
     re.I,
 )
@@ -109,6 +111,8 @@ def wake_clock(text: str) -> tuple[int, int] | None:
     """(hour, minute) the away message names for the call: the time nearest the call word, else the first one."""
     times = sorted(_times(text))
     if not times:
+        if "晨報" in text:
+            return (8, 0)
         return None
     call = CALL_RE.search(text)
     if call is None:

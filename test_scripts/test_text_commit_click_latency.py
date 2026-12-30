@@ -33,6 +33,8 @@ from model.text_commit.fonts import DocumentFontRegistry  # noqa: E402
 from model.text_commit.inspect import read_page_streams  # noqa: E402
 from model.text_commit.source_run import SourceRunResolver, group_page_runs  # noqa: E402
 
+pytestmark = pytest.mark.qt_serial  # GUI-stall 400 ms / rebind 600 ms budgets and 0.5x speedup ratios, under 10x headroom
+
 #: The fast path must take under this fraction of the pre-fix algorithm timed
 #: in the same process (grouping 0.17, fingerprint 0.09 measured).
 SPEEDUP_LIMIT = 0.5

@@ -82,12 +82,24 @@ def decide(state: dict | None, now: float, th: dict) -> str | None:
         pct = window.get("used_percentage")
         if isinstance(pct, (int, float)) and pct >= th[label]:
             age = (now - ts) / 60
+            if isinstance(resets_at, (int, float)) and resets_at > now:
+                # CronCreate, not ScheduleWakeup: that one clamps to 3600 s and the 7d reset is days away.
+                at = time.localtime(resets_at + 120)
+                if at.tm_min in (0, 30):  # a one-shot job on :00 or :30 can fire up to 90 s early
+                    at = time.localtime(resets_at + 180)
+                cron = f"{at.tm_min} {at.tm_hour} {at.tm_mday} {at.tm_mon} *"
+                wakeup_hint = (
+                    f'Before ending your turn, schedule the resume with CronCreate (cron "{cron}", '
+                    "recurring: false; it fires only while this session stays open) "
+                    "so gated work resumes automatically, or shrink to non-Agent foreground work that fits; "
+                )
+            else:
+                wakeup_hint = "Wait for the reset or shrink the work to what fits, or "
             return (
                 f"QUOTA BREAKER ({HOOK}): the {label} window is at {pct:.0f}% (limit {th[label]:.0f}%"
                 f"{_resets(window)}; statusline data {age:.0f} min old). A fan-out now ends in 429s, "
-                "and switching model afterwards invalidates the workflow cache. Wait for the reset, "
-                "shrink the work to what fits, or tell the owner; raise CLAUDE_QUOTA_BREAKER_"
-                f"{env_name} only with their say-so."
+                f"and switching model afterwards invalidates the workflow cache. {wakeup_hint}"
+                f"tell the owner; raise CLAUDE_QUOTA_BREAKER_{env_name} only with their say-so."
             )
     return None
 

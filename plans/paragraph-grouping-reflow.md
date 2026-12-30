@@ -530,7 +530,7 @@ text, masks) built by the model from the index, so the preview worker never read
    BEFORE a patch set exists, at binding or during planning, with zero mutation. This is the rule of
    the preview and tokenless paths; at Apply a refusal of the live re-plan is `PREVIEW_STALE` (C.7).
    (2) Terminal (nothing applied, the typed text stays in the editor, the chain does not continue):
-   `REFLOW_DOES_NOT_FIT`, `PREVIEW_STALE`, and `tier2r_commit_failed` = any failure once a Tier 2R patch
+   `REFLOW_DOES_NOT_FIT` (since 2026-12-28 Tier 0/1 may still answer it, never the rebuild: `plans/a2-decisions.md` 47), `PREVIEW_STALE`, and `tier2r_commit_failed` = any failure once a Tier 2R patch
    set exists (apply, verify C.6, rollback proof), with or without a token. The rebuild is not offered
    for them (S7: reason strings `reflow_does_not_fit` and `tier2r_commit_failed` join `_NOT_REBUILDABLE`,
    `view/text_edit_reasons.py:149-158`; `preview_stale` is there).
@@ -804,8 +804,8 @@ text, masks) built by the model from the index, so the preview worker never read
    Dialog (zh-TW; default and Esc = back to editing), opened by the Controller from the growth offer:
    a. 「把下方段落往下平移」 (only when the offer holds a shift token) -> `edit_text` with that token;
    b. 「退回繼續編輯」 -> nothing applied, editor stays; c. 「取消編輯」 -> nothing applied, editor closes.
-   `REFLOW_DOES_NOT_FIT` is terminal everywhere, tokenless callers included: it never continues to Tier
-   0/1 or to the consented rebuild.
+   `REFLOW_DOES_NOT_FIT` never continues to the consented rebuild, tokenless callers included. Since
+   2026-12-28 Tier 0/1 are asked first (`plans/a2-decisions.md` 47).
 5. Emit: one `PatchSet` on one stream; each splice replaces ONE whole rewritable body (`BT` to `ET`). Bodies
    with no touched atom are not spliced, so they and everything outside bodies stay byte-identical. A
    rewritten body is `BT`, a prologue, its runs in reading order, ` ET`; a body left with no atom is

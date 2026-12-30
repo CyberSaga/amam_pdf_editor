@@ -27,6 +27,12 @@ def _integer(value: object, minimum: int = 0) -> bool:
     return type(value) is int and value >= minimum
 
 
+def _box(value: object) -> bool:
+    """``[x0, y0, x1, y1]`` in device pixels of the page's raster, not empty."""
+    return (isinstance(value, list) and len(value) == 4 and all(_integer(v) for v in value)
+            and value[0] < value[2] and value[1] < value[3])
+
+
 def validate_header(header: object, body_len: int) -> None:
     if not isinstance(header, dict) or not isinstance(header.get("type"), str):
         raise ProtocolError("invalid frame header")
@@ -64,6 +70,10 @@ def validate_header(header: object, body_len: int) -> None:
                 or stride < w * n or body_len != stride * h
                 or body_len > MAX_IMAGE_BYTES):
             raise ProtocolError("invalid image layout")
+        if 'region' in header:
+            region = header['region']
+            if not _box(region) or (region[2] - region[0], region[3] - region[1]) != (w, h):
+                raise ProtocolError('invalid image region')
     elif kind == "load_path":
         if not all(_integer(header.get(k)) for k in ("size", "mtime_ns")):
             raise ProtocolError("invalid file identity")
@@ -81,6 +91,8 @@ def validate_header(header: object, body_len: int) -> None:
             intent = header['foreground_intent']
             if not isinstance(intent, str) or not 1 <= len(intent) <= 128:
                 raise ProtocolError('invalid foreground intent')
+        if 'view' in header and (header['kind'] != 'page' or not _box(header['view'])):
+            raise ProtocolError('invalid view')
         scale = header.get("scale")
         try:
             valid_scale = type(scale) in (int, float) and math.isfinite(scale) and scale > 0

@@ -21,6 +21,7 @@ import fitz
 
 from model import doc_bytes
 from model.edit_requests import StyleOverrides
+from model.text_commit import donor_fonts, tier2r
 from model.text_commit.dto import FontResourceAction, RejectReason
 from model.text_commit.evidence import ReplayEvidenceCache
 from model.text_commit.fonts import DocumentFontRegistry
@@ -37,6 +38,7 @@ from model.text_commit.patch import (
     apply_patchset,
     build_tier1_font_outcome,
 )
+from model.text_commit.paragraph_source import ParagraphBindTarget
 from model.text_commit.plan import PlanRejection, PreparedEdit, prepare_plan
 from model.text_commit.verify import (
     PreStateBaselineCache,
@@ -91,6 +93,12 @@ class PlanPreviewRequest:
     # picklable-plain across the QThread worker boundary like its
     # neighbors.
     whitespace_reconstructed: bool = False
+    # Tier 2R: the whole visual paragraph the editor holds and the editor's
+    # text of it; ``None`` = this edit is not a paragraph edit.
+    paragraph: ParagraphBindTarget | None = None
+    paragraph_text: str = ""
+    # The paragraph has no single-show target: only Tier 2R can answer.
+    paragraph_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,12 @@ class PlanPreviewResult:
     render_scale: float
     new_rect: tuple[float, float, float, float] | None = None
     prepared: PreparedEdit | None = None
+    # Tier 2R: the raster shows the whole re-set paragraph; the editor's box
+    # follows its height (an added line must be visible before Apply).
+    fits_box: bool = False
+    # Only with ``reflow_does_not_fit``: the proven candidate that makes room by
+    # moving the paragraphs below.  Never applied unless the user asks for it.
+    shift_token: str | None = None
 
 
 def _live_keep_round_trip(
@@ -260,6 +274,84 @@ class PlanPreviewRenderer:
         # lifetime; close() releases it with the session.
         self._evidence_cache = ReplayEvidenceCache()
         self._pre_state_baseline = PreStateBaselineCache()
+        self._paragraphs: tier2r.PageSession | None = None
+        self._paragraphs_broken = False
+
+    def _render_paragraph(
+        self, scratch: fitz.Document, request: PlanPreviewRequest
+    ) -> PlanPreviewResult | tier2r.Refusal:
+        """Tier 2R's answer to one keystroke: a proven raster, or why not."""
+        assert request.paragraph is not None
+        if not self._session.reopen_probe_ok:
+            return tier2r.Refusal(RejectReason.VERIFICATION_FAILED)
+        if self._paragraphs is None:
+            self._paragraphs = tier2r.PageSession(scratch, self._session.page_number)
+        prepared = self._paragraphs.prepare(request.paragraph, request.paragraph_text)
+        if isinstance(prepared, tier2r.Refusal):
+            return prepared
+        band = prepared.plan.band
+        pictures: list[tuple[fitz.Rect, bytes]] = []
+
+        def look(page: fitz.Page) -> None:
+            # The editor paints the raster from its own top left corner: the
+            # clip may only grow right and down, to show an added line.
+            clip = fitz.Rect(request.clip_rect)
+            if page.rotation == 0:
+                clip.x1, clip.y1 = max(clip.x1, band[2]), max(clip.y1, band[3])
+            clip &= page.rect
+            scale = float(request.render_scale)
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip)
+            pictures.append((clip, pixmap.tobytes("png")))
+
+        failure = self._paragraphs.prove(prepared, look)
+        if failure is not None:
+            logger.info("preview tier2r candidate refuted on scratch: %s", failure)
+            return tier2r.refuted_preview(failure)
+        clip, png_bytes = pictures[0]
+        return PlanPreviewResult(
+            session_key=request.session_key,
+            generation=request.generation,
+            plan_token=prepared.token,
+            reject_reason=None,
+            png_bytes=png_bytes,
+            clip_rect=(float(clip.x0), float(clip.y0), float(clip.x1), float(clip.y1)),
+            render_scale=request.render_scale,
+            new_rect=request.new_rect,
+            fits_box=True,
+        )
+
+    def _paragraph_answer(
+        self, request: PlanPreviewRequest
+    ) -> PlanPreviewResult | tier2r.Refusal | None:
+        """Tier 2R's answer; ``None`` = it was not asked, or it broke."""
+        if self._paragraphs_broken or request.paragraph is None:
+            return None
+        if not tier2r.takes(request.style_overrides, request.new_rect):
+            return None
+        try:
+            return self._render_paragraph(self._ensure_scratch()[0], request)
+        except Exception as exc:  # it must not take the one-line preview down
+            self._drop_paragraphs(exc)
+            return None
+
+    def _shift_token(self, request: PlanPreviewRequest) -> str | None:
+        """The proven candidate that makes room below, for the user to choose."""
+        assert request.paragraph is not None and self._paragraphs is not None
+        try:
+            shifted = self._paragraphs.prepare_shift(request.paragraph, request.paragraph_text)
+            if isinstance(shifted, tier2r.Refusal) or self._paragraphs.prove(shifted) is not None:
+                return None
+            return shifted.token
+        except Exception as exc:
+            self._drop_paragraphs(exc)
+            return None
+
+    def _drop_paragraphs(self, exc: Exception) -> None:
+        """No more Tier 2R in this session, and a new scratch: whatever raised
+        may have left its patch on the old one."""
+        logger.warning("paragraph preview failed: %s", type(exc).__name__)
+        self.close()
+        self._paragraphs_broken = True
 
     def _ensure_scratch(self) -> tuple[fitz.Document, DocumentFontRegistry]:
         if self._scratch is None:
@@ -268,30 +360,56 @@ class PlanPreviewRenderer:
         assert self._registry is not None
         return self._scratch, self._registry
 
+    @staticmethod
+    def _rejection(
+        request: PlanPreviewRequest, reason: str, *, shift_token: str | None = None
+    ) -> PlanPreviewResult:
+        # Mirror the commit path's ``_reconstruction_aware_reason``:
+        # a bare NO_MATCH claims the document lacks the text, which is
+        # only honest when ``target_text`` is a verbatim quotation. The
+        # controller flags a reconstructed target once per session, so
+        # the same condition relabels the same way here.
+        if reason == RejectReason.NO_MATCH and request.whitespace_reconstructed:
+            reason = RejectReason.TARGET_RECONSTRUCTION_UNVERIFIED
+        return PlanPreviewResult(
+            session_key=request.session_key,
+            generation=request.generation,
+            plan_token=None,
+            reject_reason=reason,
+            png_bytes=b"",
+            clip_rect=request.clip_rect,
+            render_scale=request.render_scale,
+            new_rect=request.new_rect,
+            shift_token=shift_token,
+        )
+
     def render(self, request: PlanPreviewRequest) -> PlanPreviewResult:
-        """Prepare, verify, splice, rasterize, revert on the scratch copy."""
+        """The tier order of the commit (``pdf_text_edit.edit_text``), on the scratch."""
+        answer = self._paragraph_answer(request)
+        if isinstance(answer, PlanPreviewResult):
+            return answer
+        if answer is not None:
+            logger.info("preview tier2r refused: %s", answer.reason)
+            if answer.one_line_may_answer:
+                shown = None if request.paragraph_only else self._render_show(request)
+                if shown is not None and shown.plan_token is not None:
+                    return shown
+                return self._rejection(
+                    request, answer.reason, shift_token=self._shift_token(request)
+                )
+            if answer.terminal:
+                return self._rejection(request, answer.reason)
+        if request.paragraph_only:
+            return self._rejection(
+                request, "preview_error" if self._paragraphs_broken else "target_unresolved"
+            )
+        return self._render_show(request)
+
+    def _render_show(self, request: PlanPreviewRequest) -> PlanPreviewResult:
+        """Tier 0/1: prepare, verify, splice, rasterize, revert on the scratch copy."""
 
         def _rejection(reason: str) -> PlanPreviewResult:
-            # Mirror the commit path's ``_reconstruction_aware_reason``:
-            # a bare NO_MATCH claims the document lacks the text, which is
-            # only honest when ``target_text`` is a verbatim quotation. The
-            # controller flags a reconstructed target once per session, so
-            # the same condition relabels the same way here.
-            if (
-                reason == RejectReason.NO_MATCH
-                and request.whitespace_reconstructed
-            ):
-                reason = RejectReason.TARGET_RECONSTRUCTION_UNVERIFIED
-            return PlanPreviewResult(
-                session_key=request.session_key,
-                generation=request.generation,
-                plan_token=None,
-                reject_reason=reason,
-                png_bytes=b"",
-                clip_rect=request.clip_rect,
-                render_scale=request.render_scale,
-                new_rect=request.new_rect,
-            )
+            return self._rejection(request, reason)
 
         scratch, registry = self._ensure_scratch()
         page = scratch[self._session.page_number]
@@ -396,6 +514,8 @@ class PlanPreviewRenderer:
             finally:
                 try:
                     applied.revert(scratch, compress=False)  # P3-C: see apply above
+                    if request.paragraph is not None:
+                        donor_fonts.settle(page)  # Tier 2R compares this page again
                 except BaseException:
                     self._pre_state_baseline.clear()
                     raise
@@ -419,6 +539,7 @@ class PlanPreviewRenderer:
     def close(self) -> None:
         self._pre_state_baseline.clear()
         self._evidence_cache.clear()
+        self._paragraphs = None
         if self._scratch is not None:
             self._scratch.close()
             self._scratch = None

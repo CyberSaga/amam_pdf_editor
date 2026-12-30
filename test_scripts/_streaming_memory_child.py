@@ -57,10 +57,19 @@ def _peak_rss_bytes() -> int:
             raise OSError(f"K32GetProcessMemoryInfo failed: {ctypes.get_last_error()}")
         return int(pmc.PeakWorkingSetSize)
 
+    if sys.platform.startswith("linux"):
+        # Not ``ru_maxrss``: Linux carries it over ``exec``, so this child
+        # would report the peak of the pytest process that launched it.
+        # ``VmHWM`` belongs to the new program's own memory.
+        for line in Path("/proc/self/status").read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+        raise OSError("no VmHWM in /proc/self/status")
+
     import resource
 
     ru_maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # Linux reports KiB, macOS reports bytes.
+    # macOS reports bytes, the other Unixes KiB.
     return int(ru_maxrss) if sys.platform == "darwin" else int(ru_maxrss) * 1024
 
 

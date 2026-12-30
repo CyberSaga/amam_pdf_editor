@@ -59,13 +59,19 @@ def _make_default_store() -> _SettingsLike:
     return QSettings(_ORG, _APP)
 
 
-def _migrate_legacy_settings(store: _SettingsLike) -> None:
+def _make_legacy_store() -> _SettingsLike:
+    """The store older builds wrote; only read, by the one-time migration.  A factory of its own so the test
+    suite can point it away from the user's real settings, as it does the default store (test_scripts/conftest.py)."""
     from PySide6.QtCore import QSettings
 
+    return QSettings(_LEGACY_ORG, _LEGACY_APP)
+
+
+def _migrate_legacy_settings(store: _SettingsLike) -> None:
     missing = [k for k in _MIGRATE_KEYS if store.value(k) is None]
     if not missing:
         return
-    legacy = QSettings(_LEGACY_ORG, _LEGACY_APP)
+    legacy = _make_legacy_store()
     migrated = False
     for key in missing:
         val = legacy.value(key)

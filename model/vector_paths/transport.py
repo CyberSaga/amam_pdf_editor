@@ -3,10 +3,12 @@
 The index is seven structured arrays plus a few scalars.  The child writes ONE ``numpy.save`` file
 (``allow_pickle=False``) holding a flat ``uint8`` array::
 
-    [8-byte little-endian length N][N bytes of UTF-8 JSON metadata][paths][cubics][segments][blocks][streams][dots][pens][pen_id]
+    [8-byte little-endian length N][N bytes of UTF-8 JSON metadata][paths][cubics][segments][blocks][streams][dots][pens][pen_id][paints][paint_id][clips]
 
 The metadata carries the vector index schema, row counts, ``indexed_end``, ``stopped_at_inline_image``, the frame, the hex
-stream digests, ``nbytes``, the per-block resource pairs (hex) and the scanner that produced the tables.
+stream digests, ``nbytes``, the per-block resource pairs (hex), the scanner that produced the tables, and (schema 4, B7 6c)
+the ExtGState table the scan read as sorted rows with its ``extgstate_digest``: the loader recomputes the digest from the
+rows and refuses a mismatch, so the loaded index carries the same immutable snapshot the scan used.
 
 The file comes from a child that may be damaged or hostile, so ``load_index`` never lets the file size
 the allocation: it opens the file ONCE, requires a regular file, parses the NPY header itself
@@ -29,6 +31,7 @@ from io import BufferedReader
 
 import numpy as np
 
+from model.vector_paths.extgstate import table_digest, table_from_rows, table_rows
 from model.vector_paths.scan import (
     _BLOCK_DT,
     _CUBIC_DT,
@@ -38,7 +41,13 @@ from model.vector_paths.scan import (
     _STREAM_DT,
     _PEN_DT,
     _PEN_ID_DT,
+    _PAINT_DT,
+    _PAINT_ID_DT,
+    _CLIP_DT,
+    _NAN32_BITS,
+    CLIP_UNKNOWN,
     MAX_DASH,
+    PathFlag,
     VectorIndex,
 )
 
@@ -51,9 +60,15 @@ _TABLES = (
     ("dots", _DOT_DT),
     ("pens", _PEN_DT),
     ("pen_id", _PEN_ID_DT),
+    ("paints", _PAINT_DT),
+    ("paint_id", _PAINT_ID_DT),
+    ("clips", _CLIP_DT),
 )
-_PEN_TABLES = frozenset({"pens", "pen_id"})  # outside ``nbytes`` (the base-table contract); counted as resident memory
-_INDEX_SCHEMA = 3  # B7 P1 (D7): the pen table and one int32 pen id per row replace schema 2's per-row pen columns
+# outside ``nbytes`` (the base-table contract); counted as resident memory
+_PEN_TABLES = frozenset({"pens", "pen_id", "paints", "paint_id", "clips"})
+# B7 P1 (D7) schema 3: the pen table and one int32 pen id per row; B7 6c (D38) schema 4: + the paint table, one int32 paint
+# id per row and the ExtGState table rows with their digest; lane A5 schema 5: + the clip table
+_INDEX_SCHEMA = 5
 #: the largest flat ``uint8`` payload the GUI process agrees to read from a child (tables + metadata)
 MAX_PAYLOAD_BYTES = 512 * 1024 * 1024
 #: the largest JSON metadata block (digests and block resources) the GUI process parses
@@ -75,6 +90,8 @@ def save_index(index: VectorIndex, path: str | Path) -> None:
         "block_resources": [[[op.hex(), name.hex()] for op, name in block] for block in index.block_resources],
         "scanner": str(index.scanner),
         "accelerated": bool(index.accelerated),
+        "extgstate": table_rows(index.extgstate),
+        "extgstate_digest": bytes(index.extgstate_digest).hex(),
     }
     head = json.dumps(meta).encode("utf-8")
     parts = [np.frombuffer(len(head).to_bytes(8, "little") + head, dtype=np.uint8)]
@@ -170,6 +187,8 @@ def _read(handle: BufferedReader, file_size: int) -> VectorIndex:
         expected += count * dtype.itemsize
     if counts["pen_id"] != counts["paths"]:
         raise ValueError("pen id count does not match the path count")
+    if counts["paint_id"] != counts["paths"]:
+        raise ValueError("paint id count does not match the path count")
     if expected != payload:
         raise ValueError("table sizes do not match the file")
     indexed_end, stopped, nbytes = meta["indexed_end"], meta["stopped"], meta["nbytes"]
@@ -195,6 +214,10 @@ def _read(handle: BufferedReader, file_size: int) -> VectorIndex:
     resources = tuple(
         tuple((bytes.fromhex(op), bytes.fromhex(name)) for op, name in block) for block in resources_raw
     )
+    extgstate = table_from_rows(meta.get("extgstate"))  # ValueError for a missing, malformed, unsorted or repeated row
+    digest_text = meta.get("extgstate_digest")
+    if type(digest_text) is not str or table_digest(extgstate).hex() != digest_text:
+        raise ValueError("the ExtGState digest does not match the table rows")
     # Everything that can be checked without the tables has passed: only now is memory allocated, one
     # table at a time, read straight from the file.
     tables: dict[str, np.ndarray] = {}
@@ -206,8 +229,44 @@ def _read(handle: BufferedReader, file_size: int) -> VectorIndex:
     return VectorIndex(
         tables["paths"], tables["cubics"], tables["segments"], tables["blocks"], tables["streams"],
         indexed_end, stopped, tuple(float(v) for v in frame), digests, nbytes, resources,  # type: ignore[arg-type]
-        scanner, accelerated, tables["dots"], tables["pens"], tables["pen_id"],
+        scanner, accelerated, tables["dots"], tables["pens"], tables["pen_id"], tables["paints"], tables["paint_id"],
+        extgstate, bytes.fromhex(digest_text), tables["clips"],
     )
+
+
+def _validate_clips(clips: np.ndarray, paths: np.ndarray) -> None:
+    """The clip table a scan writes: exactly the CLIPPED rows, in order, each naming an earlier path that sets a clip (or
+    ``CLIP_UNKNOWN``) and a reach that is not negative.  A move trusts it, so a forged reference is refused here."""
+    flags = paths["flags"].astype(np.int64)
+    if not np.array_equal(clips["path"], np.flatnonzero((flags & int(PathFlag.CLIPPED)) != 0)):
+        raise ValueError("the clip table does not list the clipped paths")
+    by = clips["by"].astype(np.int64)
+    named = by != CLIP_UNKNOWN
+    if (by[named] < 0).any() or (by >= clips["path"]).any() or not (flags[by[named]] & int(PathFlag.SETS_CLIP)).all():
+        raise ValueError("a clip table row names no earlier clip setter")
+    if not (clips["spike"] >= 0).all():  # NaN fails too
+        raise ValueError("bad pen reach in the clip table")
+
+
+def _validate_paints(paints: np.ndarray, paint_id: np.ndarray) -> None:
+    """The canonical paint table a scan writes (6c, C-2): each alpha the one NaN bit pattern or finite in [0, 1] (no
+    -0.0), every row has a paint id, every paint used, ids in first-use order, no repeated row."""
+    bits = paints.view(np.uint32).reshape(-1) if len(paints) else np.zeros(0, np.uint32)
+    values = bits.view(np.float32)
+    with np.errstate(invalid="ignore"):
+        nan = np.isnan(values)
+        bad = (nan & (bits != _NAN32_BITS)) | (~nan & ~((values >= 0) & (values <= 1))) | (bits == 0x80000000)
+    if bad.any():
+        raise ValueError("bad paint table")
+    if (paint_id < 0).any() or (paint_id >= len(paints)).any():
+        raise ValueError("paint id outside the paint table")
+    ids, first = np.unique(paint_id, return_index=True)
+    if not np.array_equal(ids, np.arange(len(paints))) or (np.diff(first) <= 0).any():
+        raise ValueError("paint table is not in first-use order")
+    raw = paints.tobytes()
+    size = paints.dtype.itemsize
+    if len({raw[k : k + size] for k in range(0, len(raw), size)}) != len(paints):
+        raise ValueError("paint table has a repeated paint")
 
 
 def _validate_pens(pens: np.ndarray, pen_id: np.ndarray) -> None:
@@ -246,6 +305,8 @@ def _validate(tables: dict[str, np.ndarray], indexed_end: int, nbytes: int, dige
     if nbytes != sum(int(table.nbytes) for name, table in tables.items() if name not in _PEN_TABLES):
         raise ValueError("nbytes does not match the tables")
     _validate_pens(tables["pens"], tables["pen_id"])
+    _validate_paints(tables["paints"], tables["paint_id"])
+    _validate_clips(tables["clips"], paths)
     if digest_count != len(streams):
         raise ValueError("digest count does not match the stream count")
 

@@ -371,14 +371,18 @@ def test_two_tabs_one_compacted_one_file_backed(tmp_path) -> None:
 # ---------------------------------------------------------------- bounds and fallbacks
 
 
-def test_a_file_above_the_size_cap_is_not_compacted_and_walked_only_once(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("vector_edit", ["1", "0"])
+def test_a_file_above_the_size_cap_is_not_compacted_and_walked_only_once(tmp_path, monkeypatch, vector_edit) -> None:
     """Above the compaction size cap nothing is compacted.  Since OD-FS1-READALL
     the open reads every object once anyway (lazy-damage repair at open, own
-    slot cap ``MAX_READ_ALL_SLOTS``); the compaction census adds no second walk."""
+    slot cap ``MAX_READ_ALL_SLOTS``); the compaction census adds no second walk.
+    While vector editing is on (the default) the open-time graphics-state capture
+    (B7 D42) reads each PAGE object once more, and nothing else."""
     from collections import Counter
 
     from model import xref_compaction
 
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", vector_edit)
     path = _make_pdf(tmp_path / "grown.pdf", free=2 * MIN_FREE_SLOTS)
     length = _file_stats(path)[0]
     monkeypatch.setattr(xref_compaction, "MAX_FILE_BYTES", path.stat().st_size - 1)
@@ -387,7 +391,9 @@ def test_a_file_above_the_size_cap_is_not_compacted_and_walked_only_once(tmp_pat
     try:
         assert PDFModel._backing_file(model.doc) == path.resolve()
         assert model.doc.xref_length() == length
-        assert Counter(probes) == Counter(range(1, length)), "one read-all walk, no census walk"
+        at_open = Counter(probes)
+        captured = [model.doc.page_xref(i) for i in range(len(model.doc))] if vector_edit == "1" else []
+        assert at_open == Counter(range(1, length)) + Counter(captured), "one read-all walk, no census walk"
     finally:
         model.close()
 

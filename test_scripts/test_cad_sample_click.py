@@ -30,6 +30,8 @@ from utils import object_probe_platform
 from test_scripts import gui_stall_probe
 from test_scripts.gui_stall_probe import CombinedAnswerWatch, run_gesture
 
+pytestmark = pytest.mark.qt_serial  # asserts GUI heartbeat gaps <= 100 ms on a CAD page click
+
 LIMIT_MS = 100.0
 SAMPLE = Path(__file__).resolve().parent.parent / "test_files" / "cad_vector" / "before.pdf"
 

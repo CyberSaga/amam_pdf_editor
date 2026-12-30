@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import importlib
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import fitz
 
+from model.ocr_history import OcrStore
 from utils.render_limits import safe_render_scale
 
 from .base import ToolExtension
@@ -234,6 +235,46 @@ def _pixel_to_page(pix: fitz.Pixmap, scale: float) -> tuple[float, float, float]
 class OcrTool(ToolExtension):
     def __init__(self, model: PDFModel) -> None:
         self._model = model
+        self._stores: dict[str | None, OcrStore] = {}
+
+    # -- accepted OCR text per page (A4): kept per session, outside the undo history (``model.ocr_history``) --
+
+    def store(self, session_id: str | None = None) -> OcrStore:
+        """The OCR state of ``session_id`` (default: the active session)."""
+        if session_id is None:
+            session_id = self._model.get_active_session_id()
+        return self._stores.setdefault(session_id, OcrStore())
+
+    def on_session_open(self, session_id: str, doc: fitz.Document) -> None:
+        store = self._stores[session_id] = OcrStore()
+        store.seed(len(doc))
+
+    def on_session_close(self, session_id: str) -> None:
+        self._stores.pop(session_id, None)
+
+    def on_session_saved(self, session_id: str) -> None:
+        self.store(session_id).mark_saved()
+
+    def has_unsaved_changes(self, session_id: str) -> bool:
+        store = self._stores.get(session_id)
+        return store is not None and store.dirty
+
+    def on_pages_restructured(self, session_id: str, origins: Sequence[int | None], old_count: int) -> None:
+        self.store(session_id).restructure(origins, old_count)
+
+    def capture_page_state(self, session_id: str) -> object | None:
+        doc = self._active_doc(session_id)
+        store = self.store(session_id)
+        if doc is not None:
+            store.fit(len(doc))
+        return store.page_ids
+
+    def restore_page_state(self, session_id: str, state: object | None) -> None:
+        doc = self._active_doc(session_id)
+        self.store(session_id).adopt_ids(state, None if doc is None else len(doc))
+
+    def _active_doc(self, session_id: str) -> fitz.Document | None:
+        return self._model.doc if session_id == self._model.get_active_session_id() else None
 
     def availability(self) -> OcrAvailability:
         ok, reason = _check_surya_import()

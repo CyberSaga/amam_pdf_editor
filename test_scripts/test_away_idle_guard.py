@@ -74,6 +74,7 @@ def _now(dt: datetime) -> float:
         ("明早七點叫我，不要用到 16:09 的檔", (7, 0)),  # the time nearest the call word wins
         ("晚上十二點叫我", (0, 0)),
         ("凌晨一點叫我", (1, 0)),
+        ("到晨報之前都不要停下來", (8, 0)),
     ],
 )
 def test_the_wake_clock_is_read_from_the_away_message(text, clock):
@@ -105,6 +106,12 @@ def test_a_follow_up_instruction_keeps_the_window_and_a_later_message_closes_it(
 def test_the_window_ends_at_the_wake_time():
     records = _night(_cron("1 7 8 12 *", NIGHT + timedelta(minutes=1)))
     assert guard.decide("沒有檢查段落", records, _now(datetime(2026, 12, 8, 7, 5))) is None
+
+
+def test_morning_report_phrase_opens_an_away_window():
+    records = [_user("到晨報之前都不要停下來", NIGHT)]
+    reason = guard.decide("沒有檢查段落", records, _now(NIGHT + timedelta(hours=2)))
+    assert reason is not None and "收工檢查" in reason
 
 
 # --------------------------------------------------------------------------- the closing check

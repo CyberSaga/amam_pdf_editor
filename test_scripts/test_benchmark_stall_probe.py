@@ -21,6 +21,8 @@ if str(ROOT) not in sys.path:
 
 from scripts import benchmark_ui_perf as bench  # noqa: E402
 
+pytestmark = pytest.mark.qt_serial  # asserts an idle 5 ms heartbeat's p95 gap < 20 ms
+
 
 def _spin(app, seconds: float) -> None:
     end = time.perf_counter() + seconds

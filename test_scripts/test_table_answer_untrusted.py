@@ -11,6 +11,8 @@ import pytest
 from model import table_objects
 from test_scripts.test_object_probe import TABLE_RECT, StubRunner, _complete, _coordinator, model  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 NAN = float("nan")
 INF = float("inf")
 

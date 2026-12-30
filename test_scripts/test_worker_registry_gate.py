@@ -10,6 +10,8 @@ import pytest
 
 from controller.worker_registry import WorkerRegistry
 
+pytestmark = pytest.mark.qt_serial  # asserts the GUI loop never stalls for 0.3 s while workers run
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _DEFERRED_DELETE = 52  # QEvent.Type.DeferredDelete
 

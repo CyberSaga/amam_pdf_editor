@@ -12,6 +12,8 @@ import pytest
 from model import table_objects
 from model.pdf_model import PDFModel
 
+pytestmark = pytest.mark.usefixtures("contained_probe_assumed")
+
 _PROBE = (
     Path(__file__).resolve().parent.parent
     / "plans"

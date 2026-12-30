@@ -10,6 +10,8 @@ import fitz
 import pytest
 from PySide6.QtCore import Qt
 
+pytestmark = pytest.mark.qt_serial  # real modal loops closed by 100-500 ms timers; a hand-off then takes up to two 150 ms retries
+
 
 class TestForwardedCliFocus:
     """When a PDF is forwarded via CLI to an existing instance, the graphics_view
@@ -122,6 +124,13 @@ def _pump_events(ms: int = 150) -> None:
         time.sleep(0.01)
 
 
+def _pump_until(done, seconds: float = 10.0) -> None:
+    """Let the window work until ``done()``; the caller asserts."""
+    end = time.monotonic() + seconds
+    while not done() and time.monotonic() < end:
+        _pump_events(20)
+
+
 def _active_name(model) -> str:
     sid = model.get_active_session_id()
     return model.get_session_meta(sid)["display_name"] if sid else ""
@@ -200,7 +209,7 @@ class TestForwardedCliWaitsForModal:
         assert _pdf_text(target) == "AAAA page 1"
         assert Path(model.get_session_meta(sid_a)["saved_path"]) == target
         # The hand-off is not lost: it opens (and activates) once the dialog is gone.
-        _pump_events(600)
+        _pump_until(lambda: _active_name(model) == "B.pdf")
         assert len(model.session_ids) == 2
         assert _active_name(model) == "B.pdf"
         assert _pdf_text(b) == "BBBB page 1"
@@ -229,10 +238,40 @@ class TestForwardedCliWaitsForModal:
         assert seen == {"active": "A.pdf", "sessions": 1}
         assert len(model.session_ids) == 1
 
-        _pump_events(600)
+        _pump_until(lambda: _active_name(model) == "C.pdf")
         names = [model.get_session_meta(sid)["display_name"] for sid in model.session_ids]
         assert names == ["A.pdf", "B.pdf", "C.pdf"]
         assert _active_name(model) == "C.pdf"
+
+    @pytest.mark.real_modal
+    @pytest.mark.parametrize("arrival", ["earlier", "last_moment"])
+    def test_a_dialog_that_just_closed_still_holds_the_hand_off_until_its_caller_resumes(
+        self, real_mvc, tmp_path, arrival
+    ):
+        """``accept()`` hides the dialog, but its nested loop may still run timers that are due before
+        ``exec()`` returns (a loaded machine; seen on the Ubuntu CI leg)."""
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QDialog
+
+        model, view, controller = real_mvc
+        controller.open_pdf(str(_make_pdf(tmp_path / "A.pdf", "AAAA")))
+        _pump_events()
+        b = str(_make_pdf(tmp_path / "B.pdf", "BBBB"))
+        dialog = QDialog(view)
+
+        def close_with_timers_due() -> None:
+            if arrival == "last_moment":
+                controller.handle_forwarded_cli([b])
+            dialog.accept()
+            controller._drain_deferred_session_activations()  # a timer due in the same pass
+
+        if arrival == "earlier":
+            QTimer.singleShot(20, lambda: controller.handle_forwarded_cli([b]))
+        QTimer.singleShot(100, close_with_timers_due)
+        dialog.exec()
+        assert _active_name(model) == "A.pdf" and len(model.session_ids) == 1
+        _pump_until(lambda: _active_name(model) == "B.pdf")
+        assert _active_name(model) == "B.pdf"
 
     def test_forwarded_open_without_a_modal_still_opens_on_next_turn(self, real_mvc, tmp_path):
         model, _view, controller = real_mvc

@@ -88,6 +88,17 @@ def test_page_image_credit_is_returned_after_consumer(qapp):
     assert order == [('applied', token), ('consumed', token)]
 
 
+def _wait_until(predicate, timeout_ms: int = 2000) -> bool:
+    """Poll the event loop until predicate() holds; a fixed wait races CPU contention from concurrent children."""
+    from PySide6.QtTest import QTest
+
+    for _ in range(timeout_ms // 10):
+        if predicate():
+            return True
+        QTest.qWait(10)
+    return predicate()
+
+
 def test_capacity_defers_page_without_selecting_thread(qapp):
     from PySide6.QtTest import QTest
 
@@ -98,7 +109,11 @@ def test_capacity_defers_page_without_selecting_thread(qapp):
         identity_matches=lambda ident: True, backend=backend, owner='owner')
     token = request(coordinator)
     backend.job_done.emit(token, JobOutcome('capacity'))
-    QTest.qWait(130)
+    # The retry is a 100 ms timer (Windows fires it 100-131 ms after arming, later under contention): check it
+    # is deferred, then wait for it, as test_thumbnail_process does.
+    QTest.qWait(50)  # not-yet check: the 100 ms retry timer cannot have fired
+    assert [job.job_id for job in backend.jobs] == [token]
+    assert _wait_until(lambda: len(backend.jobs) == 2)
     assert [job.job_id for job in backend.jobs] == [token, token]
     assert backend.metrics['fallbacks'] == 0
     coordinator.cancel()

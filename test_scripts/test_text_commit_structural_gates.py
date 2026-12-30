@@ -59,10 +59,10 @@ _NOMINAL: dict[str, object] = {
     "origin_reliable": True,  # inspect.py G6 -> UNTRACKED_ADVANCE
     "in_bt": True,  # inspect.py G5 -> UNSUPPORTED_TEXT_STATE
     "trm_uniform_scaled": True,  # inspect.py G7 -> trm_* admission (Task 13 P2)
-    # A single-item "TJ"/"array" is equally admissible since T16-4X S1, and
-    # a multi-item one refuses TJ_MULTI_ITEM_ARRAY; the TJ fixtures below
-    # therefore declare BOTH fields off-nominal rather than widening this
-    # isolation reference, which exists to pin one admitted shape.
+    # A "TJ"/"array" is equally admissible (one item since T16-4X S1, any
+    # number since S4); the TJ fixtures below therefore declare BOTH fields
+    # off-nominal rather than widening this isolation reference, which
+    # exists to pin one admitted shape.
     "operator": "Tj",  # plan.py    -> NOT_SINGLE_LITERAL_TJ
     # "hex" is equally admissible since 2026-08-01; every fixture here is
     # literal, so one nominal value still suffices.
@@ -202,13 +202,12 @@ def test_planner_rejects_marked_content_target():
     """G1: a Tj inside a NON-admissible wrapper is not patchable in place.
 
     Task 13 P1 replaced the blanket UNSUPPORTED_TEXT_STATE refusal with
-    the taxonomy admission: this /P <</MCID 0>> wrapper is structure
-    content, so the gate still refuses — now with its own stable code
-    (the admissible pure-/OC-layer path is pinned in
-    test_text_commit_mc_admission.py).
+    the taxonomy admission: this wrapper replaces the text it encloses, so
+    the gate refuses with its own stable code (admissible wrappers are pinned
+    in test_text_commit_mc_admission.py and .._mc_struct_admission.py).
     """
     doc = _stream_doc(
-        b"/P <</MCID 0>> BDC BT /F1 12 Tf 72 700 Td ("
+        b"/P <</MCID 0/ActualText (x)>> BDC BT /F1 12 Tf 72 700 Td ("
         + TARGET.encode()
         + b") Tj ET EMC"
     )
@@ -219,7 +218,7 @@ def test_planner_rejects_marked_content_target():
     rejection = _plan(doc)
     assert isinstance(rejection, PlanRejection), rejection
     assert rejection.reason == RejectReason.MC_WRAPPER_NOT_PURE_LAYER
-    assert "struct_content" in rejection.detail
+    assert "actual_text" in rejection.detail
     doc.close()
 
     _assert_control_plans_cleanly(
@@ -260,28 +259,20 @@ def test_single_item_tj_array_reaches_the_gates_behind_the_operator_gate():
     doc.close()
 
 
-def test_multi_item_tj_array_is_refused_with_its_own_code():
-    """A second string item means kerns between items that a single-item
-    splice cannot compensate — S4's problem, and a DISTINCT gate, so it
-    gets its own code rather than reusing ``NOT_SINGLE_LITERAL_TJ``."""
-    doc = _stream_doc(_tj_stream(b"(Price ) (2024)"))
-    before = document_object_snapshot(doc)
+def test_multi_item_tj_array_splices_only_the_item_the_edit_touches():
+    """S4 (re-pinned 2026-12-24, was ``tj_multi_item_array``): the edit
+    changes the second item alone, so the first item and the kern are not
+    even part of the splice."""
+    doc = _stream_doc(_tj_stream(b"(Price ) -20 (2024)"))
     show = _target_show(doc)
     assert show.array_item_count == 2
 
-    rejection = _plan(doc)
-    assert isinstance(rejection, PlanRejection), rejection
-    assert rejection.reason == RejectReason.TJ_MULTI_ITEM_ARRAY
-    assert "2" in rejection.detail
-    assert document_object_snapshot(doc) == before
+    prepared = _plan(doc)
+    assert isinstance(prepared, PreparedEdit), prepared
+    stream = doc.xref_stream(doc[0].get_contents()[0])
+    assert stream[prepared.replacement.start : prepared.replacement.end] == b"(2024)"
+    assert prepared.replacement.replacement_bytes == b"(2025)"
     doc.close()
-
-    # Positive control: the same fixture with the second item removed is a
-    # Tier 0 candidate (``_assert_control_plans_cleanly`` cannot be reused —
-    # its isolation guard still calls ``Tj`` the only nominal operator).
-    control = _stream_doc(_tj_stream(b"(" + TARGET.encode() + b")"))
-    assert isinstance(_plan(control), PreparedEdit)
-    control.close()
 
 
 def test_leading_kern_single_item_tj_is_refused():
@@ -488,12 +479,12 @@ def test_positive_hscale_does_not_mask_shared_content_stream_gate() -> None:
     doc.close()
 
 
-def test_positive_hscale_does_not_mask_multi_item_tj_gate() -> None:
-    """Re-pinned (T16-4X S1): the code was ``NOT_SINGLE_LITERAL_TJ`` until
-    the multi-item array got its own gate.  What this test pins is
-    unchanged — an admitted ``Tz`` must not swallow the operator gate."""
+def test_positive_hscale_does_not_mask_the_tj_array_gate() -> None:
+    """Re-pinned (T16-4X S4): the shape was a plain multi-item array, which
+    is admitted now.  What this test pins is unchanged — an admitted ``Tz``
+    must not swallow the operator gate, here its leading-kern refusal."""
     doc = _stream_doc(
-        b"BT /F1 12 Tf 80 Tz 72 700 Td [(Price ) (2024)] TJ ET"
+        b"BT /F1 12 Tf 80 Tz 72 700 Td [-30 (Price ) (2024)] TJ ET"
     )
     show = _target_show(doc)
     assert show.hscale == 80.0
@@ -504,8 +495,8 @@ def test_positive_hscale_does_not_mask_multi_item_tj_gate() -> None:
     rejection = _plan(doc)
 
     assert isinstance(rejection, PlanRejection), rejection
-    assert rejection.reason == RejectReason.TJ_MULTI_ITEM_ARRAY
-    assert "2 string items" in rejection.detail
+    assert rejection.reason == RejectReason.TJ_LEADING_KERN_UNPROVEN
+    assert "kern" in rejection.detail
     doc.close()
 
 
@@ -1034,7 +1025,7 @@ def test_reject_reason_growth_outside_page_constant_exists():
     [
         ("render_mode_2", b"BT /F1 12 Tf 2 Tr 72 700 Td (" + TARGET.encode()
          + b") Tj ET"),
-        ("array_tj", b"BT /F1 12 Tf 72 700 Td [(Price ) (2024)] TJ ET"),
+        ("array_tj", b"BT /F1 12 Tf 72 700 Td [0 (Price ) (2024)] TJ ET"),  # a kern before the text
     ],
 )
 def test_tier0_show_gate_is_the_classifier_ladder(label, stream):

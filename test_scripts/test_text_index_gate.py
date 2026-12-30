@@ -21,6 +21,7 @@ from model.text_block import extract_page_entry, page_entry_to_json
 from test_scripts.qt_teardown import dispose_pdf_view
 from test_scripts.test_frame_key_revision import (  # noqa: F401  (the fixtures are used by name)
     _OPS,
+    _ocr,
     _ocr_with_failing_rebuild,
     _overwrite_form_stream,
     form_model,
@@ -612,8 +613,9 @@ def test_a_form_stream_overwrite_drops_the_answer(form_model):  # noqa: F811
     assert _run_class_check(form_model, [("form overwrite", _overwrite_form_stream)]) == ["dropped"]
 
 
-def test_a_failed_ocr_write_drops_the_answer(grid_model):  # noqa: F811
-    assert _run_class_check(grid_model, [("ocr, index rebuild fails", _ocr_with_failing_rebuild)]) == ["dropped"]
+def test_a_written_ocr_drops_the_answer_and_a_failed_one_changes_nothing(grid_model):  # noqa: F811
+    ops = [("ocr, index rebuild fails", _ocr_with_failing_rebuild), ("ocr", _ocr), ("again, fails", _ocr_with_failing_rebuild)]
+    assert _run_class_check(grid_model, ops) == ["ready", "dropped", "ready"]  # a failed write is taken back whole (A4)
 
 
 def test_undo_after_a_save_drops_the_answer(table_model, tmp_path):  # noqa: F811

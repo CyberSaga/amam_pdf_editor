@@ -22,11 +22,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from model.edit_commands import CommandManager, SnapshotCommand  # noqa: E402
 from model.object_op_refusal import ObjectOpRefusal  # noqa: E402
-from model.object_requests import VectorSelectionQuery  # noqa: E402
+from model.object_requests import OcrTextHit, VectorSelectionQuery  # noqa: E402
 from model.pdf_model import PDFModel  # noqa: E402
 from model.vector_paths import commit_state as cs  # noqa: E402
 from model.vector_paths.edit import plan_delete  # noqa: E402
 from model.vector_paths.scan import scan_page  # noqa: E402
+from scripts import pytest_write_guard  # noqa: E402
 from model.write_gate import (  # noqa: E402
     GATED_MODEL_METHODS,
     GATED_TOOL_METHODS,
@@ -54,7 +55,7 @@ def _model(tmp_path: Path, pages: int = 2) -> PDFModel:
     doc.close()
     model = PDFModel()
     model.open_pdf(str(path))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -174,6 +175,8 @@ REFUSAL_CALLS = {
     "apply_pending_redactions": lambda m: m.apply_pending_redactions(),
     "save_as": lambda m: m.save_as(str(m.saved_path or "x.pdf") + ".out.pdf"),
     "apply_ocr_spans": lambda m: m.apply_ocr_spans(1, [SPAN]),
+    "clear_ocr_layer": lambda m: m.clear_ocr_layer(1),
+    "rewrite_ocr_text": lambda m: m.rewrite_ocr_text(OcrTextHit(1, 0, "", "x", fitz.Rect()), "y"),
 }
 
 
@@ -325,7 +328,7 @@ def test_same_token_different_mask_is_refused_before_write(tmp_path):
     assert model._live_vector_selection() is not None  # the user's selection survives; re-plan is allowed
 
 
-def test_write_transaction_defers_ocr_until_after_the_history_record_and_undo_drops_it(tmp_path):
+def test_write_transaction_defers_ocr_until_after_the_history_record_and_undo_keeps_it(tmp_path):
     model = _model(tmp_path)
     token, plan = _select_second(model)
     applied_hook: list[int] = []
@@ -345,10 +348,11 @@ def test_write_transaction_defers_ocr_until_after_the_history_record_and_undo_dr
     assert "hello ocr" in _text(model)
     assert fitz.open("pdf", after)[0].get_text().strip() == ""  # the recorded after-state has no OCR
     assert model.command_manager.undo()
-    assert _text(model) == ""  # plan A: undo drops an OCR layer written after the snapshot
+    assert _text(model).split() == ["hello", "ocr"]  # A4: undo moves the edit only; the OCR text stays, once
     assert b"150 160 40 40 re f" in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())
     assert model.command_manager.redo()
-    assert _text(model) == ""  # and redo does not bring it back
+    assert _text(model).split() == ["hello", "ocr"]
+    assert b"150 160 40 40 re f" not in b"".join(model.doc.xref_stream(x) for x in model.doc[0].get_contents())
 
 
 def test_a_failed_transaction_that_recovered_still_writes_the_ocr_page_that_arrived_meanwhile(tmp_path):
@@ -594,6 +598,8 @@ def test_record_with_the_lease_is_the_publish_that_allows_the_drain(tmp_path):
 
 def test_a_direct_submit_never_jumps_ahead_of_queued_pages(tmp_path):
     model = _model(tmp_path)
+    written: list[str] = []
+    model.on_ocr_applied = lambda: written.append(_text(model).strip())
     first = SimpleNamespace(bbox=(20.0, 20.0, 120.0, 40.0), text="first page-one", confidence=90.0)
     second = SimpleNamespace(bbox=(20.0, 60.0, 120.0, 80.0), text="second page-one", confidence=90.0)
     lease = model.write_gate.begin("x", model.get_active_session_id())
@@ -601,8 +607,8 @@ def test_a_direct_submit_never_jumps_ahead_of_queued_pages(tmp_path):
     lease.release()
     outcome = model.submit_ocr_page(1, [second])  # arrives after release, before the queue was drained
     assert isinstance(outcome, Applied) and model.pending_ocr_count == 0
-    text = _text(model)
-    assert text.index("first page-one") < text.index("second page-one")
+    # in order; the page holds the result accepted last (A4: one managed layer per page)
+    assert written == ["first page-one", "second page-one"]
 
 
 def test_a_latched_session_never_drains_ocr(tmp_path):
@@ -622,9 +628,19 @@ _MUTATORS = frozenset(
     "insert_page add_highlight_annot add_underline_annot add_strikeout_annot add_rect_annot add_text_annot add_redact_annot "
     "apply_redactions set_rotation set_cropbox insert_image move_page copy_page set_flags update_object delete_annot "
     "set_rect save saveIncr".split()
+) | frozenset(
+    # G1 (doc-mutation-gate proposal 3): every mutator the runtime guard watches (scripts/pytest_write_guard.py),
+    # except names an AST scan cannot tell from a dict/list method (``.update(`` / ``.select(`` / ``.reset(``): the
+    # runtime guard alone covers those.
+    name
+    for names in pytest_write_guard.MUTATORS.values()
+    for name in names
+    if name not in {"update", "select", "reset", "update_file", "set_open", "set_name", "set_info", "set_language"}
 )
-# Free-function writers from utils/pdf_object_source (called as helper(doc, ...), not doc.method(...)).
-_EXACT_WRITERS = frozenset({"xref_set_key_exact"})
+# Free-function writers from utils/pdf_object_source (called as helper(doc, ...), not doc.method(...)); ``with
+# exact_set_key(doc):`` reroutes the document's own setter for the block, so whoever opens it writes (F3).  The runtime
+# guard watches both at ``_set_object_value``; the SOURCE of a graft is test_live_handle_isolation's static rule (D15).
+_EXACT_WRITERS = frozenset({"xref_set_key_exact", "exact_set_key"})
 
 
 def writer_candidates(source: str, class_name: str) -> dict[str, tuple[set[str], set[str]]]:
@@ -676,6 +692,8 @@ def test_the_derivation_finds_a_writer_that_uses_the_exact_helpers():
     # explained entries silently left the inventory).
     src = "class C:\n    def ocr(self):\n        self._apply()\n    def _apply(self):\n        xref_set_key_exact(self.doc, 3, 'Contents', '[]')\n"
     assert writer_candidates(src, "C")["ocr"][0] == {"xref_set_key_exact"}
+    patched = "class C:\n    def ocr(self):\n        with exact_set_key(self.doc):\n            helper(1)\n"
+    assert writer_candidates(patched, "C")["ocr"][0] == {"exact_set_key"}
 
 
 @pytest.mark.parametrize(
@@ -729,7 +747,7 @@ def _two_sessions(model, tmp_path):
     second = model.get_active_session_id()
     assert second != first
     model.activate_session(first)
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return first, second
 

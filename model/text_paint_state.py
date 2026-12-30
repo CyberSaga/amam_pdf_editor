@@ -52,6 +52,7 @@ from dataclasses import dataclass, field, replace
 
 import fitz
 
+from model.inline_image_resources import device_space_redefinitions
 from model.page_content_text import content_text, content_textpage
 from model.pdf_content_ops import AffineMatrix, affine_concat
 from model.text_commit.cid_fonts import (
@@ -309,13 +310,35 @@ def _name_bytes(name: str) -> bytes:
 
 
 class _ResourceScope:
-    """Name lookups in one ``/Resources`` dictionary (cached)."""
+    """Name lookups in one ``/Resources`` dictionary (cached).
 
-    def __init__(self, doc: fitz.Document, holder: tuple[int, str] | None) -> None:
+    A name a form's own dictionary lacks is looked up in ``parent``, the scope of the content that invokes the form,
+    as MuPDF does (probed on 1.27).  ``borrowed`` tells that this gave a result: the redaction of a rebuild writes the
+    form with its own names only, so what a borrowed one stands for would be lost.
+    """
+
+    def __init__(
+        self, doc: fitz.Document, holder: tuple[int, str] | None, parent: _ResourceScope | None = None
+    ) -> None:
         self._doc = doc
         self._holder = holder
+        self._parent = parent
+        self.borrowed = False
         self._categories: dict[str, tuple[int, str] | None] = {}
         self._entries: dict[tuple[str, str], tuple[str, str] | None] = {}
+        self._device_spaces: dict[str, bool] | None = None
+
+    def _device_space_names(self) -> dict[str, bool]:
+        """The device colour space names in force here: ``True`` for one with another number of components (cached)."""
+        if self._device_spaces is None:
+            found = dict(self._parent._device_space_names()) if self._parent is not None else {}
+            if self._holder is not None:
+                found |= device_space_redefinitions(self._doc, *self._holder)
+            self._device_spaces = found
+        return self._device_spaces
+
+    def redefines_device_space(self) -> bool:
+        return any(self._device_space_names().values())
 
     def entry(self, category: str, name: str) -> tuple[str, str] | None:
         """``(kind, value)`` of ``/Resources/<category>/<name>``, ``None`` if absent."""
@@ -335,6 +358,9 @@ class _ResourceScope:
                     kind, value = "null", "null"
                 if kind not in ("null", ""):
                     result = (kind, value)
+        if result is None and self._parent is not None:
+            result = self._parent.entry(category, name)
+            self.borrowed |= result is not None
         self._entries[key] = result
         return result
 
@@ -667,11 +693,21 @@ class _Walker:
                     operands.append(token)
                     continue
                 self._operator(frame, stream_xref, data, op, operands)
+                if frame.scope.borrowed:
+                    self.failure = self.failure or "form_borrows_resources"
                 operands = []
                 if self.failure:
                     return
                 continue
-            if kind in (TokenKind.INLINE_IMAGE_DATA, TokenKind.MALFORMED):
+            if kind is TokenKind.MALFORMED:
+                # Bytes the walk cannot account for (all that follows an inline image whose end is not proved): a show
+                # in them would go unseen and invisible text would pass for plain.
+                self.failure = self.failure or "malformed_stream"
+                return
+            if kind is TokenKind.INLINE_IMAGE_DATA:
+                if frame.scope.redefines_device_space():  # the end was computed for the device space
+                    self.failure = self.failure or "inline_image_end_unproved"
+                    return
                 operands = []
                 continue
             operands.append(token)
@@ -714,6 +750,7 @@ class _Walker:
             fill = op in (b"sc", b"scn")
             current = gs.fill if fill else gs.stroke
             if operands and operands[-1].kind is TokenKind.NAME:
+                frame.scope.entry("Pattern", _token_name(data, operands[-1]))
                 colour = PaintColour("pattern")
             elif all(t.kind is TokenKind.NUMBER for t in operands) and operands:
                 colour = replace(current, components=self._texts(data, operands))
@@ -746,6 +783,9 @@ class _Walker:
         elif op == b"Do":
             if operands and operands[-1].kind is TokenKind.NAME:
                 self._invoke(frame, _token_name(data, operands[-1]))
+        elif op == b"sh":
+            if operands and operands[-1].kind is TokenKind.NAME:
+                frame.scope.entry("Shading", _token_name(data, operands[-1]))
 
     def _show(self, frame: _Frame, stream_xref: int, op: bytes, operands: list[StreamToken]) -> None:
         start: int | None = None
@@ -814,7 +854,7 @@ class _Walker:
         except (PdfParseError, ValueError, RuntimeError):
             oc_kind, oc_value = "null", "null"
         holder = _dict_holder(self.doc, xref, "Resources")
-        scope = _ResourceScope(self.doc, holder) if holder is not None else frame.scope
+        scope = _ResourceScope(self.doc, holder, frame.scope)
         inherited = frame.oc_chain()
         if oc_kind == "xref":
             inherited = inherited + (ResourceUse("Properties", "", oc_value),)

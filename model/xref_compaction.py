@@ -71,10 +71,10 @@ Cap (measured 2026-10-10, PyMuPDF 1.27.1, fresh handle, best of 3):
   drawings; 63 MB at 200 000 slots); the bounded census already loaded up to
   half of them.
 * ``MAX_READ_ALL_SLOTS`` = 200 000 therefore bounds the open-time cost at
-  about one second (the same bound as ``MAX_CENSUS_SLOTS``); bigger tables keep
-  the old behaviour (a lazily damaged one can still be repaired mid-save).  A
-  table that declares more slots than the file has bytes (H10-2 class) is
-  never walked.  A file-size cap would not bound the cost: a 47 MB image-heavy
+  about one second (the same bound as ``MAX_CENSUS_SLOTS``).  A bigger table, or
+  one that declares more slots than the file has bytes (H10-2 class), is not
+  walked at open but right before the session's first write
+  (``read_objects_in_use``): until then there is no edit a repair could drop.  A file-size cap would not bound the cost: a 47 MB image-heavy
   file walks in 17 ms while a 16 MB file of small objects takes over a second.
 """
 
@@ -244,6 +244,44 @@ def read_every_object(doc: fitz.Document, file_size: int) -> ObjectWalk:
     return ObjectWalk(True, "walked", free, total, failed)
 
 
+WALK_STEP = 256  # objects ``read_objects_in_use`` loads between two calls of ``between`` (well under a millisecond)
+
+
+def read_objects_in_use(doc: fitz.Document, between: Callable[[], None] | None = None) -> bool:
+    """Load every object the table lists as in use, however large the table; ``True`` when MuPDF rebuilt the table.
+
+    The part of :func:`read_every_object` the open skipped (a table above ``MAX_READ_ALL_SLOTS`` or an unbacked one),
+    run once, right before the session's first write (``PDFModel._settle_table_before_write``): after an edit, the
+    first READ of a lazily damaged object would make MuPDF rebuild the table from the file and drop the edit.  Free
+    and unlisted slots are skipped by their entry, so a table that declares millions of slots costs no object load for
+    them.  Measured 1.27.1: 200,100 objects 0.9 s, 1,000,000 6.5 s, 8,000,000 declared slots with 1,000 objects 8 s.
+    Never raises for an object that does not load.  ``between`` runs every ``WALK_STEP`` slots (the vector delete lets
+    the window repaint there); what it raises ends the walk.
+    """
+    mupdf = fitz.mupdf
+    pdf = fitz._as_pdf_document(doc)
+    raw = pdf.m_internal  # ``pdf`` stays referenced below: the raw pointer lives as long as it does
+    entry_of, load, drop = mupdf.ll_pdf_get_xref_entry_no_change, mupdf.ll_pdf_load_object, mupdf.ll_pdf_drop_obj
+    repaired = _repaired_probe(doc)
+    if repaired():
+        return True
+    for xref in range(1, int(mupdf.pdf_xref_len(pdf))):
+        if between is not None and xref % WALK_STEP == 0:
+            between()
+            if repaired():
+                return True  # a read inside ``between`` met the damage
+        try:
+            entry = entry_of(raw, xref)
+            if entry is None or entry.type not in ("n", "o"):
+                continue
+            drop(load(raw, xref))
+        except Exception:  # noqa: BLE001 - one bad object must not stop the walk; the repair flag is what counts
+            pass
+        if repaired():
+            return True
+    return False
+
+
 def open_compaction_verdict(
     doc: fitz.Document, file_size: int, walk: ObjectWalk | None = None
 ) -> CompactionVerdict:
@@ -296,15 +334,18 @@ def open_compaction_verdict(
 def compact_in_memory(doc: fitz.Document) -> fitz.Document:
     """A NEW in-memory document with ``doc``'s content and a compact table.
 
-    The bytes of ``tobytes(garbage=2)``, written by ``doc_bytes``'s native
-    in-memory sink (never a temp file).  The ``garbage=2`` write renumbers the
+    The bytes of ``tobytes(garbage=2, pretty=1)``, written by ``doc_bytes``'s
+    native in-memory sink (never a temp file).  Spaced (``pretty``) keeps an
+    empty PDF name without searching the table for one: the open has just read
+    every object of ``doc``, and what a search learned would be thrown away with
+    it.  The spaces live in memory only; a save writes the file its own way.  The ``garbage=2`` write renumbers the
     SOURCE handle in place as a side effect (PyMuPDF 1.27.1, either sink); the
     caller owns ``doc`` and must close it (or, on failure, replace a file-backed
     handle with a fresh one -- the renumbered handle no longer matches the
     file's table).  Content streams are copied as-is (no ``deflate``), so the
     page content is byte-identical.
     """
-    data = doc_bytes.serialize_doc(
-        doc, encryption=fitz.PDF_ENCRYPT_KEEP, garbage=COMPACTION_GARBAGE_LEVEL, in_memory=True
+    data = doc_bytes.serialize_in_memory(
+        doc, encryption=fitz.PDF_ENCRYPT_KEEP, garbage=COMPACTION_GARBAGE_LEVEL, pretty=1
     )
     return fitz.open("pdf", data)

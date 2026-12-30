@@ -380,9 +380,10 @@ def _bounded_stream(doc: fitz.Document, xref: int, room: int) -> bytes | None:
 
     The size is learned before the decode (the approach of ``text_index_jobs._decoded_length``): the
     stored size first, then a plain single Flate stream is inflated with a cap of ``room + 1`` bytes.
-    A stream within the room is decoded by ``xref_stream`` as before, so what discovery reads is
-    unchanged.  Only chains whose size the parent can bound before decoding are decoded: no filter
-    at all, or a chain of Flate stages (any ``/DecodeParms``: a predictor never expands its input, so
+    A stream within the room is decoded by ``xref_stream``, except one plain Flate stage without
+    parameters that zlib read to its verified end with nothing after it: those bytes are what MuPDF
+    returns, and inflating a heavy page's 4 MB twice cost every click about 10 ms a walk.
+    Only chains whose size the parent can bound before decoding are decoded: no filter at all, or a chain of Flate stages (any ``/DecodeParms``: a predictor never expands its input, so
     the inflated size bounds its output too), each stage inflated with a cap of ``room + 1`` bytes.
     Every other chain (LZW, ASCII filters, an unreadable ``/Filter`` ...) is over the cap: it is
     never decoded here, whatever its stored size."""
@@ -404,13 +405,18 @@ def _bounded_stream(doc: fitz.Document, xref: int, room: int) -> bytes | None:
         if len(names) > _MAX_FLATE_STAGES or any(n not in ("/FlateDecode", "/Fl") for n in names):
             return None
         data = bytes(raw)
+        complete = False
         try:
             for _stage in names:
-                data = zlib.decompressobj().decompress(data, room + 1)
+                inflater = zlib.decompressobj()
+                data = inflater.decompress(data, room + 1)
                 if len(data) > room:
                     return None
+                complete = inflater.eof and not inflater.unused_data
         except zlib.error:
             return None  # a failed capped inflate is over the cap: never an uncapped MuPDF decode
+        if complete and len(names) == 1 and all(doc.xref_get_key(xref, k)[0] == "null" for k in ("DecodeParms", "DP")):
+            return data
     elif doc.xref_get_key(xref, "DecodeParms")[0] != "null":
         return None  # parameters without a filter: not a shape this path knows
     return doc.xref_stream(xref) or b""

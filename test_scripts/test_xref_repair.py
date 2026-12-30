@@ -774,11 +774,19 @@ def _count_object_reads(monkeypatch) -> list[int]:
     return reads
 
 
-def test_a_healthy_file_is_read_once_at_open_and_stays_file_backed(tmp_path, monkeypatch) -> None:
+def _page_xrefs(doc) -> list[int]:
+    return [doc.page_xref(index) for index in range(len(doc))]
+
+
+@pytest.mark.parametrize("vector_edit", ["1", "0"])
+def test_a_healthy_file_is_read_once_at_open_and_stays_file_backed(tmp_path, monkeypatch, vector_edit) -> None:
     """Every object is read exactly once (no second census walk), nothing is
-    marked repaired, and incremental saves stay available."""
+    marked repaired, and incremental saves stay available.  While vector editing
+    is on (the default) the open-time graphics-state capture (B7 D42) reads each
+    PAGE object once more, and nothing else."""
     from collections import Counter
 
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", vector_edit)
     path = _lazy_pdf(tmp_path / "healthy.pdf", live=40)
     length = _xref_length(path)
     reads = _count_object_reads(monkeypatch)
@@ -786,7 +794,9 @@ def test_a_healthy_file_is_read_once_at_open_and_stays_file_backed(tmp_path, mon
     model = PDFModel()
     try:
         model.open_pdf(str(path))
-        assert Counter(reads) == Counter(range(1, length)), "each object read exactly once at open"
+        at_open = Counter(reads)
+        captured = _page_xrefs(model.doc) if vector_edit == "1" else []
+        assert at_open == Counter(range(1, length)) + Counter(captured), "each object read exactly once at open"
         assert seen == []
         assert model.doc.is_repaired is False
         assert Path(model.doc.name).resolve() == path.resolve()
@@ -796,9 +806,12 @@ def test_a_healthy_file_is_read_once_at_open_and_stays_file_backed(tmp_path, mon
         model.close()
 
 
-def test_a_table_above_the_read_all_cap_is_not_walked(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("vector_edit", ["1", "0"])
+def test_a_table_above_the_read_all_cap_is_not_walked(tmp_path, monkeypatch, vector_edit) -> None:
+    """No walk above the cap; the graphics-state capture reads the page objects only."""
     from model import xref_compaction
 
+    monkeypatch.setenv("PDF_EDITOR_VECTOR_EDIT", vector_edit)
     path = _lazy_pdf(tmp_path / "lazy.pdf", live=8)
     _damage_lazily(path, which="last")
     length = _xref_length(path)
@@ -807,7 +820,9 @@ def test_a_table_above_the_read_all_cap_is_not_walked(tmp_path, monkeypatch) -> 
     model = PDFModel()
     try:
         model.open_pdf(str(path))
-        assert reads == [], "above the cap the open must not walk the table"
+        at_open = list(reads)
+        captured = _page_xrefs(model.doc) if vector_edit == "1" else []
+        assert at_open == captured, "above the cap the open must not walk the table"
         assert Path(model.doc.name).resolve() == path.resolve()
         assert model.doc.is_repaired is False
     finally:

@@ -26,7 +26,7 @@ from utils.vector_selection_dto import VectorGeometry, VectorSelectionPresentati
 # row 0 plain, row 1 the clip setter (not editable), row 2 CLIPPED, row 3 PAGE_ANCHORED (gs)
 BODY = (
     b"0 0 0 RG 1 w 20 370 m 120 370 l S "
-    b"q 0 0 300 400 re W n 1 w 20 350 m 120 350 l S Q "
+    b"q 0 0 100 400 re W n 1 w 20 350 m 120 350 l S Q "
     b"/GS0 gs 1 w 20 330 m 120 330 l S"
 )
 
@@ -41,7 +41,7 @@ def _model(tmp_path: Path, body: bytes = BODY) -> PDFModel:
     doc.close()
     model = PDFModel()
     model.open_pdf(str(path))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     return model
 
@@ -133,7 +133,7 @@ def test_the_info_dataclass_keeps_movable_count_last_and_defaulted_for_old_calle
 
 DOT_BODY = (
     b"1 J 8 w 20 20 m 20 20 l 50 50 m h S "  # row 0: a movable dot row (mixed: a zero-length segment and a dot)
-    b"q 0 0 300 400 re W n 1 J 8 w 100 100 m 100 100 l 120 120 m h S Q"  # row 2: the same, but clipped
+    b"q 0 0 110 400 re W n 1 J 8 w 100 100 m 100 100 l 120 120 m h S Q"  # row 2: the same, but cut by a clip
 )
 
 
@@ -157,12 +157,12 @@ def test_a_replaced_index_never_lends_its_selection_to_the_new_one(tmp_path):
     model = _model(tmp_path)
     first = model.vector_select(VectorSelectionQuery(1, (0, 0, 0, 0), 0.0, "all", "replace"))
     assert first.count == 3
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))  # a fresh index object, equal rows
     info = model.vector_select(VectorSelectionQuery(1, (0, 0, 0, 0), 0.0, "clear", "add"))
     assert (info.count, info.movable_count, info.supports_move) == (0, 0, False)
     model.vector_select(VectorSelectionQuery(1, (0, 0, 0, 0), 0.0, "all", "replace"))
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))
     info = model.vector_select(VectorSelectionQuery(1, (500, 500, 501, 501), 0.0, "touch", "add"))
     assert info.count == 0  # nothing carried over from the replaced index
@@ -180,7 +180,7 @@ def test_the_selection_readers_refuse_a_mask_of_a_replaced_index(tmp_path):
     model = _model(tmp_path)
     _all(model)
     assert model.vector_selection_mask() is not None and model.vector_selection_segments().shape[0] == 3
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     model.install_vector_index(1, scan_page(list(streams), frame))  # equal rows, another object
     assert model.vector_selection_mask() is None
     assert model.vector_selection_segments().shape == (0, 4)
@@ -196,7 +196,7 @@ def test_install_warms_the_query_arrays_and_the_lru_counts_them(tmp_path):
     index = model.vector_index(1)
     assert "editable" in index.__dict__.get("_query_cache", {}) and qi.resident_bytes(index) > 0
     model._VECTOR_CACHE_BYTES = index.nbytes + 1  # room for the tables alone, not for their query arrays
-    streams, frame = model.vector_page_source(1)
+    streams, frame, _capture = model.vector_page_source(1)
     second = scan_page(list(streams), frame)
     model.install_vector_index(1, second)
     model.install_vector_index(2, scan_page(list(streams), frame))

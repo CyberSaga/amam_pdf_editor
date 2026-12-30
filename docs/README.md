@@ -23,6 +23,7 @@ repository owner is authorized to administer and scan this repository. See
 - Drag one or more local PDF files onto the app window to open them as tabs (drag-and-drop never merges)
 - Page operations: delete, rotate, insert, export, merge
 - Objects mode: move/resize/rotate/delete rectangles and images; objects may overlap
+- Vector mode: click a drawn line and delete it (undo/redo supported; encrypted files are refused); `PDF_EDITOR_VECTOR_EDIT=0` turns it off
 - File-tab optimizer: save an optimized copy with presets (`快速` / `平衡` / `極致壓縮`), on-demand space audit report, and size-reduction summary
 - Unified export dialog: current/selected pages, DPI (`72` to `2400`), output as PDF or images (`JPG/PNG/TIFF`)
 - Text editing with overlap-safe behavior and WYSIWYG fidelity: the inline editor opens with a frozen PyMuPDF preview frame so glyphs do not jump on click; editor size, wrap width, and line height all match the source PDF span exactly at any zoom and DPI

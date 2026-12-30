@@ -1,4 +1,20 @@
 {
+  "model": "opus",
+  "advisorModel": "opus",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "high"
+    },
+    "claude-sonnet-5-5": {
+      "effortLevel": "high"
+    },
+    "claude-fable-5-1": {
+      "effortLevel": "high"
+    }
+  },
+  "env": {
+    "CLAUDE_COLD_GATE_MODE": "off"
+  },
   "permissions": {
     "allow": [
       "Bash(.venv/Scripts/python.exe -m ruff check .)",
