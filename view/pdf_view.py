@@ -109,6 +109,7 @@ from view.line_spacing_row import LineSpacingRow
 from view.text_edit_reasons import rejection_reason_text
 from view.text_inline_action_bar import TextInlineActionBar, compute_inline_action_bar_pos
 from view.text_live_strip import commit_ime_composition
+from view.tab_drop_hint import TabDropHint
 from view.theme import THEME_REGISTRY, ThemeSwitcherWidget, build_qss, shadow_color
 from view.text_editing import (
     _DEFAULT_EDITOR_MASK_COLOR,
@@ -626,6 +627,7 @@ class PDFView(QMainWindow):
     sig_tab_changed = Signal(int)
     sig_tab_close_requested = Signal(int)
     sig_detach_document_requested = Signal(str, object)
+    sig_document_tab_drag_moved = Signal(object)  # global position; answered by show_tab_drop_hint()
     sig_reveal_document_requested = Signal(str)
     sig_delete_pages = Signal(list)
     sig_rotate_pages = Signal(list, int)
@@ -1358,6 +1360,9 @@ class PDFView(QMainWindow):
         self.document_tab_bar.detach_requested.connect(
             self.sig_detach_document_requested.emit
         )
+        self._tab_drop_hint: TabDropHint | None = None
+        self.document_tab_bar.drag_moved.connect(self.sig_document_tab_drag_moved.emit)
+        self.document_tab_bar.drag_ended.connect(self.hide_tab_drop_hint)
         self.document_tab_bar.tabCloseRequested.connect(self._on_document_tab_close_requested)
         self.document_tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.document_tab_bar.customContextMenuRequested.connect(
@@ -1365,6 +1370,49 @@ class PDFView(QMainWindow):
         )
         self._document_tab_reveal_available: dict[object, bool] = {}
         self.document_tab_bar.setVisible(False)
+
+    def document_tab_drop_zone(self) -> QRect:
+        """Global rectangle of the document tab bar; where it would appear when it is hidden (no tabs)."""
+        bar = self.document_tab_bar
+        if bar.isVisible():
+            return QRect(bar.mapToGlobal(QPoint(0, 0)), bar.size())
+        host = self.centralWidget()
+        top_left = host.mapToGlobal(QPoint(0, self.main_splitter.y()))
+        return QRect(top_left.x(), top_left.y(), host.width(), max(28, bar.sizeHint().height()))
+
+    def show_tab_drop_hint(self, target: PDFView | None) -> None:
+        """While a tab of this window is dragged: mark ``target`` as the window it would merge into."""
+        if target is None:
+            self.hide_tab_drop_hint()
+            return
+        if self._tab_drop_hint is None:
+            self._tab_drop_hint = TabDropHint(self)
+        bar = target.document_tab_bar
+        name = bar.tabText(bar.currentIndex()) if bar.count() else ""
+        name = self._tab_drop_hint.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 240)
+        text = f"放開以併入「{name}」所在的視窗" if name else "放開以併入此視窗"
+        self._tab_drop_hint.show_at(target.document_tab_drop_zone(), text)
+
+    def window_under_dragged_tab(self, global_pos: QPoint) -> QWidget | None:
+        """The application window at ``global_pos``, looking past this window's own drop hint.
+
+        ``topLevelAt`` can return the hint although it takes no input.  Looking past it gives the mark
+        shown during the drag and the drop itself the same answer."""
+        window = QApplication.topLevelAt(global_pos)
+        hint = self._tab_drop_hint
+        if hint is not None and window is hint:
+            hint.open_hole_at(global_pos)
+            window = QApplication.topLevelAt(global_pos)
+        if hint is not None and window is hint:  # a platform whose query ignores the hole (offscreen)
+            shown_at = hint.pos()
+            hint.move(-32000, -32000)
+            window = QApplication.topLevelAt(global_pos)
+            hint.move(shown_at)
+        return window
+
+    def hide_tab_drop_hint(self) -> None:
+        if self._tab_drop_hint is not None:
+            self._tab_drop_hint.hide()
 
     def _install_document_tab_shortcuts(self) -> None:
         """Route document-tab shortcuts without stealing child-widget input."""
@@ -1454,6 +1502,8 @@ class PDFView(QMainWindow):
         finally:
             self.document_tab_bar.blockSignals(False)
             self._doc_tab_signal_block = False
+        if not tabs:
+            self.hide_tab_drop_hint()  # the bar's signals were blocked: its drag_ended did not arrive
         if not tabs or previous_count == 0:
             label = "常用" if tabs else "檔案"
             for index in range(self.toolbar_tabs.count()):
