@@ -1,6 +1,6 @@
 name = "deep-reasoner"
 description = "Read-only deep analysis: root-cause investigation, architecture reasoning, design trade-offs, hard debugging diagnosis. The deliverable is an explanation or a decision, never an edit."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "xhigh"
 model_verbosity = "medium"
 developer_instructions = '''

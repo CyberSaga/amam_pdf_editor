@@ -27,8 +27,8 @@ AGENTS_MAX_BYTES = 24 * 1024
 ROLE_MAP: dict[str, tuple[str, str]] = {
     "reader": ("gpt-6.1-terra", "medium"),
     "fast-worker": ("gpt-6-luna", "low"),
-    "deep-reasoner": ("gpt-6.1-sol", "xhigh"),
-    "plan-code-reviewer": ("gpt-6.1-sol", "high"),
+    "deep-reasoner": ("gpt-6.2-sol", "xhigh"),
+    "plan-code-reviewer": ("gpt-6.2-sol", "high"),
 }
 
 # Phrases that would make AGENTS.md contradict CLAUDE.md or the verified hook contract.
