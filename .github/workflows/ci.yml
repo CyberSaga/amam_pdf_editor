@@ -3,7 +3,7 @@ name: CI
 # Continuous integration for the PDF editor.
 #
 # Milestone 1 (plans/milestone-1-ci-quality-debt.md) final state: every gate
-# below is BLOCKING except the two explicitly carved out as advisory.
+# below is BLOCKING except those explicitly carved out as advisory.
 #   * `dependency-audit` (Task 4 / finding F2) runs pip-audit over the declared
 #     requirement files and FAILS the build on any known advisory. The
 #     ocr-requirements.txt leg stays advisory (surya-ocr's transitive
@@ -41,6 +41,8 @@ name: CI
 #     number, one source of truth. Evidence: three consecutive PR-11 CI runs
 #     measured TOTAL coverage at a stable 78% (local .venv measures 79%),
 #     giving 75% three points of headroom against real, CI-measured signal.
+#   * `test-functional-py313` runs the windows leg again on Python 3.13, the
+#     planned replacement for 3.11. Advisory until it is stable.
 #
 # All tool/dependency installs are pinned via constraints-ci.txt to the
 # maintainer's .venv versions (except pip-audit — see that file's header).
@@ -226,31 +228,39 @@ jobs:
       # combines them and applies pyproject.toml's fail_under=75.
       matrix:
         include:
-          - os: windows-latest
+          # The &names let test-functional-py313 below reuse the windows legs.
+          - &win-qt
+            os: windows-latest
             part: qt
             lane_args: "--lane qt"
             cov_args: "--cov --cov-data-only"
-          - os: windows-latest
+          - &win-pure-1
+            os: windows-latest
             part: pure-1
             lane_args: "--lane pure --pure-shard 1/6"
             cov_args: "--cov --cov-data-only"
-          - os: windows-latest
+          - &win-pure-2
+            os: windows-latest
             part: pure-2
             lane_args: "--lane pure --pure-shard 2/6"
             cov_args: "--cov --cov-data-only"
-          - os: windows-latest
+          - &win-pure-3
+            os: windows-latest
             part: pure-3
             lane_args: "--lane pure --pure-shard 3/6"
             cov_args: "--cov --cov-data-only"
-          - os: windows-latest
+          - &win-pure-4
+            os: windows-latest
             part: pure-4
             lane_args: "--lane pure --pure-shard 4/6"
             cov_args: "--cov --cov-data-only"
-          - os: windows-latest
+          - &win-pure-5
+            os: windows-latest
             part: pure-5
             lane_args: "--lane pure --pure-shard 5/6"
             cov_args: "--cov --cov-data-only"
-          - os: windows-latest
+          - &win-pure-6
+            os: windows-latest
             part: pure-6
             lane_args: "--lane pure --pure-shard 6/6"
             cov_args: "--cov --cov-data-only"
@@ -261,11 +271,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
-    steps:
+      PYTHON_VERSION: "3.11"
+    steps: &functional-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
       # pip download cache (plans/CI-faster.md). Only this job sits on the
       # critical path (every other job ends in < 2 min, in parallel), and it
       # re-downloaded ~55 wheels per run (38-60 s windows, 23-28 s ubuntu).
@@ -284,7 +295,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.pip-cache-dir.outputs.dir }}
-          key: pip-${{ runner.os }}-py311-${{ hashFiles('requirements.txt', 'optional-requirements.txt', 'constraints-ci.txt') }}
+          key: pip-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('requirements.txt', 'optional-requirements.txt', 'constraints-ci.txt') }}
       - name: Install Qt offscreen runtime libs + CUPS headers (pycups build dep)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libcups2-dev
@@ -370,14 +381,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-report-${{ matrix.os }}-${{ matrix.part }}
+          name: pytest-report-py${{ env.PYTHON_VERSION }}-${{ matrix.os }}-${{ matrix.part }}
           path: pytest-report.xml
           if-no-files-found: warn
       - name: Upload supervisor evidence (heartbeats, logs, stack dumps of hung files)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: run-suite-evidence-${{ matrix.os }}-${{ matrix.part }}
+          name: run-suite-evidence-py${{ env.PYTHON_VERSION }}-${{ matrix.os }}-${{ matrix.part }}
           path: |
             .run_suite/**/*.heartbeat
             .run_suite/**/*.log
@@ -390,10 +401,35 @@ jobs:
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-data-${{ matrix.part }}
+          name: coverage-data-py${{ env.PYTHON_VERSION }}-${{ matrix.part }}
           path: .coverage.*
           if-no-files-found: error
           include-hidden-files: true
+
+  test-functional-py313:
+    # Trial of Python 3.13 before it replaces 3.11 (owner, 2027-01-01): the same
+    # windows machines and steps as test-functional, through YAML aliases.
+    # continue-on-error sits on the job, so a failing part shows red but the
+    # run stays green. Its coverage data is uploaded and not counted. A job of
+    # its own, so the coverage job does not wait for it.
+    name: "Functional suite (windows - advisory, Python 3.13, ${{ matrix.part }})"
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - *win-qt
+          - *win-pure-1
+          - *win-pure-2
+          - *win-pure-3
+          - *win-pure-4
+          - *win-pure-5
+          - *win-pure-6
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHON_VERSION: "3.13"
+    steps: *functional-steps
 
   coverage:
     name: Coverage floor over all windows parts (blocking)
@@ -411,7 +447,8 @@ jobs:
       - name: Download every part's data files
         uses: actions/download-artifact@v4
         with:
-          pattern: coverage-data-*
+          # Only the blocking Python's data; the 3.13 trial uploads its own.
+          pattern: coverage-data-py3.11-*
           merge-multiple: true
       - name: Combine and write coverage.xml
         run: |
