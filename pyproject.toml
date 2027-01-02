@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "cybersaga-pdf"
 version = "0.1.0"
 description = "CyberSagaPDF - desktop PDF editor (PySide6 + PyMuPDF, Acrobat-level UX parity)"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 # Mirrors requirements.txt (the canonical runtime list with rationale comments).
 dependencies = [
     "PySide6>=6.4",
@@ -43,7 +43,7 @@ namespaces = true
 view = ["resources/*.ico", "resources/function_icons/*.png"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py313"
 # One-off evidence-pilot scripts (not product code, not imported anywhere).
 extend-exclude = ["_evidence_pilot"]
 
@@ -71,8 +71,8 @@ namespace_packages = true
 explicit_package_bases = true
 # Determinism: CI runs on ubuntu but the app is developed/shipped on Windows;
 # pinning platform keeps CI's sys.platform narrowing identical to the local
-# baseline (the local dev venv is already win32 + Python 3.11).
-python_version = "3.11"
+# baseline. python_version is the requires-python minimum.
+python_version = "3.13"
 platform = "win32"
 
 [tool.importlinter]

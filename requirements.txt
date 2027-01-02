@@ -1,5 +1,5 @@
 # Core runtime dependencies (required to launch and run the editor's standard
-# features). Python 3.11+ (Pillow 13 requires it; PyMuPDF 1.27 and numpy 2.2 need 3.10+).
+# features). Python 3.13+ (the version CI tests; Pillow 13 alone would need 3.11+).
 
 PySide6>=6.4
 # Pinned to a single minor version (not just a floor): the text-commit engine

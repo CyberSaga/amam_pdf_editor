@@ -96,24 +96,30 @@ def test_the_coverage_floor_is_checked_over_every_windows_part() -> None:
     assert "coverage combine" in runs and "coverage report" in runs and "--fail-under" not in runs
 
 
-def test_the_python_313_job_runs_the_same_windows_suite_without_touching_the_blocking_result() -> None:
-    """3.13 is a trial before it replaces 3.11: same machines and steps, no vote, no mixing of artifacts or coverage."""
+def test_ci_runs_every_job_on_the_minimum_python_the_project_declares() -> None:
+    """One Python version everywhere: a job, a lint target or a README left behind would test or promise another one."""
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    (version,) = re.findall(r'^requires-python = ">=(\d+\.\d+)"', pyproject, re.M)
+    assert re.findall(r'^target-version = "(\w+)"', pyproject, re.M) == ["py" + version.replace(".", "")]
+    assert re.findall(r'^python_version = "([\d.]+)"', pyproject, re.M) == [version]
+    for readme in ("README.md", "docs/README.md", "docs/README.zh-TW.md"):
+        text = (REPO_ROOT / readme).read_text(encoding="utf-8")
+        assert re.findall(r"^- Python (\d+\.\d+)\+", text, re.M) == [version], readme
+
     jobs = _load(REPO_ROOT / ".github" / "workflows" / "ci.yml")["jobs"]
-    blocking, trial = jobs["test-functional"], jobs["test-functional-py313"]
-    assert (blocking["env"]["PYTHON_VERSION"], trial["env"]["PYTHON_VERSION"]) == ("3.11", "3.13")
-    assert trial["continue-on-error"] is True and "continue-on-error" not in blocking
-    assert trial["steps"] == blocking["steps"]
-    windows = [leg for leg in blocking["strategy"]["matrix"]["include"] if leg["os"] == "windows-latest"]
-    assert trial["strategy"]["matrix"]["include"] == windows
-    steps = trial["steps"]
-    (setup,) = [step for step in steps if "actions/setup-python" in step.get("uses", "")]
-    assert setup["with"]["python-version"] == "${{ env.PYTHON_VERSION }}"
-    uploads = [step["with"]["name"] for step in steps if "actions/upload-artifact" in step.get("uses", "")]
-    assert uploads and all("${{ env.PYTHON_VERSION }}" in name for name in uploads), "two jobs upload under one name"
-    (restore,) = [step for step in steps if "actions/cache/restore" in step.get("uses", "")]
-    assert "${{ env.PYTHON_VERSION }}" in restore["with"]["key"]
+    for name, job in jobs.items():
+        setups = [step for step in job["steps"] if "actions/setup-python" in step.get("uses", "")]
+        assert setups, f"{name}: runs on whatever Python the machine has"
+        for step in setups:
+            used = step["with"]["python-version"]
+            if used == "${{ env.PYTHON_VERSION }}":
+                used = job["env"]["PYTHON_VERSION"]
+            assert used == version, name
+
+    (restore,) = [s for s in _suite_job()["steps"] if "actions/cache/restore" in s.get("uses", "")]
+    assert "${{ env.PYTHON_VERSION }}" in restore["with"]["key"], "wheels of another Python would be restored"
     (download,) = [s for s in jobs["coverage"]["steps"] if "actions/download-artifact" in s.get("uses", "")]
-    assert download["with"]["pattern"] == f"coverage-data-py{blocking['env']['PYTHON_VERSION']}-*"
+    assert download["with"]["pattern"] == f"coverage-data-py{version}-*"
 
 
 def test_the_suite_job_installs_the_ruff_its_hook_tests_call() -> None:

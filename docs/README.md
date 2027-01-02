@@ -52,7 +52,7 @@ repository owner is authorized to administer and scan this repository. See
 
 ## 3. Requirements
 
-- Python 3.11+
+- Python 3.13+
 - Windows (primary development environment)
 
 Third-party libraries used in this project:
