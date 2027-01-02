@@ -41,8 +41,9 @@ name: CI
 #     number, one source of truth. Evidence: three consecutive PR-11 CI runs
 #     measured TOTAL coverage at a stable 78% (local .venv measures 79%),
 #     giving 75% three points of headroom against real, CI-measured signal.
-#   * `test-functional-py313` runs the windows leg again on Python 3.13, the
-#     planned replacement for 3.11. Advisory until it is stable.
+#   * Every job runs on Python 3.13, the minimum pyproject.toml declares
+#     (raised from 3.11 on 2027-01-02, after the whole windows suite passed on
+#     both). test_ci_workflow_yaml.py keeps the two equal.
 #
 # All tool/dependency installs are pinned via constraints-ci.txt to the
 # maintainer's .venv versions (except pip-audit — see that file's header).
@@ -77,7 +78,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Install CUPS headers (so pycups can resolve on Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libcups2-dev
@@ -114,7 +115,7 @@ jobs:
           filter: blob:none
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Scan diff for device-identity leaks (blocking)
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -131,7 +132,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Install ruff
         run: python -m pip install --upgrade pip && python -m pip install ruff -c constraints-ci.txt
       - name: ruff check (blocking; E4/E7/E9/F per pyproject.toml)
@@ -144,7 +145,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Install core deps + mypy (stub parity with the local baseline)
         run: |
           python -m pip install --upgrade pip
@@ -160,7 +161,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Install import-linter
         run: python -m pip install --upgrade pip && python -m pip install import-linter -c constraints-ci.txt
       - name: lint-imports (blocking; contracts with no known violations)
@@ -190,7 +191,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Install Qt offscreen runtime libs
         run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0
       - name: Install core + test dependencies
@@ -228,39 +229,31 @@ jobs:
       # combines them and applies pyproject.toml's fail_under=75.
       matrix:
         include:
-          # The &names let test-functional-py313 below reuse the windows legs.
-          - &win-qt
-            os: windows-latest
+          - os: windows-latest
             part: qt
             lane_args: "--lane qt"
             cov_args: "--cov --cov-data-only"
-          - &win-pure-1
-            os: windows-latest
+          - os: windows-latest
             part: pure-1
             lane_args: "--lane pure --pure-shard 1/6"
             cov_args: "--cov --cov-data-only"
-          - &win-pure-2
-            os: windows-latest
+          - os: windows-latest
             part: pure-2
             lane_args: "--lane pure --pure-shard 2/6"
             cov_args: "--cov --cov-data-only"
-          - &win-pure-3
-            os: windows-latest
+          - os: windows-latest
             part: pure-3
             lane_args: "--lane pure --pure-shard 3/6"
             cov_args: "--cov --cov-data-only"
-          - &win-pure-4
-            os: windows-latest
+          - os: windows-latest
             part: pure-4
             lane_args: "--lane pure --pure-shard 4/6"
             cov_args: "--cov --cov-data-only"
-          - &win-pure-5
-            os: windows-latest
+          - os: windows-latest
             part: pure-5
             lane_args: "--lane pure --pure-shard 5/6"
             cov_args: "--cov --cov-data-only"
-          - &win-pure-6
-            os: windows-latest
+          - os: windows-latest
             part: pure-6
             lane_args: "--lane pure --pure-shard 6/6"
             cov_args: "--cov --cov-data-only"
@@ -271,8 +264,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
-      PYTHON_VERSION: "3.11"
-    steps: &functional-steps
+      PYTHON_VERSION: "3.13"
+    steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -406,31 +399,6 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
 
-  test-functional-py313:
-    # Trial of Python 3.13 before it replaces 3.11 (owner, 2027-01-01): the same
-    # windows machines and steps as test-functional, through YAML aliases.
-    # continue-on-error sits on the job, so a failing part shows red but the
-    # run stays green. Its coverage data is uploaded and not counted. A job of
-    # its own, so the coverage job does not wait for it.
-    name: "Functional suite (windows - advisory, Python 3.13, ${{ matrix.part }})"
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - *win-qt
-          - *win-pure-1
-          - *win-pure-2
-          - *win-pure-3
-          - *win-pure-4
-          - *win-pure-5
-          - *win-pure-6
-    runs-on: ${{ matrix.os }}
-    env:
-      QT_QPA_PLATFORM: offscreen
-      PYTHON_VERSION: "3.13"
-    steps: *functional-steps
-
   coverage:
     name: Coverage floor over all windows parts (blocking)
     # Runs only when every windows part passed: a red part has less coverage,
@@ -441,14 +409,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
       - name: Install coverage
         run: python -m pip install coverage -c constraints-ci.txt
       - name: Download every part's data files
         uses: actions/download-artifact@v4
         with:
-          # Only the blocking Python's data; the 3.13 trial uploads its own.
-          pattern: coverage-data-py3.11-*
+          pattern: coverage-data-py3.13-*
           merge-multiple: true
       - name: Combine and write coverage.xml
         run: |
