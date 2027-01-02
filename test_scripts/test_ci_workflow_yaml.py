@@ -96,6 +96,26 @@ def test_the_coverage_floor_is_checked_over_every_windows_part() -> None:
     assert "coverage combine" in runs and "coverage report" in runs and "--fail-under" not in runs
 
 
+def test_the_python_313_job_runs_the_same_windows_suite_without_touching_the_blocking_result() -> None:
+    """3.13 is a trial before it replaces 3.11: same machines and steps, no vote, no mixing of artifacts or coverage."""
+    jobs = _load(REPO_ROOT / ".github" / "workflows" / "ci.yml")["jobs"]
+    blocking, trial = jobs["test-functional"], jobs["test-functional-py313"]
+    assert (blocking["env"]["PYTHON_VERSION"], trial["env"]["PYTHON_VERSION"]) == ("3.11", "3.13")
+    assert trial["continue-on-error"] is True and "continue-on-error" not in blocking
+    assert trial["steps"] == blocking["steps"]
+    windows = [leg for leg in blocking["strategy"]["matrix"]["include"] if leg["os"] == "windows-latest"]
+    assert trial["strategy"]["matrix"]["include"] == windows
+    steps = trial["steps"]
+    (setup,) = [step for step in steps if "actions/setup-python" in step.get("uses", "")]
+    assert setup["with"]["python-version"] == "${{ env.PYTHON_VERSION }}"
+    uploads = [step["with"]["name"] for step in steps if "actions/upload-artifact" in step.get("uses", "")]
+    assert uploads and all("${{ env.PYTHON_VERSION }}" in name for name in uploads), "two jobs upload under one name"
+    (restore,) = [step for step in steps if "actions/cache/restore" in step.get("uses", "")]
+    assert "${{ env.PYTHON_VERSION }}" in restore["with"]["key"]
+    (download,) = [s for s in jobs["coverage"]["steps"] if "actions/download-artifact" in s.get("uses", "")]
+    assert download["with"]["pattern"] == f"coverage-data-py{blocking['env']['PYTHON_VERSION']}-*"
+
+
 def test_the_suite_job_installs_the_ruff_its_hook_tests_call() -> None:
     runs = [step.get("run", "") for step in _suite_job()["steps"]]
     install = [i for i, run in enumerate(runs) if any("pip install" in ln and " ruff " in ln for ln in run.splitlines())]

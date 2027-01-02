@@ -13,7 +13,7 @@ was updated in lockstep to expect the absolute path.
 from __future__ import annotations
 
 import ntpath
-import os
+import posixpath
 from types import SimpleNamespace
 
 from src.printing.base_driver import PrintJobOptions
@@ -137,5 +137,5 @@ def test_linux_submit_via_lp_uses_absolute_lp_path(monkeypatch, tmp_path) -> Non
     assert result.success is True
     assert captured, "lp subprocess.run was not invoked"
     argv0 = captured[0][0]
-    assert os.path.isabs(argv0), f"argv[0] must be absolute, got {argv0!r}"
+    assert posixpath.isabs(argv0), f"argv[0] must be absolute, got {argv0!r}"
     assert argv0 == "/usr/bin/lp"

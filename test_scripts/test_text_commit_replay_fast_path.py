@@ -75,7 +75,9 @@ def _fast_replay(streams):
 def _assert_same(monkeypatch, streams) -> None:
     fast = _fast_replay(streams)
     reference = _reference_replay(monkeypatch, streams)
-    assert fast == reference, (streams, fast, reference)
+    # Python 3.13 compares dataclasses field by field, so an unchanged NaN no longer
+    # equals itself; repr is exact for floats and treats NaN as equal.
+    assert fast == reference or repr(fast) == repr(reference), (streams, fast, reference)
 
 
 def _hvac_like_stream(blocks: int, *, seed: int = 7) -> bytes:
